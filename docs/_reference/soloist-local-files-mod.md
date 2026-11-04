@@ -48,6 +48,9 @@ The folder index is shared with the library instead of rescanned per click.
 Sorted or filtered mixed lists and manual queue additions carry already
 loaded song and episode details with their URIs, so upcoming rows retain
 their titles, artists, artwork and durations without another network read.
+This includes songs queued from Home, Artist and Recent views, and episodes
+queued from saved shows or search results. Existing loaded data is reused;
+there is no separate queue metadata cache.
 Switching between mixed playlists preserves pending manually queued songs,
 repeat/shuffle choices, and the file decoder, which is still released when
 returning to catalogue audio. Available local files and Spotify songs share an

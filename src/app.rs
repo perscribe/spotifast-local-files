@@ -11958,7 +11958,12 @@ impl App {
         if let Some(item) = self
             .playlist_pages
             .values()
-            .flat_map(|page| &page.items.items)
+            .flat_map(|page| {
+                page.items
+                    .items
+                    .iter()
+                    .chain(page.items.windows.values().flatten())
+            })
             .filter_map(PlaylistItem::playable)
             .find(|item| item.uri() == uri)
         {
@@ -11967,8 +11972,62 @@ impl App {
         let known = self
             .album_pages
             .values()
-            .flat_map(|page| &page.tracks.items)
+            .flat_map(|page| {
+                page.tracks
+                    .items
+                    .iter()
+                    .chain(page.tracks.windows.values().flatten())
+            })
             .chain(self.library.liked.items.iter().map(|saved| &saved.track))
+            .chain(
+                self.library
+                    .liked
+                    .windows
+                    .values()
+                    .flatten()
+                    .map(|saved| &saved.track),
+            )
+            .chain(
+                self.artist_pages
+                    .values()
+                    .filter_map(|page| page.top_tracks.get())
+                    .flatten(),
+            )
+            .chain(
+                [
+                    &self.home.top_tracks,
+                    &self.home.top_songs,
+                    &self.home.recommendations,
+                    &self.home.new_release_tracks,
+                ]
+                .into_iter()
+                .filter_map(Loadable::get)
+                .flatten(),
+            )
+            .chain(
+                self.home
+                    .top_tracks_by_period
+                    .iter()
+                    .chain(&self.home.top_songs_by_period)
+                    .filter_map(Loadable::get)
+                    .flatten(),
+            )
+            .chain(
+                self.home
+                    .recently_played
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .map(|play| &play.track),
+            )
+            .chain(
+                self.recents
+                    .items
+                    .iter()
+                    .chain(self.recents_view.iter())
+                    .chain(self.plays.plays())
+                    .map(|play| &play.track),
+            )
             .chain(
                 self.radio_pages
                     .values()
@@ -11989,7 +12048,28 @@ impl App {
         if let Some(episode) = self
             .show_pages
             .values()
-            .flat_map(|page| &page.episodes.items)
+            .flat_map(|page| {
+                page.episodes
+                    .items
+                    .iter()
+                    .chain(page.episodes.windows.values().flatten())
+            })
+            .chain(
+                self.library
+                    .episodes
+                    .items
+                    .iter()
+                    .chain(self.library.episodes.windows.values().flatten())
+                    .map(|saved| &saved.episode),
+            )
+            .chain(
+                self.search
+                    .results
+                    .get()
+                    .into_iter()
+                    .flat_map(|results| results.episodes.iter().flat_map(|page| &page.items)),
+            )
+            .chain(self.home.podcasts.iter().flat_map(|(_, episodes)| episodes))
             .find(|episode| episode.uri == uri)
         {
             return Some(PlayableItem::Episode(episode.clone()));
@@ -12001,14 +12081,31 @@ impl App {
         {
             return Some(item.clone());
         }
-        self.queue.get().and_then(|queue| {
-            queue
-                .currently_playing
-                .iter()
-                .chain(&queue.queue)
-                .find(|item| item.uri() == uri)
-                .cloned()
-        })
+        if let Some((item, _, _)) = self
+            .table_rows
+            .values()
+            .flat_map(|cache| cache.items.iter())
+            .find(|(item, _, _)| item.uri() == uri)
+        {
+            return Some(item.clone());
+        }
+        self.queue
+            .get()
+            .and_then(|queue| {
+                queue
+                    .currently_playing
+                    .iter()
+                    .chain(&queue.queue)
+                    .find(|item| item.uri() == uri)
+                    .cloned()
+            })
+            .or_else(|| {
+                self.remote
+                    .as_ref()
+                    .and_then(|remote| remote.state.item.as_ref())
+                    .filter(|item| item.uri() == uri)
+                    .cloned()
+            })
     }
 
     /// Queue row built from cached details or a temporary label.
@@ -31266,6 +31363,128 @@ mod tests {
             is_local: true,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn mixed_queue_metadata_is_reused_from_each_loaded_view() {
+        for source in [
+            "artist",
+            "home preview",
+            "top songs",
+            "period preview",
+            "period songs",
+            "recommendations",
+            "new releases",
+            "home recent",
+            "recent",
+            "recent view",
+            "local history",
+            "saved episode",
+            "search episode",
+            "home podcast",
+        ] {
+            let mut app = headless_app();
+            app.backend.set_offline(true);
+            let cover = Image {
+                url: "https://example.test/loaded-cover".into(),
+                ..Default::default()
+            };
+            let track = Track {
+                id: Some("loaded".into()),
+                uri: "spotify:track:loaded".into(),
+                name: "Loaded song".into(),
+                duration_ms: 180000,
+                artists: vec![ArtistRef {
+                    name: "Loaded artist".into(),
+                    ..Default::default()
+                }],
+                album: Some(Album {
+                    images: vec![cover.clone()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let episode = Episode {
+                id: "loaded".into(),
+                uri: "spotify:episode:loaded".into(),
+                name: "Loaded episode".into(),
+                duration_ms: 240000,
+                images: vec![cover],
+                ..Default::default()
+            };
+            let play = crate::api::models::PlayHistory {
+                track: track.clone(),
+                ..Default::default()
+            };
+            let mut expected = PlayableItem::Track(track.clone());
+            // A matching cache key must never substitute a different URI/kind.
+            app.track_cache.insert(
+                "loaded".into(),
+                Track {
+                    uri: "spotify:track:other".into(),
+                    ..track.clone()
+                },
+            );
+            match source {
+                "artist" => {
+                    app.artist_pages
+                        .entry("artist".into())
+                        .or_default()
+                        .top_tracks = Loadable::Loaded(vec![track])
+                }
+                "home preview" => app.home.top_tracks = Loadable::Loaded(vec![track]),
+                "top songs" => app.home.top_songs = Loadable::Loaded(vec![track]),
+                "period preview" => {
+                    app.home.top_tracks_by_period[1] = Loadable::Loaded(vec![track])
+                }
+                "period songs" => app.home.top_songs_by_period[2] = Loadable::Loaded(vec![track]),
+                "recommendations" => app.home.recommendations = Loadable::Loaded(vec![track]),
+                "new releases" => app.home.new_release_tracks = Loadable::Loaded(vec![track]),
+                "home recent" => app.home.recently_played = Loadable::Loaded(vec![play]),
+                "recent" => app.recents.items.push(play),
+                "recent view" => app.recents_view = vec![play].into(),
+                "local history" => app.plays.record(track, jiff::Timestamp::now()),
+                "saved episode" => {
+                    expected = PlayableItem::Episode(episode.clone());
+                    app.library.episodes.items.push(SavedEpisode {
+                        episode,
+                        ..Default::default()
+                    });
+                }
+                "search episode" => {
+                    expected = PlayableItem::Episode(episode.clone());
+                    app.search.results = Loadable::Loaded(SearchResults {
+                        episodes: Some(crate::api::models::Page {
+                            items: vec![episode],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+                }
+                "home podcast" => {
+                    expected = PlayableItem::Episode(episode.clone());
+                    app.home.podcasts.push((Show::default(), vec![episode]));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                app.known_queue_item(expected.uri()),
+                Some(expected.clone()),
+                "{source}"
+            );
+            assert_eq!(
+                app.optimistic_queue_item(expected.uri(), "Fallback label"),
+                expected,
+                "{source}"
+            );
+            app.write_queue_adds(vec![expected.uri().into(), expected.uri().into()], 0);
+            let requests = app.backend.take_queue_requests();
+            let [ApiRequest::AddManyToQueue { items, .. }] = requests.as_slice() else {
+                panic!("missing queue request for {source}")
+            };
+            assert_eq!(items, &[Some(expected.clone()), Some(expected)], "{source}");
+            app.backend.shutdown();
+        }
     }
 
     #[test]
