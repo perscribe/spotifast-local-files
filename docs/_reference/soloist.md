@@ -134,6 +134,12 @@ gapless playback or crossfade. Its
 include a cache-size limit and a PipeWire output on Linux; Spotifast does not
 yet expose those as Soloist preferences.
 
+This local-files build starts Soloist with a bounded 1024 MB disk cache,
+separate from the built-in player's audio cache. Keeping more recently played
+audio can help repeat listening when Soloist reuses cached data. It does not
+reserve that amount of RAM, add a memory preload buffer or remove the network
+wait for an uncached song. The limit takes effect the next time Soloist starts.
+
 Library browsing, search and playlist management keep using Spotifast's
 existing Spotify connections. Soloist's loopback API handles basic playback
 controls, state and queue reads. If its event connection drops while Soloist

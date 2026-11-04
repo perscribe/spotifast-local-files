@@ -17,7 +17,11 @@ use crate::player::{EngineConfig, FilePlayer, LocalState, Playback};
 use crate::soloist::Client;
 
 #[derive(Clone, Default)]
-pub(crate) struct Controller(Arc<Mutex<Option<Playing>>>, Arc<AtomicU64>);
+pub(crate) struct Controller(
+    Arc<Mutex<Option<Playing>>>,
+    Arc<AtomicU64>,
+    Arc<tokio::sync::Notify>,
+);
 
 pub(crate) struct Start<'a> {
     pub items: Vec<PlayableItem>,
@@ -31,6 +35,8 @@ pub(crate) struct Start<'a> {
 }
 
 struct Playing {
+    /// Identity of this live session, independent of newer prepared choices.
+    ticket: u64,
     queue: PlayQueue<PlayableItem>,
     files: LocalDecoder,
     soloist: Client,
@@ -129,10 +135,27 @@ fn local(item: &PlayableItem) -> bool {
 
 impl Controller {
     pub(crate) fn reserve(&self) -> u64 {
-        self.1.fetch_add(1, Ordering::SeqCst) + 1
+        let ticket = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+        self.2.notify_waiters();
+        ticket
     }
     pub(crate) fn current(&self, ticket: u64) -> bool {
         self.1.load(Ordering::SeqCst) == ticket
+    }
+
+    /// Wake obsolete preparation immediately, including when a newer choice
+    /// arrived before this future was polled. Register before the generation
+    /// check so there is no lost notification between checking and waiting.
+    pub(crate) async fn superseded(&self, ticket: u64) {
+        loop {
+            let changed = self.2.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.current(ticket) {
+                return;
+            }
+            changed.await;
+        }
     }
     pub(crate) async fn stop(&self) -> bool {
         self.stop_reserved(None).await
@@ -215,6 +238,7 @@ impl Controller {
             .and_then(|device| device.volume_percent)
             .or(device.volume_percent);
         let mut playing = Playing {
+            ticket,
             queue,
             files,
             soloist,
@@ -255,16 +279,24 @@ impl Controller {
             let mut ticks = tokio::time::interval(Duration::from_millis(100));
             loop {
                 tokio::select! {
-                    _ = cancelled.changed() => { if controller.current(ticket) { controller.stop().await; } break; }
+                    _ = cancelled.changed() => {
+                        let mut guard = controller.0.lock().await;
+                        if guard.as_ref().is_some_and(|session| session.ticket == ticket)
+                            && let Some(mut session) = guard.take() {
+                            session.files.stop();
+                            let _ = session.restore_options().await;
+                        }
+                        break;
+                    }
                     _ = ticks.tick() => {}
                 }
                 let mut guard = controller.0.lock().await;
-                if !controller.current(ticket) {
-                    break;
-                }
                 let Some(session) = guard.as_mut() else {
                     break;
                 };
+                if session.ticket != ticket {
+                    break;
+                }
                 match session.tick().await {
                     Ok(true) => notify_tick(None),
                     Ok(false) => {}
@@ -289,6 +321,7 @@ impl Controller {
         let session = guard.as_mut()?;
         let target = match request {
             ApiRequest::Remote { device_id, .. }
+            | ApiRequest::QueueJump { device_id, .. }
             | ApiRequest::AddToQueue { device_id, .. }
             | ApiRequest::AddManyToQueue { device_id, .. } => device_id.as_ref(),
             _ => None,
@@ -308,6 +341,33 @@ impl Controller {
                     queue: session.queue.upcoming().cloned().collect(),
                 }),
             }),
+            ApiRequest::QueueJump { index, uri, .. } => {
+                let position = if session
+                    .queue
+                    .upcoming()
+                    .nth(*index)
+                    .is_some_and(|item| item.uri() == uri)
+                {
+                    Some(*index)
+                } else {
+                    session.queue.upcoming().position(|item| item.uri() == uri)
+                };
+                let result = async {
+                    let position = position.context("The queue changed. Choose the song again.")?;
+                    anyhow::ensure!(
+                        session.queue.jump(position),
+                        "The queue changed. Choose the song again."
+                    );
+                    session.playing = true;
+                    session.start_current(0).await
+                }
+                .await
+                .map_err(failure);
+                Some(ApiResponse::Remote {
+                    action: RemoteAction::Play,
+                    result,
+                })
+            }
             ApiRequest::Remote {
                 action,
                 play: None,
@@ -437,17 +497,15 @@ impl Playing {
             self.soloist
                 .control(json!({"command":"set_shuffle", "enabled":false}))
                 .await?;
+            let requested_at = Instant::now();
             self.soloist
                 .control(json!({"command":"play", "uri":uri}))
                 .await?;
             // Seek only after the requested item has replaced the old one.
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let state = self.soloist.playback().await?;
-                if state.item.as_ref().is_some_and(|item| item.uri() == uri)
-                    && state.is_playing
-                    && state.progress_ms.unwrap_or(u32::MAX) < 2000
-                {
+                let (state, buffering) = self.soloist.playback_status().await?;
+                if confirms_start(&state, buffering, &uri, requested_at.elapsed()) {
                     break;
                 }
                 anyhow::ensure!(
@@ -720,6 +778,19 @@ pub(crate) fn item_from_uri(uri: &str) -> PlayableItem {
     PlayableItem::Track(track)
 }
 
+/// A late acknowledgement can arrive after the first two seconds of audio.
+/// Allow elapsed request time, but still reject an old same-song position and
+/// buffering reports until the requested playback is actually observed.
+fn confirms_start(state: &PlaybackState, buffering: bool, uri: &str, elapsed: Duration) -> bool {
+    let latest = elapsed.as_millis().min(u128::from(u32::MAX)) as u32;
+    !buffering
+        && state.is_playing
+        && state.item.as_ref().is_some_and(|item| item.uri() == uri)
+        && state
+            .progress_ms
+            .is_some_and(|position| position <= latest.saturating_add(2000))
+}
+
 /// Only a fresh Soloist observation can end a song. Wall-clock interpolation
 /// alone would skip a buffering song. Repeat-one protects the remote queue.
 fn soloist_boundary(previous: u32, current: u32, duration: u32) -> bool {
@@ -732,6 +803,36 @@ fn soloist_boundary(previous: u32, current: u32, duration: u32) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn delayed_start_confirmation_rejects_buffering_and_old_same_uri_positions() {
+        let uri = "spotify:track:same";
+        let mut state = PlaybackState {
+            item: Some(item_from_uri(uri)),
+            is_playing: true,
+            progress_ms: Some(4500),
+            ..Default::default()
+        };
+        assert!(confirms_start(&state, false, uri, Duration::from_secs(4)));
+        assert!(!confirms_start(&state, true, uri, Duration::from_secs(4)));
+        assert!(!confirms_start(
+            &state,
+            false,
+            "spotify:track:other",
+            Duration::from_secs(4)
+        ));
+        state.progress_ms = Some(90000);
+        assert!(!confirms_start(&state, false, uri, Duration::from_secs(4)));
+        state.progress_ms = Some(300);
+        assert!(confirms_start(
+            &state,
+            false,
+            uri,
+            Duration::from_millis(400)
+        ));
+        state.is_playing = false;
+        assert!(!confirms_start(&state, false, uri, Duration::from_secs(4)));
+    }
+
     #[tokio::test]
     async fn replacing_mixed_playback_keeps_manual_queue_and_options_without_refetching() {
         use futures_util::{SinkExt, StreamExt};
@@ -739,6 +840,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let queue_reads = Arc::new(AtomicU64::new(0));
+        let played = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let played_by_server = Arc::clone(&played);
         let observed = Arc::clone(&queue_reads);
         let server = tokio::spawn(async move {
             let mut uri = "spotify:track:initial".to_string();
@@ -750,15 +853,19 @@ mod tests {
                     serde_json::from_str(command.to_text().unwrap()).unwrap();
                 let response = match command["command"].as_str().unwrap() {
                     "get_state" => json!({"type":"playback_state", "is_active":true,
-                        "status":"playing", "volume":50, "position":{"position_ms":0},
-                        "item":{"entity_type":"track", "uri":uri,
-                            "decorations":{"playback":{"duration_ms":180000}}}}),
+                        "status":"playing", "volume":50, "position":{"position_ms":if uri.starts_with("spotify:episode:") {2100} else {0}},
+                        "item":{"entity_type":if uri.starts_with("spotify:episode:") {"episode"} else {"track"}, "uri":uri,
+                            "decorations":{"identity":{"name":if uri.starts_with("spotify:episode:") {"Manual episode"} else {""}}, "playback":{"duration_ms":if uri.starts_with("spotify:episode:") {240000} else {180000}}}}}),
                     "get_queue" => {
                         observed.fetch_add(1, Ordering::SeqCst);
                         json!({"type":"queue_changed", "upcoming":[]})
                     }
                     "play" => {
                         uri = command["uri"].as_str().unwrap().to_string();
+                        played_by_server.lock().unwrap().push(uri.clone());
+                        if uri.starts_with("spotify:episode:") {
+                            tokio::time::sleep(Duration::from_millis(2100)).await;
+                        }
                         json!({"type":"command_result", "command":"play"})
                     }
                     other => json!({"type":"command_result", "command":other}),
@@ -799,6 +906,7 @@ mod tests {
             ..Default::default()
         });
         let episode = PlayableItem::Episode(Episode {
+            id: "manual".into(),
             uri: "spotify:episode:manual".into(),
             name: "Manual episode".into(),
             duration_ms: 240000,
@@ -863,6 +971,68 @@ mod tests {
             prepared_item(episode.uri(), Some(&manual)),
             item_from_uri(episode.uri())
         );
+        played.lock().unwrap().clear();
+        let session_ticket = controller.0.lock().await.as_ref().unwrap().ticket;
+        let abandoned_preparation = controller.reserve();
+        let jump_ticket = controller.reserve();
+        assert!(!controller.current(abandoned_preparation));
+        assert!(controller.current(jump_ticket));
+        assert_eq!(
+            controller.0.lock().await.as_ref().unwrap().ticket,
+            session_ticket
+        );
+        let Some(ApiResponse::Remote { result: Ok(()), .. }) = controller
+            .dispatch(&ApiRequest::QueueJump {
+                index: 1,
+                uri: episode.uri().into(),
+                device_id: Some("test".into()),
+            })
+            .await
+        else {
+            panic!("jump failed");
+        };
+        assert_eq!(
+            *played.lock().unwrap(),
+            [episode.uri()],
+            "only the chosen occurrence starts audio"
+        );
+        let Some(ApiResponse::Queue {
+            result: Ok(queue), ..
+        }) = controller.dispatch(&ApiRequest::Queue { seq: 8 }).await
+        else {
+            panic!("missing mixed queue after jump");
+        };
+        assert_eq!(queue.currently_playing, Some(episode.clone()));
+        assert_eq!(
+            queue.queue.as_slice(),
+            std::slice::from_ref(&manual),
+            "metadata and remaining duplicate survive refresh"
+        );
+        let Some(ApiResponse::Remote { result: Err(_), .. }) = controller
+            .dispatch(&ApiRequest::QueueJump {
+                index: 99,
+                uri: "spotify:track:missing".into(),
+                device_id: Some("test".into()),
+            })
+            .await
+        else {
+            panic!("missing row should fail");
+        };
+        assert_eq!(
+            played.lock().unwrap().len(),
+            1,
+            "a stale missing row starts no audio"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if controller.0.lock().await.as_ref().unwrap().confirmed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the current session ticker survives a queue jump reservation");
         assert_eq!(queue_reads.load(Ordering::SeqCst), 1);
         assert!(!controller.stop_reserved(Some(1)).await);
         assert!(controller.0.lock().await.is_some());

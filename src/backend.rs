@@ -162,6 +162,12 @@ pub enum ApiRequest {
     Queue {
         seq: u64,
     },
+    /// Jump to one occurrence without loading intervening queue rows.
+    QueueJump {
+        index: usize,
+        uri: String,
+        device_id: Option<String>,
+    },
     RecentlyPlayed {
         /// Request owner. Home and Recents use separate generation counters,
         /// so generation alone cannot route the response.
@@ -1422,6 +1428,7 @@ impl Backend {
         if matches!(
             request,
             ApiRequest::AlbumQueueTracks { .. }
+                | ApiRequest::QueueJump { .. }
                 | ApiRequest::AddToQueue { .. }
                 | ApiRequest::AddManyToQueue { .. }
         ) {
@@ -4985,7 +4992,8 @@ impl Worker {
             } | ApiRequest::ShufflePlay { .. }
                 | ApiRequest::Transfer { .. }
         );
-        let mixed_ticket = replaces_playback.then(|| mixed.reserve());
+        let mixed_ticket = (replaces_playback || matches!(&request, ApiRequest::QueueJump { .. }))
+            .then(|| mixed.reserve());
         let mixed_config = self.engine_config.clone();
         let mixed_events = self.events.clone();
         let mixed_waker = self.waker.clone();
@@ -5017,12 +5025,11 @@ impl Worker {
         let generation = *session.borrow_and_update();
         tokio::spawn(async move {
             let mixed_session = session.clone();
-            let (response, expired) = tokio::select! {
+            let Some((response, expired)) = (tokio::select! {
                 _ = session.changed() => return,
                 result = async {
                     if mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
-                            return (ApiResponse::Remote { action: RemoteAction::Play,
-                                result: Err(ApiError::Network("A newer playback choice replaced this request".into())) }, Vec::new());
+                        return None;
                     }
                     if let Some(soloist) = &soloist {
                         let requested = match &request {
@@ -5035,10 +5042,14 @@ impl Worker {
                             && device_id.is_some()
                             && soloist.device().is_some_and(|device| device.id == *device_id)
                         {
-                            let prepared = prepare_mixed(MixedSources {
-                                api: &api, made_for_you: &made_for_you, new_releases: &new_releases,
-                                connect: &connect, engine: engine.as_deref(), background_session: &background_session,
-                            }, play, &mixed_config).await;
+                            let prepared = tokio::select! {
+                                biased;
+                                _ = mixed.superseded(mixed_ticket.unwrap_or(0)) => return None,
+                                prepared = prepare_mixed(MixedSources {
+                                    api: &api, made_for_you: &made_for_you, new_releases: &new_releases,
+                                    connect: &connect, engine: engine.as_deref(), background_session: &background_session,
+                                }, play, &mixed_config) => prepared,
+                            };
                             match prepared {
                                 Ok(Some((items, play))) => {
                                     let notify = Arc::new(move |error: Option<String>| {
@@ -5056,13 +5067,13 @@ impl Worker {
                                         ticket: mixed_ticket.unwrap_or(0),
                                     }).await
                                         .map_err(|error| ApiError::Network(format!("{error:#}")));
-                                    return (ApiResponse::Remote { action: RemoteAction::Play, result }, Vec::new());
+                                    return Some((ApiResponse::Remote { action: RemoteAction::Play, result }, Vec::new()));
                                 }
                                 Err(error) => {
                                     if mixed.stop_reserved(mixed_ticket).await {
                                         let _ = mixed_events.send(Event::MixedPlayback(false));
                                     }
-                                    return (ApiResponse::Remote { action: RemoteAction::Play, result: Err(error) }, Vec::new());
+                                    return Some((ApiResponse::Remote { action: RemoteAction::Play, result: Err(error) }, Vec::new()));
                                 }
                                 Ok(None) => {}
                             }
@@ -5071,15 +5082,23 @@ impl Worker {
                             let _ = mixed_events.send(Event::MixedPlayback(false));
                         }
                         if mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
-                            return (ApiResponse::Remote { action: RemoteAction::Play,
-                                result: Err(ApiError::Network("A newer playback choice replaced this request".into())) }, Vec::new());
+                            return None;
                         }
-                        if let Some(response) = mixed.dispatch(&request).await { return (response, Vec::new()); }
-                        if let Some(response) = soloist.dispatch(&request).await { return (response, Vec::new()); }
+                        if let Some(response) = mixed.dispatch(&request).await { return Some((response, Vec::new())); }
+                        if let ApiRequest::QueueJump { index, uri, device_id } = &request {
+                            let result = async {
+                                let session = playback_session(&api, engine.as_deref()).map_err(|_| ApiError::Network(
+                                    "Jumping in Soloist's queue needs this account's playback session. Reconnect playback and try again.".into()))?;
+                                soloist.jump_queue(session, device_id.as_deref(), *index, uri).await
+                                    .map_err(|error| ApiError::Network(format!("Could not jump directly to this queue song: {error:#}")))
+                            }.await;
+                            return Some((ApiResponse::Remote { action: RemoteAction::Play, result }, Vec::new()));
+                        }
+                        if let Some(response) = soloist.dispatch(&request).await { return Some((response, Vec::new())); }
                     }
-                    handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), &background_session, request).await
+                    Some(handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), &background_session, request).await)
                 } => result,
-            };
+            }) else { return; };
             // Apply completion on the command loop. A late response cannot
             // clear or repopulate a session created after sign-out.
             let _ = commands.send(Command::ApiFinished {
@@ -5116,7 +5135,7 @@ impl Worker {
     }
 }
 
-/// Read all playlist pages before deciding whether a local queue is needed.
+/// Read the complete context before deciding whether a local queue is needed.
 /// A partially cached playlist must never become a shortened playback list.
 struct MixedSources<'a> {
     api: &'a ApiGateway,
@@ -5125,6 +5144,105 @@ struct MixedSources<'a> {
     connect: &'a crate::sonos::Controller,
     engine: Option<&'a Engine>,
     background_session: &'a tokio::sync::Semaphore,
+}
+
+/// Prefer the compact read, but do not add its whole timeout in front of the
+/// ordinary API fallback. Both futures stay owned by the request: returning or
+/// cancelling it drops the losing work, without detached background tasks.
+async fn mixed_read_with_fallback<T>(
+    preferred: impl std::future::Future<Output = ApiResult<T>>,
+    fallback: impl std::future::Future<Output = ApiResult<T>>,
+    head_start: Duration,
+) -> ApiResult<T> {
+    tokio::pin!(preferred, fallback);
+    tokio::select! {
+        result = &mut preferred => return match result {
+            Ok(value) => Ok(value),
+            Err(_) => fallback.await,
+        },
+        _ = tokio::time::sleep(head_start) => {}
+    }
+    tokio::select! {
+        result = &mut preferred => match result {
+            Ok(value) => Ok(value),
+            Err(_) => fallback.await,
+        },
+        result = &mut fallback => match result {
+            Ok(value) => Ok(value),
+            Err(error) => preferred.await.or(Err(error)),
+        },
+    }
+}
+
+/// Fetch at most four pages concurrently, through the existing credential and
+/// rate-limit routes. Keep page order and empty item slots, so an unavailable
+/// row or repeated URI never changes the selected occurrence. Only the result
+/// and four in-flight pages are retained; there is no second playlist cache.
+async fn mixed_playlist_pages<F, Fut>(fetch: F) -> ApiResult<Vec<Option<PlayableItem>>>
+where
+    F: Fn(u32) -> Fut,
+    Fut: std::future::Future<Output = ApiResult<Page<PlaylistItem>>>,
+{
+    use futures_util::{StreamExt, stream};
+    let first = fetch(0).await?;
+    let total = first.total;
+    let stride = first.limit;
+    let invalid = || {
+        ApiError::Decode("The playlist changed or returned an incomplete page. Try again.".into())
+    };
+    if first.offset != 0 {
+        return Err(invalid());
+    }
+    // A provider omitting paging dimensions cannot be read ahead safely.
+    // Preserve its explicit next-page chain instead of guessing offsets.
+    if stride == 0 || total == 0 {
+        let mut page = first;
+        let mut rows = Vec::new();
+        loop {
+            let offset = page.offset;
+            let next = page.next_offset();
+            rows.extend(page.items.into_iter().map(|row| row.item.or(row.track)));
+            match next {
+                Some(next) if next > offset => {
+                    page = fetch(next).await?;
+                    if page.offset != next {
+                        return Err(invalid());
+                    }
+                }
+                Some(_) => return Err(invalid()),
+                None => return Ok(rows),
+            }
+        }
+    }
+    let validate = |page: &Page<PlaylistItem>, offset: u32| {
+        page.offset == offset
+            && page.total == total
+            && page.limit == stride
+            && page.items.len() as u32 == stride.min(total.saturating_sub(offset))
+            && page.next.is_some() == (total.saturating_sub(offset) > stride)
+    };
+    if !validate(&first, 0) {
+        return Err(invalid());
+    }
+    let mut rows: Vec<_> = first
+        .items
+        .into_iter()
+        .map(|row| row.item.or(row.track))
+        .collect();
+    let mut pages = stream::iter((stride..total).step_by(stride as usize))
+        .map(|offset| {
+            let fetch = &fetch;
+            async move { (offset, fetch(offset).await) }
+        })
+        .buffered(4);
+    while let Some((offset, page)) = pages.next().await {
+        let page = page?;
+        if !validate(&page, offset) {
+            return Err(invalid());
+        }
+        rows.extend(page.items.into_iter().map(|row| row.item.or(row.track)));
+    }
+    Ok(rows)
 }
 
 async fn prepare_mixed(
@@ -5156,32 +5274,13 @@ async fn prepare_mixed(
     if playlist.is_none() && !explicit_local {
         return Ok(None);
     }
-    let session_rows = if play.local_playlist.is_none()
-        && let Some(id) = playlist
-        && let Ok(session) = playback_session(api, engine)
-        && let Ok(Ok(rows)) = tokio::time::timeout(
-            Duration::from_secs(3),
-            session_reads::mixed_playlist_items(session, id),
-        )
-        .await
-    {
-        match rows {
-            Some(rows) => Some(rows),
-            None => return Ok(None),
-        }
-    } else {
-        None
-    };
-    let mut rows = Vec::new();
+    let rows;
     if playlist.is_some()
         && let Some(cached) = &play.local_playlist
     {
         rows = cached.as_ref().clone();
-    } else if let Some(prepared) = session_rows {
-        rows = prepared;
     } else if let Some(id) = playlist {
-        let mut offset = 0;
-        loop {
+        let pages = mixed_playlist_pages(|offset| async move {
             let (response, _) = handle(
                 api,
                 made_for_you,
@@ -5199,19 +5298,31 @@ async fn prepare_mixed(
             let ApiResponse::PlaylistItems { result, .. } = response else {
                 unreachable!()
             };
-            let page = result?;
-            let next = page.next_offset();
-            rows.extend(page.items.into_iter().map(|row| row.item.or(row.track)));
-            match next {
-                Some(next) if next > offset => offset = next,
-                Some(_) => {
-                    return Err(ApiError::Decode(
-                        "Playlist pagination did not advance".into(),
-                    ));
-                }
-                None => break,
+            result
+        });
+        rows = if let Ok(session) = playback_session(api, engine) {
+            let compact = async {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    session_reads::mixed_playlist_items(session, id),
+                )
+                .await
+                .map_err(|_| ApiError::Network("Compact playlist read timed out".into()))?
+                .map_err(|error| ApiError::Network(error.to_string()))
+            };
+            match mixed_read_with_fallback(
+                compact,
+                async { pages.await.map(Some) },
+                Duration::from_millis(150),
+            )
+            .await?
+            {
+                Some(rows) => rows,
+                None => return Ok(None),
             }
-        }
+        } else {
+            pages.await?
+        };
     } else {
         let uris = if play.uris.is_empty() {
             play.context_uri.iter().cloned().collect()
@@ -5342,6 +5453,7 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         ApiRequest::Devices
         | ApiRequest::PlaybackState { .. }
         | ApiRequest::Queue { .. }
+        | ApiRequest::QueueJump { .. }
         | ApiRequest::Remote { .. }
         | ApiRequest::Transfer { .. }
         | ApiRequest::ShufflePlay { .. }
@@ -5917,6 +6029,13 @@ async fn handle(
         ApiRequest::PlaybackState { seq } => ApiResponse::PlaybackState {
             seq,
             result: routed!(playback_state()),
+        },
+        ApiRequest::QueueJump { .. } => ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Err(ApiError::Network(
+                "The local queue is unavailable. Refresh the queue and choose the song again."
+                    .into(),
+            )),
         },
         ApiRequest::Queue { seq } => ApiResponse::Queue {
             seq,
@@ -9919,6 +10038,223 @@ fn playback_account_matches(credentials: &Credentials, account: Option<AccountId
 mod session_tests {
     use super::*;
     use crate::session_reads::Failure;
+
+    #[tokio::test]
+    async fn mixed_playlist_pages_overlap_reads_without_reordering_or_losing_late_files() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let first_batch = Arc::new(tokio::sync::Barrier::new(4));
+        let last_ready = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let read = mixed_playlist_pages(|offset| {
+            let active = Arc::clone(&active);
+            let maximum = Arc::clone(&maximum);
+            let first_batch = Arc::clone(&first_batch);
+            let last_ready = Arc::clone(&last_ready);
+            let completed = Arc::clone(&completed);
+            async move {
+                if offset > 0 {
+                    let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    maximum.fetch_max(concurrent, Ordering::SeqCst);
+                    if offset <= 8 {
+                        first_batch.wait().await;
+                    }
+                    if offset == 2 {
+                        last_ready.notified().await;
+                    }
+                    completed.lock().unwrap().push(offset);
+                    if offset == 8 {
+                        last_ready.notify_one();
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+                Ok(Page {
+                    items: (offset..offset + 2)
+                        .map(|index| PlaylistItem {
+                            item: (index != 3).then(|| {
+                                crate::mixed_playback::item_from_uri(match index {
+                                    0 | 4 => "spotify:track:duplicate",
+                                    11 => "spotify:local:A:B:C:180",
+                                    _ => "spotify:track:other",
+                                })
+                            }),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    offset,
+                    limit: 2,
+                    total: 12,
+                    next: (offset < 10).then(|| "next".into()),
+                })
+            }
+        });
+        let rows = tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .expect("page reads must overlap")
+            .unwrap();
+        assert_eq!(maximum.load(Ordering::SeqCst), 4);
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows[0], rows[4]);
+        assert!(rows[3].is_none());
+        assert_eq!(rows[11].as_ref().unwrap().uri(), "spotify:local:A:B:C:180");
+        let completed = completed.lock().unwrap();
+        assert!(
+            completed.iter().position(|offset| *offset == 8)
+                < completed.iter().position(|offset| *offset == 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn superseded_mixed_preparation_drops_all_in_flight_pages() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Active(Arc<AtomicUsize>);
+        impl Drop for Active {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let controller = crate::mixed_playback::Controller::default();
+        let ticket = controller.reserve();
+        let active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), async {
+            let read = mixed_playlist_pages(|offset| {
+                let active = Arc::clone(&active);
+                let started = Arc::clone(&started);
+                let controller = controller.clone();
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    if offset == 0 {
+                        return Ok(Page {
+                            items: vec![PlaylistItem::default(); 2],
+                            total: 40,
+                            limit: 2,
+                            offset: 0,
+                            next: Some("next".into()),
+                        });
+                    }
+                    let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _active = Active(active);
+                    if count == 4 {
+                        controller.reserve();
+                    }
+                    std::future::pending::<ApiResult<Page<PlaylistItem>>>().await
+                }
+            });
+            tokio::select! {
+                biased;
+                _ = controller.superseded(ticket) => true,
+                _ = read => false,
+            }
+        })
+        .await
+        .expect("new play must cancel outstanding page reads immediately");
+        assert!(cancelled);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            5,
+            "no later page batch starts"
+        );
+        // A cancellation that happened before polling the waiter is not lost.
+        tokio::time::timeout(Duration::from_secs(1), controller.superseded(ticket))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_playlist_pages_reject_incomplete_or_changed_contexts() {
+        for malformed in ["offset", "total", "rows", "next"] {
+            let result = mixed_playlist_pages(|offset| async move {
+                let mut page = Page {
+                    items: vec![PlaylistItem::default(); 2],
+                    offset,
+                    limit: 2,
+                    total: 4,
+                    next: (offset == 0).then(|| "next".into()),
+                };
+                if offset > 0 {
+                    match malformed {
+                        "offset" => page.offset = 0,
+                        "total" => page.total = 5,
+                        "rows" => {
+                            page.items.pop();
+                        }
+                        "next" => page.next = Some("unexpected continuation".into()),
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(page)
+            })
+            .await;
+            assert!(matches!(result, Err(ApiError::Decode(_))), "{malformed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_playlist_fallback_does_not_wait_for_a_stalled_preferred_read() {
+        struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = Dropped(Arc::clone(&dropped));
+        let preferred = async move {
+            let _guard = guard;
+            std::future::pending::<ApiResult<u32>>().await
+        };
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                mixed_read_with_fallback(preferred, async { Ok(42) }, Duration::ZERO),
+            )
+            .await
+            .expect("fallback must not wait for the preferred read")
+            .unwrap(),
+            42
+        );
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn mixed_playlist_read_recovers_when_either_source_fails() {
+        let failed = || ApiError::Network("unavailable".into());
+        assert_eq!(
+            mixed_read_with_fallback(async { Err(failed()) }, async { Ok(7) }, Duration::ZERO)
+                .await
+                .unwrap(),
+            7
+        );
+        let (release, wait) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            mixed_read_with_fallback(
+                async {
+                    wait.await.unwrap();
+                    Ok(8)
+                },
+                async {
+                    release.send(()).unwrap();
+                    Err(failed())
+                },
+                Duration::ZERO,
+            )
+            .await
+            .unwrap(),
+            8
+        );
+        assert!(
+            mixed_read_with_fallback::<()>(
+                async { Err(failed()) },
+                async { Err(failed()) },
+                Duration::ZERO,
+            )
+            .await
+            .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn prepared_playback_needs_neither_spotify_reads_nor_a_folder_rescan() {

@@ -70,6 +70,41 @@ pub async fn receive_reconnecting(socket: &mut Socket, port: u16) -> Result<(Opt
     }
 }
 
+fn queue_jump_command(queue: &Value, index: usize, uri: &str) -> Result<Value> {
+    let upcoming = queue["upcoming"]
+        .as_array()
+        .context("Missing Soloist queue")?;
+    // Match the displayed rows (entries with usable metadata) and preserve
+    // the exact duplicate occurrence when its row still matches.
+    let entries: Vec<_> = upcoming
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry["item"]["entity_type"].as_str(),
+                Some("track" | "episode")
+            )
+        })
+        .collect();
+    let entry = entries
+        .get(index)
+        .copied()
+        .filter(|entry| entry["item"]["uri"] == uri)
+        .or_else(|| {
+            entries
+                .iter()
+                .copied()
+                .find(|entry| entry["item"]["uri"] == uri)
+        })
+        .context("The queue changed. Choose the song again.")?;
+    let uid = entry["uid"]
+        .as_str()
+        .filter(|uid| !uid.is_empty() && *uid != uri)
+        .context(
+            "Soloist did not provide a unique queue occurrence. Refresh the queue and try again.",
+        )?;
+    Ok(json!({"command":{"endpoint":"skip_next","track":{"uri":uri,"uid":uid}}}))
+}
+
 #[derive(Default)]
 struct Endpoint {
     port: Option<u16>,
@@ -127,6 +162,48 @@ impl Client {
             playback(&state, device, self.audio_delay_ms.load(Ordering::Relaxed))?,
             buffering,
         ))
+    }
+
+    /// Soloist's WebSocket skip_next has no target. Use its fresh occurrence UID
+    /// with Connect's SkipNextCommand.track instead of loading each skipped song.
+    pub(crate) async fn jump_queue(
+        &self,
+        session: &librespot_core::session::Session,
+        device_id: Option<&str>,
+        index: usize,
+        uri: &str,
+    ) -> Result<()> {
+        let _guard = self.serial.lock().await;
+        let (port, device) = {
+            let endpoint = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
+            anyhow::ensure!(endpoint.active, "Soloist is no longer the active player");
+            (
+                endpoint.port.context("Soloist is not ready")?,
+                endpoint.device.clone().context("Soloist is not verified")?,
+            )
+        };
+        anyhow::ensure!(
+            device_id.is_some() && device_id == device.id.as_deref(),
+            "The playback device changed. Choose the song again."
+        );
+        let queue = self
+            .rpc_unlocked(
+                port,
+                json!({"command":"get_queue", "limit":0}),
+                Some("queue_changed"),
+            )
+            .await?;
+        let body = queue_jump_command(&queue, index, uri)?;
+        crate::sonos::command(
+            session,
+            device_id.context("Missing playback device")?,
+            &body,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("Soloist rejected the direct queue jump: {error}"))?;
+        self.rpc_unlocked(port, json!({"command":"play"}), None)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn manual_queue(&self) -> Result<Vec<PlayableItem>> {
@@ -474,6 +551,36 @@ fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<Playback
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queue_jump_selects_exact_duplicate_uid_and_rejects_missing_occurrences() {
+        let entry = |uid, uri, kind| json!({"uid":uid,"source":"context", "item":{"uri":uri,"entity_type":kind}});
+        let queue = json!({"upcoming":[
+            entry("first", "spotify:track:same", "track"),
+            entry("episode", "spotify:episode:middle", "episode"),
+            entry("second", "spotify:track:same", "track"),
+            entry("tail", "spotify:track:tail", "track")
+        ]});
+        assert_eq!(
+            queue_jump_command(&queue, 2, "spotify:track:same").unwrap(),
+            json!({"command":{"endpoint":"skip_next","track":{"uri":"spotify:track:same","uid":"second"}}})
+        );
+        assert_eq!(
+            queue_jump_command(&queue, 8, "spotify:episode:middle").unwrap()["command"]["track"]["uid"],
+            "episode"
+        );
+        assert!(queue_jump_command(&queue, 0, "spotify:track:absent").is_err());
+        for uid in ["", "spotify:track:same"] {
+            assert!(
+                queue_jump_command(
+                    &json!({"upcoming":[entry(uid, "spotify:track:same", "track")]}),
+                    0,
+                    "spotify:track:same"
+                )
+                .is_err()
+            );
+        }
+    }
+
     /// A moving position is ahead of what is heard by our queue's delay.
     #[test]
     fn a_playing_position_is_held_back_by_the_route_s_delay() {

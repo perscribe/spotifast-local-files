@@ -25,6 +25,11 @@ use std::{
 };
 use tokio::sync::watch;
 
+// Keep more recently played audio on disk for repeat listening. This bounds
+// Soloist's disk cache, not its RAM or prebuffer; cold streams still use the
+// network. The documented CLI expresses this limit in MB.
+const DISK_CACHE_LIMIT_MB: &str = "1024";
+
 /// No Debug: a personal Soloist key is a usable secret.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Key {
@@ -425,7 +430,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
             "--ws",
             "127.0.0.1:0",
             "--cache-size",
-            "512",
+            DISK_CACHE_LIMIT_MB,
         ])
         .arg("--data-dir")
         .arg(data)

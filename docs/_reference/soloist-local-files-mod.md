@@ -42,8 +42,14 @@ For a partially loaded playlist, the same-account Spotify access session can
 check its URI list in pages of 1,000 without downloading every song's details.
 A catalogue-only result goes straight to ordinary Soloist playback. A mixed
 playlist resolves song details in one batch, retaining duplicate positions.
-If that session read is unavailable, the existing paginated API remains the
-fallback and can still take longer on a cold playlist.
+If the compact read has not answered after a short head start, the existing
+paginated API starts alongside it. The first successful complete result is
+used, and the other request is cancelled. API pages are read at most four at
+a time through the existing credential budgets and rate-limit handling,
+retaining playlist order, duplicate occurrences and unavailable row slots.
+Incomplete or changed paging results are rejected instead of shortening the
+queue. This reduces serial network waits without keeping another playlist
+cache; cold playlist playback still needs a complete context read.
 The folder index is shared with the library instead of rescanned per click.
 Sorted or filtered mixed lists and manual queue additions carry already
 loaded song and episode details with their URIs, so upcoming rows retain
@@ -89,3 +95,19 @@ and `live_soloist_and_file_handoffs`. They require
 catalogue song, and an empty manual queue. The handoff test changes playback
 temporarily and restores the song and controls, but does not restore the
 remote playlist context.
+
+## Selecting a queue row
+
+For this mod's mixed queue, selecting Next up advances occurrences in memory
+and starts only the selected song, retaining the remaining manual/context
+order, repeat/shuffle settings, and Previous history. A newer selection also
+cancels obsolete playlist preparation without stopping the active queue ticker.
+
+For ordinary owned Soloist playback, the app reads the live queue and sends
+one Connect `skip_next` with the chosen entry's URI and UID through the signed-in
+account's playback session. This path requires native verification against the
+bundled Soloist version; a missing unique UID or rejected command reports an
+error instead of issuing a series of audible skips. Row index plus URI resolves
+the click against the live queue, so a simultaneous queue change involving
+identical duplicates remains ambiguous. The built-in librespot player and other
+remote devices retain their existing skip behavior and Previous history.

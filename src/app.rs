@@ -7357,13 +7357,20 @@ impl App {
         }
         self.expect_track(uri.clone(), 0);
         self.queue_start_pending = Some(self.target());
-        self.set_play_pending(vec![uri]);
+        self.set_play_pending(vec![uri.clone()]);
         self.optimistic_playing = Some((true, Instant::now()));
         match self.target() {
             Target::Local => {
                 for _ in 0..skips {
                     self.backend.player(PlayerCommand::Next);
                 }
+            }
+            Target::Remote(device_id) if self.targets_own_soloist() => {
+                self.backend.api(ApiRequest::QueueJump {
+                    index: skips - 1,
+                    uri,
+                    device_id,
+                });
             }
             Target::Remote(device_id) => {
                 // With nothing to act on, one call earns the "pick
@@ -20647,6 +20654,42 @@ mod tests {
             "hand-queued songs consumed by the jump are let go"
         );
         assert!(app.play_pending("spotify:track:c"));
+    }
+
+    #[test]
+    fn soloist_queue_row_sends_one_jump_for_the_exact_duplicate() {
+        let mut app = headless_app();
+        app.local_ready = false;
+        app.selected_device = Some("soloist".into());
+        app.soloist_device_id = Some("soloist".into());
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                item: Some(queued_song("spotify:track:current")),
+                is_playing: true,
+                device: Some(Device {
+                    id: Some("soloist".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.queue = loaded_queue(
+            "spotify:track:current",
+            &[
+                "spotify:track:same",
+                "spotify:track:between",
+                "spotify:track:same",
+                "spotify:track:tail",
+            ],
+        );
+        app.play_queue_item(2, "spotify:track:same".into());
+        assert!(
+            matches!(app.backend.take_queue_requests().as_slice(), [ApiRequest::QueueJump { index: 2, uri, device_id: Some(id) }] if uri == "spotify:track:same" && id == "soloist")
+        );
+        assert!(app.backend.take_player_commands().is_empty());
+        assert!(app.backend.take_remote_play_requests().is_empty());
+        assert_eq!(queue_uris(&app).1, ["spotify:track:tail"]);
     }
 
     /// The click names a song: when the rows have shifted under the

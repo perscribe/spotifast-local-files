@@ -84,6 +84,17 @@ impl<T> Queue<T> {
             .collect()
     }
 
+    /// Consume a displayed occurrence without starting any intervening audio.
+    pub fn jump(&mut self, index: usize) -> bool {
+        if self.upcoming().nth(index).is_none() {
+            return false;
+        }
+        for _ in 0..=index {
+            self.advance(false);
+        }
+        true
+    }
+
     pub fn advance(&mut self, natural: bool) -> bool {
         if natural && self.repeat == Repeat::Track {
             return true;
@@ -167,6 +178,40 @@ impl<T> Queue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_jump_preserves_occurrences_manual_tail_and_repeat() {
+        for repeat in [Repeat::Off, Repeat::Track, Repeat::Context] {
+            let mut queue = Queue::new(vec!["start", "same", "middle", "same", "tail"], 0).unwrap();
+            queue.repeat = repeat;
+            queue.add("manual");
+            queue.add("same");
+            queue.add("manual-tail");
+            assert!(queue.jump(1));
+            assert_eq!(queue.current(), &"same");
+            assert_eq!(
+                queue.upcoming().copied().collect::<Vec<_>>(),
+                ["manual-tail", "same", "middle", "same", "tail"]
+            );
+            assert!(queue.jump(3));
+            assert_eq!(queue.current, 3, "the second context duplicate was chosen");
+            assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["tail"]);
+            assert_eq!(queue.repeat, repeat);
+            assert!(!queue.jump(9));
+            assert_eq!(queue.current(), &"same");
+            assert!(queue.previous());
+            assert_eq!(queue.current(), &"middle");
+        }
+    }
+
+    #[test]
+    fn queue_jump_keeps_the_shuffled_tail_order() {
+        let mut queue = Queue::new(vec![0, 1, 2, 3, 4], 0).unwrap();
+        assert!(queue.reorder(vec![0, 3, 1, 4, 2]));
+        assert!(queue.jump(1));
+        assert_eq!(queue.current(), &1);
+        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), [4, 2]);
+    }
 
     #[test]
     fn replacing_context_moves_pending_manual_occurrences_only() {
