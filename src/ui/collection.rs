@@ -772,6 +772,10 @@ fn view_context(base: &RowContext, view_uris: Option<&Arc<[String]>>) -> RowCont
 }
 
 pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
+    if table.page == Page::LocalFiles {
+        table_contents(app, ui, table);
+        return;
+    }
     let palette = app.palette;
     let locale = app.locale;
     if table.items.is_empty() && !app.network_reachable {
@@ -2505,6 +2509,111 @@ fn extend_liked_rows(app: &mut App, revision: u64, names: u64) -> Option<Arc<Vec
     let items = Arc::clone(&cached.items);
     app.retain_table_rows(&Page::LikedSongs);
     Some(items)
+}
+
+pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
+    let items = Arc::clone(&app.local_file_rows);
+    let locale = app.locale;
+    let title = gettext(locale, "Local files");
+    hero(
+        app,
+        ui,
+        Hero {
+            images: HeroImages::default(),
+            liked: false,
+            kind: gettext(locale, "Playlist"),
+            title: &title,
+            description: Some(
+                "Songs on this computer. Right-click a song to add it to another playlist.".into(),
+            ),
+            byline: vec![(
+                songs_and_duration(locale, items.len() as u32, total_duration(&items)),
+                None,
+            )],
+            byline_tooltip: None,
+            avatar: None,
+            round: false,
+        },
+    );
+    let filter_id = egui::Id::new("local-files-filter");
+    let mut filter = ui
+        .data(|data| data.get_temp::<String>(filter_id))
+        .unwrap_or_default();
+    let needle = filter.trim().to_lowercase();
+    let sort = app.table_sorts.get(&Page::LocalFiles).copied();
+    let view = prepare_table_view(
+        ui,
+        app,
+        &Page::LocalFiles,
+        &items,
+        ViewOptions {
+            needle: &needle,
+            sort,
+            plays_shown_rows: true,
+        },
+        app.local_files_revision,
+    );
+    actions_row(
+        app,
+        ui,
+        Actions {
+            play_uri: Some(crate::local_library::URI.into()),
+            view: view.view_uris.clone(),
+            saved: None,
+            saved_icons: (Icon::Heart, Icon::HeartFilled),
+            saved_tooltips: Default::default(),
+            owned_playlist: None,
+            reload: None,
+            name: &title,
+            save_radio: None,
+            plays_shown_rows: true,
+        },
+        Some(&mut filter),
+    );
+    ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+    ui.horizontal(|ui| {
+        if ui.button(gettext(locale, "Choose folder")).clicked() {
+            app.actions.push(Action::ChooseLocalFilesFolder);
+        }
+        if ui.button(gettext(locale, "Refresh")).clicked() {
+            app.actions.push(Action::Reload(Page::LocalFiles));
+        }
+    });
+    if items.is_empty() {
+        let text = if app.settings.local_files_folder().is_none() {
+            "Choose a folder to see your local songs here."
+        } else if app.local_files.is_none() {
+            "Scanning local files…"
+        } else {
+            "No supported songs found. Choose another folder or refresh after adding files."
+        };
+        ui.label(text);
+    }
+    table(
+        app,
+        ui,
+        Table {
+            items: &items,
+            row_offset: 0,
+            pagination: None,
+            context: RowContext::Context {
+                uri: crate::local_library::URI.into(),
+                editable_playlist: None,
+            },
+            show_album: true,
+            show_cover: true,
+            show_added: false,
+            show_added_by: false,
+            show_plays: false,
+            page: Page::LocalFiles,
+            loading: false,
+            error: None,
+            can_load_more: false,
+            filter: &filter,
+            items_revision: app.local_files_revision,
+            plays_shown_rows: true,
+        },
+    );
 }
 
 pub fn liked(app: &mut App, ui: &mut egui::Ui) {

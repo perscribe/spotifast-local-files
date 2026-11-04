@@ -223,6 +223,15 @@ pub struct PlayRequest {
     pub offset_uri: Option<String>,
     pub offset_position: Option<u32>,
     pub position_ms: u32,
+    /// Complete, current playlist rows, or metadata in explicit URI order.
+    /// An empty list certifies a catalogue-only playlist without copying its
+    /// metadata. Never sent to Spotify.
+    pub local_playlist: Option<Arc<Vec<Option<PlayableItem>>>>,
+    /// Share the existing folder index rather than scanning tags on every click.
+    pub local_files: Option<(
+        std::path::PathBuf,
+        Arc<std::collections::HashMap<String, std::path::PathBuf>>,
+    )>,
 }
 
 impl PlayRequest {

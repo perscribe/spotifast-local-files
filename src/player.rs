@@ -492,6 +492,107 @@ pub struct Engine {
     carrying: std::sync::atomic::AtomicBool,
 }
 
+/// A file-only decoder. It has no Connect state machine and never authenticates
+/// or loads a catalogue URI, so pausing Soloist for a file keeps it selected.
+pub(crate) struct FilePlayer {
+    kept: KeptPlayer,
+    events: tokio::sync::mpsc::UnboundedReceiver<PlayerEvent>,
+    request_id: Option<u64>,
+    finished: bool,
+}
+
+impl FilePlayer {
+    pub(crate) fn new(config: &EngineConfig) -> Result<Self> {
+        let session = Session::new(SessionConfig::default(), None);
+        let notify: Notify = Arc::new(|_| {});
+        let (player, mixer, state, audio) = Engine::start_player(config, &session, &notify)?;
+        let events = player.get_player_event_channel();
+        mixer.set_volume(config.initial_volume);
+        Ok(Self {
+            kept: KeptPlayer {
+                player,
+                mixer,
+                state,
+                audio,
+            },
+            events,
+            request_id: None,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn load(&mut self, uri: &str, position: u32, playing: bool) -> Result<()> {
+        let uri = SpotifyUri::from_uri(uri)?;
+        anyhow::ensure!(
+            matches!(uri, SpotifyUri::Local { .. }),
+            "Expected a local file"
+        );
+        while self.events.try_recv().is_ok() {}
+        self.request_id = None;
+        self.finished = false;
+        *self.kept.state.lock().unwrap_or_else(|p| p.into_inner()) = LocalState {
+            loading: true,
+            playback: Playback::Loading,
+            ..LocalState::default()
+        };
+        self.kept.player.load(uri, playing, position);
+        Ok(())
+    }
+
+    pub(crate) fn state(&self) -> LocalState {
+        self.kept
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn ended(&mut self) -> bool {
+        while let Ok(event) = self.events.try_recv() {
+            if let PlayerEvent::PlayRequestIdChanged { play_request_id } = event {
+                self.request_id = Some(play_request_id);
+            } else if event.get_play_request_id() == self.request_id
+                && matches!(event, PlayerEvent::EndOfTrack { .. })
+            {
+                self.finished = true;
+            }
+        }
+        self.finished
+    }
+
+    pub(crate) fn pause(&self) {
+        self.kept.player.pause();
+    }
+    pub(crate) fn play(&self) {
+        self.kept.player.play();
+    }
+    pub(crate) fn seek(&self, position: u32) {
+        self.kept.player.seek(position);
+    }
+    pub(crate) fn volume(&self, volume: u16) {
+        self.kept.mixer.set_volume(volume);
+    }
+    pub(crate) fn stop(&self) {
+        self.kept.stop();
+    }
+
+    pub(crate) async fn stop_and_wait(&self) -> Result<()> {
+        self.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.state().playback != Playback::Stopped {
+            anyhow::ensure!(Instant::now() < deadline, "The local decoder did not stop");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FilePlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl Engine {
     pub(crate) fn credentials(&self) -> Option<Credentials> {
         self.session.cache().and_then(|cache| cache.credentials())
@@ -1433,6 +1534,91 @@ fn read_lyrics(bytes: &[u8]) -> (Option<serde_json::Value>, String) {
 
 #[cfg(test)]
 mod tests {
+    /// Opt-in hardware test. No Spotify session or credential is opened.
+    /// Set SPOTIFAST_TEST_LOCAL_FOLDER to a folder containing tagged music.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a local music folder and an audio output"]
+    async fn file_decoder_plays_seeks_pauses_and_finishes_without_connect() {
+        let folder =
+            PathBuf::from(std::env::var_os("SPOTIFAST_TEST_LOCAL_FOLDER").expect("test folder"));
+        let lookup =
+            librespot_playback::local_file::create_local_file_lookup(std::slice::from_ref(&folder));
+        let mut tracks: Vec<_> = lookup.iter().map(|(uri, _)| uri.clone()).collect();
+        tracks.sort_by_key(|uri| uri.to_uri());
+        let uri = tracks
+            .into_iter()
+            .find(
+                |uri| matches!(uri, SpotifyUri::Local { duration, .. } if duration.as_secs() > 10),
+            )
+            .expect("a music file longer than ten seconds");
+        let config = EngineConfig {
+            buffer_ms: crate::sink::DEFAULT_BUFFER_MS,
+            tap: AudioTap::new(),
+            eq: crate::eq::shared(),
+            device_name: "Spotifast file decoder test".into(),
+            bitrate_kbps: 320,
+            normalisation: false,
+            autoplay: false,
+            gapless: false,
+            audio_device: None,
+            initial_volume: 0,
+            volume_dir: PathBuf::new(),
+            audio_cache_dir: None,
+            audio_cache_limit: None,
+            proxy: crate::settings::ProxyConfig::Off,
+            local_files: Some(folder),
+        };
+        let mut player = FilePlayer::new(&config).unwrap();
+        player.load(&uri.to_uri(), 0, true).unwrap();
+        async fn wait_for(player: &FilePlayer, predicate: impl Fn(&LocalState) -> bool) {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let state = player.state();
+                    assert!(state.error.is_none(), "decoder error: {:?}", state.error);
+                    if predicate(&state) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("decoder state timeout");
+        }
+        wait_for(&player, |state| {
+            state.playback == Playback::Playing && state.position_now() > 600
+        })
+        .await;
+        assert!(
+            config
+                .tap
+                .window(2048, 0)
+                .iter()
+                .any(|sample| sample.abs() > 0.00001),
+            "no decoded PCM reached the output tap"
+        );
+        player.pause();
+        wait_for(&player, |state| state.playback == Playback::Paused).await;
+        player.seek(5000);
+        wait_for(&player, |state| state.position_ms.abs_diff(5000) < 250).await;
+        player.play();
+        wait_for(&player, |state| state.playback == Playback::Playing).await;
+        let duration = player.state().track.unwrap().duration_ms;
+        player.seek(duration.saturating_sub(1200));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !player.ended() {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("end-of-track event");
+        assert!(
+            player.ended(),
+            "completion remains visible until the next load"
+        );
+        player.stop_and_wait().await.unwrap();
+        assert_eq!(player.state().playback, Playback::Stopped);
+    }
+
     #[test]
     fn loading_another_song_keeps_repeat_with_or_without_shuffle() {
         for shuffle in [None, Some(false), Some(true)] {

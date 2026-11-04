@@ -718,6 +718,18 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
 /// reflecting the visible rows. Text search stays flat so matches in
 /// collapsed folders remain reachable. Liked Songs belongs to the account.
 fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<Entry>) {
+    if app.settings.local_files_folder().is_some()
+        && (needle.is_empty() || "local files".contains(needle))
+    {
+        let mut local = liked_entry(app);
+        local.name = gettext(app.locale, "Local files").into_owned();
+        local.subtitle = app.locale.song_count(app.local_file_rows.len() as u32);
+        local.grid_subtitle = local.subtitle.clone();
+        local.page = Page::LocalFiles;
+        local.uri = crate::local_library::URI.into();
+        local.liked = false;
+        entries.push(local);
+    }
     let liked = liked_entry(app);
     if needle.is_empty() || liked.name.to_lowercase().contains(needle) {
         entries.push(liked);
@@ -2013,6 +2025,34 @@ fn library_grid(
 }
 
 fn entry_menu(app: &mut App, response: &egui::Response, entry: &Entry, custom_order: bool) {
+    if entry.page == Page::LocalFiles {
+        egui::Popup::context_menu(response)
+            .frame(super::widgets::menu_frame(&app.palette))
+            .show(|ui| {
+                if super::widgets::menu_item(
+                    ui,
+                    &app.palette,
+                    Some(Icon::PlayFilled),
+                    &gettext(app.locale, "Play"),
+                ) {
+                    app.actions.push(Action::PlayContext {
+                        uri: crate::local_library::URI.into(),
+                        offset_uri: None,
+                        offset_index: None,
+                    });
+                }
+                if super::widgets::menu_item(
+                    ui,
+                    &app.palette,
+                    None,
+                    &gettext(app.locale, "Refresh"),
+                ) {
+                    app.actions.push(Action::Reload(Page::LocalFiles));
+                }
+                pin_menu(app, ui, entry.ordering_key());
+            });
+        return;
+    }
     if !entry.uri.is_empty() {
         let owned_playlist = entry
             .owned

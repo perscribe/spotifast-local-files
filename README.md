@@ -4,6 +4,12 @@
 
 <h1 align="center">Spotifast</h1>
 
+This Perscribe modification adds a **Local files** playlist to Your Library
+after a folder is selected in Settings. Browse, filter, play, or right-click
+its songs to add them to other playlists while keeping Soloist for Spotify
+audio. See [the mod guide](docs/_reference/soloist-local-files-mod.md) for
+requirements and current limitations.
+
 <p align="center"><strong>Spotify, native and fast.</strong><br>A lightweight music app for Linux, macOS, and Windows.</p>
 
 <p align="center">

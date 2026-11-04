@@ -85,6 +85,73 @@ pub struct Client {
     audio_delay_ms: Arc<AtomicU32>,
 }
 impl Client {
+    pub(crate) fn device(&self) -> Option<Device> {
+        self.endpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .device
+            .clone()
+    }
+
+    pub(crate) async fn control(&self, body: Value) -> Result<()> {
+        let port = self
+            .endpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .port
+            .context("Soloist is not ready")?;
+        let command = body["command"].as_str().unwrap_or("control").to_owned();
+        self.rpc(port, body, None)
+            .await
+            .with_context(|| format!("Soloist {command} failed"))?;
+        Ok(())
+    }
+
+    pub(crate) async fn playback(&self) -> Result<PlaybackState> {
+        Ok(self.playback_status().await?.0)
+    }
+
+    pub(crate) async fn playback_status(&self) -> Result<(PlaybackState, bool)> {
+        let (port, device) = {
+            let endpoint = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
+            (
+                endpoint.port.context("Soloist is not ready")?,
+                endpoint.device.clone().context("Soloist is not verified")?,
+            )
+        };
+        let state = self
+            .rpc(port, json!({"command":"get_state"}), Some("playback_state"))
+            .await?;
+        let buffering = state["status"] == "buffering";
+        Ok((
+            playback(&state, device, self.audio_delay_ms.load(Ordering::Relaxed))?,
+            buffering,
+        ))
+    }
+
+    pub(crate) async fn manual_queue(&self) -> Result<Vec<PlayableItem>> {
+        let port = self
+            .endpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .port
+            .context("Soloist is not ready")?;
+        let queue = self
+            .rpc(
+                port,
+                json!({"command":"get_queue", "limit":0}),
+                Some("queue_changed"),
+            )
+            .await?;
+        Ok(queue["upcoming"]
+            .as_array()
+            .context("Missing Soloist queue")?
+            .iter()
+            .filter(|entry| entry["source"] == "queue")
+            .filter_map(|entry| item(&entry["item"]))
+            .collect())
+    }
+
     pub fn bind(&self, device: Option<Device>) {
         self.endpoint
             .write()

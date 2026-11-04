@@ -1,0 +1,88 @@
+---
+title: Soloist Local Files Mod
+description: Experimental mixed playlist playback in the perscribe modification.
+---
+
+This experimental modification keeps Spotify catalogue audio on Soloist and
+uses a separate file decoder for local songs. In Settings, choose the folder
+containing the files while keeping Soloist enabled. The folder is scanned
+using the same metadata matching as built-in playback.
+
+The selected folder appears as **Local files** in Your Library. It is an
+automatically generated playlist, with title/artist/album filtering, sorting,
+multi-selection, and normal song menus. Use **Refresh** after changing files,
+or **Choose folder** to select another source. No music is copied or uploaded.
+Right-click a song or selection and use **Add to playlist**, or drag songs to
+an editable playlist in the library. Duplicate confirmation still applies.
+
+Adding local songs requires the same-account Spotify access session (available
+alongside Soloist). The mod writes their `spotify:local:` metadata through the
+existing session playlist service, against a freshly read playlist revision.
+A mixed selection is inserted as one ordered change, with no automatic retry.
+A timeout asks you to refresh before trying again. Other computers need their
+own matching music files; the library's Local files playlist itself is local.
+
+Settings retains **Local files** with **Choose folder**, **Open folder**, and
+**Remove**. Changing the directory rescans it and replaces the generated
+library rows. Removing the source does not delete any music files.
+
+Playlist edits are saved to the same Spotify account used by the official
+desktop and phone apps. A local playlist entry carries metadata, not audio.
+To play it on a phone, copy the matching audio file to that phone and enable
+Local audio files in Spotify. See [Spotify's local-file instructions](https://support.spotify.com/article/local-files/).
+
+This mod is compiled into Spotifast, not loaded as an extension. Installing
+an upstream update replaces the modification. Update by applying and testing
+the patch against the new upstream version, then using the resulting mod
+build. The provided build script pins v0.17.1 and deliberately rejects a
+different source revision; it does not assume future patches are compatible.
+
+Playback reuses complete, current playlist rows already in the interface.
+For a partially loaded playlist, the same-account Spotify access session can
+check its URI list in pages of 1,000 without downloading every song's details.
+A catalogue-only result goes straight to ordinary Soloist playback. A mixed
+playlist resolves song details in one batch, retaining duplicate positions.
+If that session read is unavailable, the existing paginated API remains the
+fallback and can still take longer on a cold playlist.
+The folder index is shared with the library instead of rescanned per click.
+Sorted or filtered mixed lists and manual queue additions carry already
+loaded song and episode details with their URIs, so upcoming rows retain
+their titles, artists, artwork and durations without another network read.
+Switching between mixed playlists preserves pending manually queued songs,
+repeat/shuffle choices, and the file decoder, which is still released when
+returning to catalogue audio. Available local files and Spotify songs share an
+occurrence-based queue, so duplicate songs retain their positions. Missing
+local files are skipped unless directly selected, in which case playback
+reports the missing file. Ordinary collections without local files keep the
+existing Soloist route.
+
+The controller pauses Soloist before decoding a local file and stops the
+decoder before starting catalogue audio. It uses Soloist's documented
+loopback WebSocket commands. The file decoder does not authenticate to Spotify
+or announce a second Connect device. No music or account data is uploaded.
+
+While coordinating a mixed queue, Spotifast holds Soloist in repeat-one mode
+to prevent its remote queue from racing a file handoff. Spotifast implements
+the selected repeat and shuffle modes in its own queue and restores those
+options when mixed playback ends. A handoff can have a short gap or repeat a
+small part of the song's opening while the end is detected. Gapless playback
+is not promised.
+
+This is not full Spotify parity. Mixed queue persistence, full queue editing,
+reconciliation of a pre-existing Soloist manual queue, and controlling local
+files from another Spotify client are not implemented. Starting playback in
+another client stops the local decoder. New local queue additions are enabled
+while a mixed playlist is active on this computer. Search and ordinary Spotify
+playback continue to use the existing application routes.
+
+The GNU Windows build omits MilkDrop and native Soloist audio capture because
+those optional features need additional native build prerequisites. The
+source patch retains the upstream implementations for a full-feature build.
+
+Opt-in hardware tests are `file_decoder_plays_seeks_pauses_and_finishes_without_connect`
+and `live_soloist_and_file_handoffs`. They require
+`SPOTIFAST_TEST_LOCAL_FOLDER`; the handoff test also needs
+`SPOTIFAST_TEST_SOLOIST_PORT`, a logged-in owned Soloist with a selected
+catalogue song, and an empty manual queue. The handoff test changes playback
+temporarily and restores the song and controls, but does not restore the
+remote playlist context.

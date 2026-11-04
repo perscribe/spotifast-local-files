@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::Color32;
@@ -772,6 +773,9 @@ pub struct App {
         std::path::PathBuf,
         std::sync::Arc<HashMap<String, std::path::PathBuf>>,
     )>,
+    mixed_playback: bool,
+    pub local_file_rows: Arc<Vec<TableItem>>,
+    pub local_files_revision: u64,
     /// Requested shuffle mode, applied to every context until changed.
     shuffle_wanted: bool,
     /// The repeat mode saved by the last run, which the first local load
@@ -1442,6 +1446,9 @@ impl App {
             intent_track: None,
             played_row: None,
             local_files: None,
+            local_file_rows: Arc::new(Vec::new()),
+            local_files_revision: 0,
+            mixed_playback: false,
             shuffle_wanted: session.shuffle_on,
             repeat_wanted: RepeatMode::from_api(&session.repeat),
             shuffle_set_at: None,
@@ -2921,6 +2928,8 @@ impl App {
                 Event::LocalFiles { folder, uris } => {
                     // A scan of a folder since replaced says nothing now.
                     if self.settings.local_files_folder().as_ref() == Some(&folder) {
+                        self.local_file_rows = Arc::new(crate::local_library::rows(uris.keys()));
+                        self.local_files_revision = self.local_files_revision.wrapping_add(1);
                         self.local_files = Some((folder, uris));
                     }
                 }
@@ -2975,6 +2984,7 @@ impl App {
                     }
                 }
                 Event::Local(state) => self.handle_local(*state),
+                Event::MixedPlayback(active) => self.mixed_playback = active,
                 Event::RemoteChanged => {
                     self.remote_pushed_at.get_or_insert_with(Instant::now);
                 }
@@ -3690,7 +3700,7 @@ impl App {
                     self.refresh_queue(true);
                 }
             }
-            Page::Settings => {}
+            Page::Settings | Page::LocalFiles => {}
         }
     }
 
@@ -4018,6 +4028,12 @@ impl App {
     /// whose name has not loaded is still named by kind so it can open.
     pub fn playing_from(&self) -> Option<PlayingFrom> {
         let context = self.playing_context_uri()?;
+        if context == crate::local_library::URI {
+            return Some(PlayingFrom {
+                name: gettext(self.locale, "Local files").into_owned(),
+                page: Some(Page::LocalFiles),
+            });
+        }
         if context.ends_with(":collection") {
             return Some(PlayingFrom {
                 name: gettext(self.locale, "Liked Songs").into_owned(),
@@ -4284,6 +4300,7 @@ impl App {
                         continue;
                     }
                     self.backend.api(ApiRequest::AddToQueue {
+                        item: self.known_queue_item(&uri).map(Box::new),
                         uri,
                         device_id: self.local_device_id.clone(),
                         label: String::new(),
@@ -6367,6 +6384,7 @@ impl App {
             }
             Page::Search => {}
             Page::LikedSongs => self.ensure_liked_songs(),
+            Page::LocalFiles => {}
             Page::Albums => {
                 if self.network_reachable && !self.library.albums.loaded_once {
                     self.load_more(Page::Albums);
@@ -7136,6 +7154,12 @@ impl App {
     }
 
     fn reload(&mut self, page: Page) {
+        if page == Page::LocalFiles {
+            if let Some(folder) = self.settings.local_files_folder() {
+                self.backend.send(Command::ScanLocalFiles(folder));
+            }
+            return;
+        }
         match &page {
             Page::Home => self.load_home(true),
             Page::TopSongs => self.load_top_songs(true),
@@ -8982,12 +9006,41 @@ impl App {
                         if let Some(Dialog::CreatePlaylist { add_uris, .. }) = self.dialog.take()
                             && !add_uris.is_empty()
                         {
-                            self.backend.api(ApiRequest::AddToPlaylist {
-                                playlist_id: playlist.id.clone(),
-                                playlist_name: playlist.name.clone(),
-                                uris: add_uris,
-                                position: None,
-                            });
+                            if add_uris.iter().all(|uri| uri.starts_with(LOCAL_URI_PREFIX)) {
+                                // A just-created playlist is known to be empty. Keep
+                                // its local rows visible while Spotify's read replicas
+                                // catch up, using the normal optimistic write path.
+                                self.playlist_pages.insert(
+                                    playlist.id.clone(),
+                                    PlaylistPage {
+                                        playlist: Loadable::Loaded(playlist.clone()),
+                                        items: PagedList {
+                                            loaded_once: true,
+                                            total: Some(0),
+                                            next_offset: None,
+                                            ..Default::default()
+                                        },
+                                        cache_checked: true,
+                                        ..Default::default()
+                                    },
+                                );
+                                self.add_to_playlist_now(
+                                    playlist.id.clone(),
+                                    playlist.name.clone(),
+                                    add_uris
+                                        .iter()
+                                        .map(|uri| crate::mixed_playback::item_from_uri(uri))
+                                        .collect(),
+                                    None,
+                                );
+                            } else {
+                                self.backend.api(ApiRequest::AddToPlaylist {
+                                    playlist_id: playlist.id.clone(),
+                                    playlist_name: playlist.name.clone(),
+                                    uris: add_uris,
+                                    position: None,
+                                });
+                            }
                         }
                         self.open(Page::Playlist(playlist.id));
                     }
@@ -10537,6 +10590,58 @@ impl App {
         }
     }
 
+    fn prepare_local_playback(&self, request: &mut PlayRequest) {
+        request.local_files = self.local_files.clone();
+        request.local_playlist = None;
+        if !request.uris.is_empty() {
+            if request
+                .uris
+                .iter()
+                .any(|uri| uri.starts_with(LOCAL_URI_PREFIX))
+            {
+                request.local_playlist = Some(Arc::new(
+                    request
+                        .uris
+                        .iter()
+                        .map(|uri| self.known_queue_item(uri))
+                        .collect(),
+                ));
+            }
+            return;
+        }
+        let Some(page) = request
+            .context_uri
+            .as_deref()
+            .and_then(|uri| uri.strip_prefix("spotify:playlist:"))
+            .and_then(|id| self.playlist_pages.get(id))
+        else {
+            return;
+        };
+        // A partial or stale page cannot certify the contents of a playlist.
+        if !page.items.is_complete()
+            || page.items_generation != page.generation
+            || page.items.loading
+            || page.items.error.is_some()
+        {
+            return;
+        }
+        let has_files = page
+            .items
+            .items
+            .iter()
+            .filter_map(|row| row.playable())
+            .any(|item| item.uri().starts_with(LOCAL_URI_PREFIX));
+        request.local_playlist = Some(Arc::new(if has_files {
+            page.items
+                .items
+                .iter()
+                .map(|row| row.playable().cloned())
+                .collect()
+        } else {
+            Vec::new()
+        }));
+    }
+
     fn start_play(&mut self, request: PlayRequest, shuffle_first: bool) {
         if self.soloist_waiting() && !self.soloist_recovering() {
             self.clear_play_pending();
@@ -10545,6 +10650,30 @@ impl App {
         // Shuffle applies across contexts until disabled. A selected row still
         // starts first; otherwise choose a random starting track.
         let mut request = request;
+        if self.targets_own_soloist() {
+            self.prepare_local_playback(&mut request);
+        }
+        if request.context_uri.as_deref() == Some(crate::local_library::URI)
+            && matches!(self.target(), Target::Remote(_))
+            && !self.targets_own_soloist()
+            && !(self.soloist_recovering() && matches!(self.target(), Target::Remote(None)))
+        {
+            self.toast("Select this computer to play local files");
+            return;
+        }
+        if request.context_uri.as_deref() == Some(crate::local_library::URI)
+            && request.uris.is_empty()
+        {
+            request.uris = self
+                .local_file_rows
+                .iter()
+                .map(|(item, _, _)| item.uri().to_string())
+                .collect();
+            if request.uris.is_empty() {
+                self.toast("Choose a folder with playable local files in Settings");
+                return;
+            }
+        }
         self.queue_shuffle_pending = None;
         if shuffle_first {
             self.shuffle_wanted = true;
@@ -11727,6 +11856,7 @@ impl App {
         self.pending_queue_batches.insert(request, target);
         self.backend.api(ApiRequest::AddManyToQueue {
             request,
+            items: uris.iter().map(|uri| self.known_queue_item(uri)).collect(),
             uris,
             device_id,
         });
@@ -11815,22 +11945,14 @@ impl App {
         at
     }
 
-    /// Queue row built from cached details or a temporary label.
-    fn optimistic_queue_item(&self, uri: &str, label: &str) -> PlayableItem {
+    /// Reuse known metadata without making playback or queue additions wait.
+    fn known_queue_item(&self, uri: &str) -> Option<PlayableItem> {
         let cached = util::uri_id(uri)
             .and_then(|id| self.track_cache.get(id))
+            .filter(|track| track.uri == uri)
             .cloned();
         if let Some(track) = cached {
-            return PlayableItem::Track(track);
-        }
-        if let Some(item) = self.queue.get().and_then(|queue| {
-            queue
-                .currently_playing
-                .iter()
-                .chain(&queue.queue)
-                .find(|item| item.uri() == uri)
-        }) {
-            return item.clone();
+            return Some(PlayableItem::Track(track));
         }
         if let Some(item) = self
             .playlist_pages
@@ -11839,13 +11961,19 @@ impl App {
             .filter_map(PlaylistItem::playable)
             .find(|item| item.uri() == uri)
         {
-            return item.clone();
+            return Some(item.clone());
         }
         let known = self
             .album_pages
             .values()
             .flat_map(|page| &page.tracks.items)
             .chain(self.library.liked.items.iter().map(|saved| &saved.track))
+            .chain(
+                self.radio_pages
+                    .values()
+                    .filter_map(|page| page.songs.get())
+                    .flatten(),
+            )
             .chain(
                 self.search
                     .results
@@ -11855,12 +11983,44 @@ impl App {
             )
             .find(|track| track.uri == uri);
         if let Some(track) = known {
-            return PlayableItem::Track(track.clone());
+            return Some(PlayableItem::Track(track.clone()));
         }
-        PlayableItem::Track(crate::api::models::Track {
-            uri: uri.to_string(),
-            name: label.to_string(),
-            ..Default::default()
+        if let Some(episode) = self
+            .show_pages
+            .values()
+            .flat_map(|page| &page.episodes.items)
+            .find(|episode| episode.uri == uri)
+        {
+            return Some(PlayableItem::Episode(episode.clone()));
+        }
+        if let Some((item, _, _)) = self
+            .local_file_rows
+            .iter()
+            .find(|(item, _, _)| item.uri() == uri)
+        {
+            return Some(item.clone());
+        }
+        self.queue.get().and_then(|queue| {
+            queue
+                .currently_playing
+                .iter()
+                .chain(&queue.queue)
+                .find(|item| item.uri() == uri)
+                .cloned()
+        })
+    }
+
+    /// Queue row built from cached details or a temporary label.
+    fn optimistic_queue_item(&self, uri: &str, label: &str) -> PlayableItem {
+        self.known_queue_item(uri).unwrap_or_else(|| {
+            let mut item = crate::mixed_playback::item_from_uri(uri);
+            if !label.is_empty() {
+                match &mut item {
+                    PlayableItem::Track(track) => track.name = label.into(),
+                    PlayableItem::Episode(episode) => episode.name = label.into(),
+                }
+            }
+            item
         })
     }
 
@@ -11941,6 +12101,8 @@ impl App {
             .as_ref()
             .map(|folder| folder.to_string_lossy().into_owned());
         self.local_files = None;
+        self.local_file_rows = Arc::new(Vec::new());
+        self.local_files_revision = self.local_files_revision.wrapping_add(1);
         if let Some(folder) = folder {
             self.backend.send(Command::ScanLocalFiles(folder));
         }
@@ -11953,7 +12115,8 @@ impl App {
     /// when the folder holds it (#1002).
     pub fn can_queue(&self, uri: &str) -> bool {
         !uri.starts_with(LOCAL_URI_PREFIX)
-            || (self.queue_locally_reorderable()
+            || ((self.queue_locally_reorderable()
+                || (self.mixed_playback && self.targets_own_soloist()))
                 && self
                     .local_files
                     .as_ref()
@@ -12171,7 +12334,7 @@ impl App {
                     items.iter().cloned().map(|item| PlaylistItem {
                         added_at: added_at.clone(),
                         added_by: added_by.clone(),
-                        is_local: false,
+                        is_local: item.uri().starts_with(LOCAL_URI_PREFIX),
                         item: Some(item),
                         track: None,
                     }),
@@ -12615,7 +12778,10 @@ impl App {
                         index,
                         uri,
                     });
-                    let (uris, index) = if shuffled_start {
+                    let local_library = context_uri == crate::local_library::URI;
+                    let (uris, index) = if local_library {
+                        (uris.to_vec(), index)
+                    } else if shuffled_start {
                         // Any row may start, with a full list around it.
                         cap_uris_around(uris.as_ref(), index)
                     } else {
@@ -12624,7 +12790,10 @@ impl App {
                     if let Some(uri) = uris.get(index as usize) {
                         self.cache_track_from_context(&context_uri, uri);
                     }
-                    let request = PlayRequest::tracks(uris).starting_at_index(index);
+                    let mut request = PlayRequest::tracks(uris).starting_at_index(index);
+                    if local_library {
+                        request.context_uri = Some(context_uri.clone());
+                    }
                     self.play_request(request, false);
                     self.played_row = played;
                     self.note_recent_context(&context_uri);
@@ -15352,9 +15521,13 @@ fn local_load(request: &PlayRequest, shuffle: bool) -> LoadSpec {
     // loads straight and shuffle is switched on right after the load,
     // which also matches Spotify: the chosen song plays, the rest shuffle.
     let chosen = request.offset_uri.is_some() || request.offset_position.is_some();
-    let list = request.context_uri.is_none();
+    let list = request.context_uri.is_none()
+        || request.context_uri.as_deref() == Some(crate::local_library::URI);
     LoadSpec {
-        context_uri: request.context_uri.clone(),
+        context_uri: request
+            .context_uri
+            .clone()
+            .filter(|uri| uri != crate::local_library::URI),
         uris: request.uris.clone(),
         offset_uri: request.offset_uri.clone(),
         offset_index: request.offset_position,
@@ -23538,6 +23711,59 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// Local-library clicks wait for our recovering player, but an actual
+    /// remote target still cannot play this computer's files.
+    #[test]
+    fn local_library_play_waits_for_soloist_recovery_without_targeting_other_devices() {
+        use crate::soloist::{Failure, Status, Update};
+        for elsewhere in [false, true] {
+            let (_ctx, mut app) = listening_on_soloist(if elsewhere {
+                "local-library-recovery-remote"
+            } else {
+                "local-library-recovery-held"
+            });
+            app.on_soloist(Update::Status(Status::Failed(Failure::Stopped)));
+            assert!(app.soloist_recovering());
+            assert!(matches!(app.target(), Target::Remote(None)));
+            if elsewhere {
+                app.selected_device = Some("phone".into());
+            }
+            let uri = "spotify:local:Artist:Album:Held:180";
+            let mut request = PlayRequest::tracks(vec![uri.into()]).starting_at_index(0);
+            request.context_uri = Some(crate::local_library::URI.into());
+            app.start_play(request, false);
+            assert!(app.backend.take_remote_play_requests().is_empty());
+            if elsewhere {
+                assert!(app.queued_play.is_none());
+                assert_eq!(app.selected_device.as_deref(), Some("phone"));
+            } else {
+                assert!(app.queued_play.is_some());
+                app.on_soloist(Update::Status(Status::Ready {
+                    name: "owned".into(),
+                    version: "test".into(),
+                    expires: u64::MAX,
+                }));
+                app.bind_soloist_device();
+                assert!(app.queued_play.is_none());
+                let sent = app.backend.take_remote_play_requests();
+                let [
+                    ApiRequest::Remote {
+                        device_id,
+                        play: Some(play),
+                        ..
+                    },
+                ] = sent.as_slice()
+                else {
+                    panic!("expected one local-library play request: {sent:?}");
+                };
+                assert_eq!(device_id.as_deref(), Some("own"));
+                assert_eq!(play.context_uri.as_deref(), Some(crate::local_library::URI));
+                assert_eq!(play.uris, [uri]);
+            }
+            app.backend.shutdown();
+        }
+    }
+
     /// Once nothing will restart the player, a held song is let go rather
     /// than starting at some surprising later moment.
     #[test]
@@ -31041,6 +31267,148 @@ mod tests {
         })
     }
 
+    #[test]
+    fn mixed_uri_playback_and_queue_additions_preserve_loaded_metadata() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let file = "spotify:local:Artist:Album:Local:180";
+        let track = PlayableItem::Track(Track {
+            id: Some("song".into()),
+            uri: "spotify:track:song".into(),
+            name: "Song title".into(),
+            duration_ms: 180000,
+            artists: vec![ArtistRef {
+                name: "Artist".into(),
+                ..Default::default()
+            }],
+            album: Some(Album {
+                images: vec![Image {
+                    url: "https://example.test/cover".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let episode = PlayableItem::Episode(Episode {
+            id: "song".into(),
+            uri: "spotify:episode:song".into(),
+            name: "Episode title".into(),
+            duration_ms: 240000,
+            ..Default::default()
+        });
+        if let PlayableItem::Track(track) = &track {
+            app.track_cache.insert("song".into(), track.clone());
+        }
+        playlist_with_rows(&mut app, &[episode.uri()]);
+        app.playlist_pages.get_mut("edit").unwrap().items.items[0].item = Some(episode.clone());
+        let uris = vec![
+            track.uri().into(),
+            file.into(),
+            episode.uri().into(),
+            track.uri().into(),
+        ];
+        let mut play = PlayRequest::tracks(uris.clone()).starting_at_index(3);
+        // Explicit order wins even if a caller retains a context hint.
+        play.context_uri = Some("spotify:playlist:edit".into());
+        app.prepare_local_playback(&mut play);
+        let rows = play.local_playlist.unwrap();
+        assert_eq!(
+            rows.as_ref(),
+            &[
+                Some(track.clone()),
+                None,
+                Some(episode.clone()),
+                Some(track.clone())
+            ]
+        );
+        assert_eq!(play.offset_position, Some(3));
+        app.write_queue_adds(uris.clone(), 0);
+        let requests = app.backend.take_queue_requests();
+        let [
+            ApiRequest::AddManyToQueue {
+                request,
+                uris: sent,
+                items,
+                ..
+            },
+        ] = requests.as_slice()
+        else {
+            panic!("missing queue request")
+        };
+        assert_eq!(sent, &uris);
+        assert_eq!(items, rows.as_ref());
+        app.handle_api(ApiResponse::QueueBatchAdded {
+            request: *request,
+            added: uris.len(),
+            result: Ok(()),
+        });
+        let displayed = vec![
+            track.clone(),
+            crate::mixed_playback::item_from_uri(file),
+            episode.clone(),
+            track.clone(),
+        ];
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(Queue {
+                currently_playing: None,
+                queue: displayed.clone(),
+            }),
+        });
+        assert_eq!(
+            app.queue.get().unwrap().queue,
+            displayed,
+            "refresh keeps title, artist, art, duration and episode kind"
+        );
+        assert!(matches!(
+            app.optimistic_queue_item("spotify:episode:missing", "Episode"),
+            PlayableItem::Episode(_)
+        ));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn playback_reuses_only_complete_current_playlist_rows_and_shares_file_index() {
+        let mut app = headless_app();
+        playlist_with_rows(&mut app, &["spotify:track:a", "spotify:track:b"]);
+        let index = Arc::new(HashMap::new());
+        app.local_files = Some(("music".into(), Arc::clone(&index)));
+        let mut play = PlayRequest::context("spotify:playlist:edit");
+        app.prepare_local_playback(&mut play);
+        assert!(play.local_playlist.as_ref().unwrap().is_empty());
+        assert!(Arc::ptr_eq(&play.local_files.as_ref().unwrap().1, &index));
+
+        app.playlist_pages
+            .get_mut("edit")
+            .unwrap()
+            .items
+            .next_offset = Some(2);
+        app.prepare_local_playback(&mut play);
+        assert!(
+            play.local_playlist.is_none(),
+            "unread tail may contain files"
+        );
+
+        let file = "spotify:local:A:B:C:180";
+        playlist_with_rows(&mut app, &["spotify:track:a", file, "spotify:track:a"]);
+        app.prepare_local_playback(&mut play);
+        let rows = play.local_playlist.as_ref().unwrap();
+        assert_eq!(
+            rows.iter()
+                .flatten()
+                .map(PlayableItem::uri)
+                .collect::<Vec<_>>(),
+            ["spotify:track:a", file, "spotify:track:a"]
+        );
+        app.playlist_pages.get_mut("edit").unwrap().generation += 1;
+        app.prepare_local_playback(&mut play);
+        assert!(
+            play.local_playlist.is_none(),
+            "refresh invalidates older rows"
+        );
+    }
+
     /// A playlist's local file plays when the folder holds it, keyed as the
     /// player keys it, and only once the folder was read (#3).
     #[test]
@@ -31064,6 +31432,9 @@ mod tests {
         }]);
         assert!(app.local_files.is_none());
         app.handle_backend_events(vec![Event::LocalFiles { folder, uris }]);
+        assert_eq!(app.local_file_rows.len(), 1);
+        assert_eq!(app.local_file_rows[0].0.name(), "A Song");
+        assert_eq!(app.local_files_revision, 1);
         assert!(app.row_playable(&held));
         // The player matches the parts as the file's tags spell them.
         assert!(!app.row_playable(&spelled));
@@ -31123,7 +31494,97 @@ mod tests {
         app.apply(Action::ForgetLocalFilesFolder, &egui::Context::default());
         assert_eq!(app.settings.local_files_folder, None);
         assert!(app.local_files.is_none());
+        assert!(app.local_file_rows.is_empty());
         assert!(matches!(app.actions.as_slice(), [Action::RestartEngine]));
+    }
+
+    #[test]
+    fn creating_playlist_with_local_songs_keeps_rows_while_spotify_catches_up() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let uri = "spotify:local:Artist:Album:Song:180";
+        app.dialog = Some(Dialog::CreatePlaylist {
+            name: "Test".into(),
+            public: false,
+            add_uris: vec![uri.into()],
+        });
+        app.handle_api(ApiResponse::PlaylistCreated(Ok(Playlist {
+            id: "target".into(),
+            uri: "spotify:playlist:target".into(),
+            name: "Test".into(),
+            ..Default::default()
+        })));
+        let page = &app.playlist_pages["target"];
+        assert_eq!(page.items.items.len(), 1);
+        assert_eq!(page.items.total, Some(1));
+        assert_eq!(page.pending_writes, 1);
+        assert!(page.items.items[0].is_local);
+        assert_eq!(page.items.items[0].playable().unwrap().name(), "Song");
+        assert!(page.local_additions.contains(uri));
+        assert!(
+            matches!(app.backend.take_playlist_add_requests().as_slice(),
+            [ApiRequest::AddToPlaylist { uris, .. }] if uris == &[uri])
+        );
+    }
+
+    #[test]
+    fn adding_local_song_keeps_identity_after_confirmation() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.playlist_pages.insert(
+            "target".into(),
+            PlaylistPage {
+                items: PagedList {
+                    loaded_once: true,
+                    total: Some(0),
+                    next_offset: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let uri = "spotify:local:Artist:Album:Song:180";
+        let item = crate::mixed_playback::item_from_uri(uri);
+        app.request_playlist_add("target".into(), "Test".into(), vec![item.clone()], None);
+        let rows = &app.playlist_pages["target"].items.items;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_local);
+        assert_eq!(rows[0].playable().unwrap(), &item);
+        let sent = app.backend.take_playlist_add_requests();
+        assert!(
+            matches!(sent.as_slice(), [ApiRequest::AddToPlaylist { uris, .. }] if uris == &[uri])
+        );
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "target".into(),
+            message: "Added".into(),
+            result: Ok(Some("new".into())),
+        });
+        assert_eq!(
+            app.playlist_pages["target"].items.items[0]
+                .playable()
+                .unwrap(),
+            &item
+        );
+        app.request_playlist_add("target".into(), "Test".into(), vec![item], None);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::ConfirmPlaylistDuplicates { .. })
+        ));
+    }
+
+    #[test]
+    fn local_library_load_uses_files_and_keeps_selected_row_before_shuffle() {
+        let mut request =
+            PlayRequest::context(crate::local_library::URI.to_string()).starting_at_index(1);
+        request.uris = vec![
+            "spotify:local:A:B:C:1".into(),
+            "spotify:local:A:B:D:1".into(),
+        ];
+        let load = local_load(&request, true);
+        assert!(load.context_uri.is_none());
+        assert_eq!(load.uris, request.uris);
+        assert_eq!(load.offset_index, Some(1));
+        assert_eq!(load.shuffle, None);
     }
 
     /// Removing one copy of a song the list holds twice removes that row

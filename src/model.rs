@@ -114,6 +114,7 @@ pub enum Page {
     NewReleases,
     Search,
     LikedSongs,
+    LocalFiles,
     Albums,
     Artists,
     Podcasts,
@@ -137,6 +138,7 @@ impl Page {
             Page::NewReleases => "new-releases".into(),
             Page::Search => "search".into(),
             Page::LikedSongs => "liked".into(),
+            Page::LocalFiles => "local-files".into(),
             Page::Albums => "albums".into(),
             Page::Artists => "artists".into(),
             Page::Podcasts => "podcasts".into(),
@@ -158,6 +160,7 @@ impl Page {
             "new-releases" => Page::NewReleases,
             "search" => Page::Search,
             "liked" => Page::LikedSongs,
+            "local-files" => Page::LocalFiles,
             "albums" => Page::Albums,
             "artists" => Page::Artists,
             "podcasts" => Page::Podcasts,
@@ -180,6 +183,9 @@ impl Page {
 
     /// Opens whatever a Spotify URI points at.
     pub fn from_uri(uri: &str) -> Option<Self> {
+        if uri == crate::local_library::URI {
+            return Some(Self::LocalFiles);
+        }
         let mut parts = uri.split(':');
         let _ = parts.next()?;
         let kind = parts.next()?;

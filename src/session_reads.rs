@@ -631,6 +631,79 @@ pub async fn remove_playlist_rows(
         .map(|revision| snapshot(&revision)))
 }
 
+/// Adds a selection containing local files through the existing playlist
+/// session service. This uploads URI metadata only, never the audio file.
+pub async fn add_local_playlist_items(
+    session: &Session,
+    id: &str,
+    uris: &[String],
+    position: Option<u32>,
+) -> anyhow::Result<Option<String>> {
+    let (revision, held) = playlist_uris(session, id).await?;
+    let at = position.unwrap_or(held.len().try_into()?);
+    anyhow::ensure!(
+        at as usize <= held.len(),
+        "The playlist changed. Refresh it and try again."
+    );
+    let changes = addition_changes(
+        &revision,
+        &session.username(),
+        jiff::Timestamp::now().as_millisecond(),
+        uris,
+        at,
+    )?;
+    let bytes = session
+        .spclient()
+        .post_playlist_changes(&SpotifyId::from_base62(id)?, &changes)
+        .await?;
+    let answer = SelectedListContent::parse_from_bytes(&bytes)?;
+    Ok((!answer.revision().is_empty()).then(|| snapshot(answer.revision())))
+}
+
+fn addition_changes(
+    revision: &[u8],
+    user: &str,
+    timestamp_ms: i64,
+    uris: &[String],
+    at: u32,
+) -> anyhow::Result<librespot_protocol::playlist4_external::ListChanges> {
+    use librespot_protocol::playlist4_external::{
+        Add, ChangeInfo, Delta, ItemAttributes, ListChanges, Op, op,
+    };
+    anyhow::ensure!(!uris.is_empty(), "No songs selected");
+    let mut add = Add::new();
+    add.set_from_index(at.try_into()?);
+    for uri in uris {
+        anyhow::ensure!(
+            matches!(
+                SpotifyUri::from_uri(uri)?,
+                SpotifyUri::Local { .. } | SpotifyUri::Track { .. } | SpotifyUri::Episode { .. }
+            ),
+            "Only songs and episodes can be added"
+        );
+        let mut item = Item::new();
+        item.set_uri(uri.clone());
+        let mut attributes = ItemAttributes::new();
+        attributes.set_added_by(user.into());
+        attributes.set_timestamp(timestamp_ms);
+        item.attributes = protobuf::MessageField::some(attributes);
+        add.items.push(item);
+    }
+    let mut op = Op::new();
+    op.set_kind(op::Kind::ADD);
+    op.add = protobuf::MessageField::some(add);
+    let mut info = ChangeInfo::new();
+    info.set_user(user.into());
+    info.set_timestamp(timestamp_ms);
+    let mut delta = Delta::new();
+    delta.ops.push(op);
+    delta.info = protobuf::MessageField::some(info);
+    let mut changes = ListChanges::new();
+    changes.set_base_revision(revision.into());
+    changes.deltas.push(delta);
+    Ok(changes)
+}
+
 /// The list's revision and every row's URI, read page by page from the
 /// same revision.
 async fn playlist_uris(session: &Session, id: &str) -> anyhow::Result<(Vec<u8>, Vec<String>)> {
@@ -652,12 +725,43 @@ async fn playlist_uris(session: &Session, id: &str) -> anyhow::Result<(Vec<u8>, 
             ),
         }
         let page = rows(&list, from, PAGE);
+        complete(page.len(), from, PAGE, total(&list)).map_err(failed)?;
         uris.extend(page.iter().map(|row| row.id.to_uri()));
         if page.is_empty() || uris.len() as u32 >= total(&list) {
             break;
         }
     }
     Ok((revision.unwrap_or_default(), uris))
+}
+
+/// Check the lightweight URI list, without resolving every song's metadata.
+/// Large catalogue playlists should not wait for many 50-song detail pages
+/// just because a local-files folder is configured.
+pub async fn mixed_playlist_items(
+    session: &Session,
+    id: &str,
+) -> anyhow::Result<Option<Vec<Option<PlayableItem>>>> {
+    let (_, uris) = playlist_uris(session, id).await?;
+    if !uris.iter().any(|uri| uri.starts_with("spotify:local:")) {
+        return Ok(None);
+    }
+    let parsed = uris
+        .iter()
+        .map(|uri| SpotifyUri::from_uri(uri))
+        .collect::<Result<Vec<_>, _>>()?;
+    let found = metadata(session, parsed.iter())
+        .await
+        .map_err(|failure| match failure {
+            Failure::Definitive(error) => anyhow::anyhow!("{error}"),
+            Failure::Retry(error) => error,
+        })?;
+    Ok(Some(
+        parsed
+            .iter()
+            .zip(uris)
+            .map(|(id, uri)| found.get(&uri).cloned().or_else(|| local_track(id, uri)))
+            .collect(),
+    ))
 }
 
 /// Where each picked row sits in `uris`, the list as Spotify holds it: at
@@ -2178,6 +2282,55 @@ mod tests {
             removal_indices(&list, &[removed("b", 1, 0), removed("d", 5, 0)]),
             None
         );
+    }
+
+    #[test]
+    fn local_additions_preserve_order_duplicates_and_revision() {
+        let local = "spotify:local:A+B:Album:Song:180".to_string();
+        let uris = vec![local.clone(), TRACK.to_string(), local];
+        let changes = addition_changes(b"revision", "dummy-user", 1234, &uris, 7).unwrap();
+        let decoded = librespot_protocol::playlist4_external::ListChanges::parse_from_bytes(
+            &changes.write_to_bytes().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded.base_revision(), b"revision");
+        let [delta] = decoded.deltas.as_slice() else {
+            panic!("one delta")
+        };
+        let [op] = delta.ops.as_slice() else {
+            panic!("one atomic addition")
+        };
+        assert_eq!(
+            op.kind(),
+            librespot_protocol::playlist4_external::op::Kind::ADD
+        );
+        assert_eq!(op.add.from_index(), 7);
+        assert_eq!(
+            op.add
+                .items
+                .iter()
+                .map(|item| item.uri())
+                .collect::<Vec<_>>(),
+            uris
+        );
+        assert!(
+            op.add
+                .items
+                .iter()
+                .all(|item| item.attributes.added_by() == "dummy-user")
+        );
+        assert!(addition_changes(b"rev", "user", 0, &[], 0).is_err());
+        assert!(
+            addition_changes(
+                b"rev",
+                "user",
+                0,
+                &["spotify:playlist:0000000000000000000000".into()],
+                0
+            )
+            .is_err()
+        );
+        assert!(addition_changes(b"rev", "user", 0, &[TRACK.into()], u32::MAX).is_err());
     }
 
     #[test]

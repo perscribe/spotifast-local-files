@@ -25,6 +25,7 @@ pub mod images;
 pub mod liked;
 pub mod limiter;
 pub mod link;
+mod local_library;
 pub mod local_tags;
 pub mod lyrics;
 #[cfg(target_os = "macos")]
@@ -37,6 +38,8 @@ pub mod mac_notch;
 pub mod mac_touchbar_crash_guard;
 pub mod made_for_you;
 pub mod milkdrop;
+mod mixed_playback;
+mod mixed_queue;
 pub mod model;
 pub mod motion;
 pub mod new_releases;

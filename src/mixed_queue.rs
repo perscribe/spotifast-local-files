@@ -1,0 +1,301 @@
+//! Occurrence-based queue for a playlist shared by Soloist and local files.
+//! Positions, rather than URIs, distinguish repeated copies of a song.
+
+use std::collections::VecDeque;
+
+// Previous retains a useful recent history without growing for days on repeat.
+const HISTORY_LIMIT: usize = 128;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Repeat {
+    #[default]
+    Off,
+    Context,
+    Track,
+}
+
+#[derive(Clone, Debug)]
+pub struct Queue<T> {
+    items: Vec<Option<T>>,
+    free: Vec<usize>,
+    order: Vec<usize>,
+    cursor: usize,
+    current: usize,
+    manual: VecDeque<usize>,
+    history: VecDeque<usize>,
+    pub repeat: Repeat,
+}
+
+impl<T> Queue<T> {
+    pub fn new(items: Vec<T>, start: usize) -> Option<Self> {
+        if start >= items.len() {
+            return None;
+        }
+        Some(Self {
+            order: (0..items.len()).collect(),
+            items: items.into_iter().map(Some).collect(),
+            free: Vec::new(),
+            cursor: start,
+            current: start,
+            manual: VecDeque::new(),
+            history: VecDeque::new(),
+            repeat: Repeat::Off,
+        })
+    }
+
+    pub fn current(&self) -> &T {
+        self.items[self.current]
+            .as_ref()
+            .expect("live current occurrence")
+    }
+
+    pub fn update_current(&mut self, item: T) {
+        self.items[self.current] = Some(item);
+    }
+
+    pub fn upcoming(&self) -> impl Iterator<Item = &T> {
+        self.manual
+            .iter()
+            .chain(self.order.iter().skip(self.cursor + 1))
+            .map(|index| {
+                self.items[*index]
+                    .as_ref()
+                    .expect("live upcoming occurrence")
+            })
+    }
+
+    pub fn add(&mut self, item: T) {
+        let index = if let Some(index) = self.free.pop() {
+            self.items[index] = Some(item);
+            index
+        } else {
+            self.items.push(Some(item));
+            self.items.len() - 1
+        };
+        self.manual.push_back(index);
+    }
+
+    /// Move pending manual occurrences into a replacement context without
+    /// copying metadata or carrying the old context/history along.
+    pub fn into_manual(mut self) -> Vec<T> {
+        self.manual
+            .into_iter()
+            .filter_map(|index| self.items[index].take())
+            .collect()
+    }
+
+    pub fn advance(&mut self, natural: bool) -> bool {
+        if natural && self.repeat == Repeat::Track {
+            return true;
+        }
+        let next = if let Some(index) = self.manual.pop_front() {
+            index
+        } else if self.cursor + 1 < self.order.len() {
+            self.cursor += 1;
+            self.order[self.cursor]
+        } else if self.repeat == Repeat::Context {
+            self.cursor = 0;
+            self.order[0]
+        } else {
+            return false;
+        };
+        self.history.push_back(self.current);
+        self.current = next;
+        if self.history.len() > HISTORY_LIMIT
+            && let Some(expired) = self.history.pop_front()
+            && expired >= self.order.len()
+            && expired != self.current
+            && !self.manual.contains(&expired)
+            && !self.history.contains(&expired)
+        {
+            self.items[expired] = None;
+            self.free.push(expired);
+        }
+        true
+    }
+
+    pub fn previous(&mut self) -> bool {
+        let previous = self.history.pop_back().or_else(|| {
+            // A playlist can start at any occurrence, before history exists.
+            let current = self.order.iter().position(|index| *index == self.current)?;
+            current.checked_sub(1).map(|index| self.order[index])
+        });
+        let Some(previous) = previous else {
+            return false;
+        };
+        // Put the interrupted occurrence back at the front. The context
+        // cursor already describes where it came from, so it is not rewound.
+        self.manual.push_front(self.current);
+        self.current = previous;
+        true
+    }
+
+    /// The caller supplies a permutation, making shuffle deterministic in tests.
+    /// The current occurrence stays first; manually queued songs retain priority.
+    pub fn reorder(&mut self, order: Vec<usize>) -> bool {
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        let mut expected = self.order.clone();
+        expected.sort_unstable();
+        if sorted != expected {
+            return false;
+        }
+        // A manually queued item is outside the context permutation. Keep
+        // the last context occurrence as the resume point in that case.
+        let anchor = if self.order.contains(&self.current) {
+            self.current
+        } else {
+            self.order[self.cursor]
+        };
+        let Some(cursor) = order.iter().position(|index| *index == anchor) else {
+            return false;
+        };
+        self.order = order;
+        self.cursor = cursor;
+        true
+    }
+
+    pub fn context_order(&self) -> Vec<usize> {
+        self.order.clone()
+    }
+
+    pub fn current_index(&self) -> usize {
+        self.current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_context_moves_pending_manual_occurrences_only() {
+        let mut old = Queue::new(vec!["old", "tail"], 0).unwrap();
+        old.add("consumed");
+        old.add("same");
+        old.add("same");
+        assert!(old.advance(false));
+        assert_eq!(old.into_manual(), ["same", "same"]);
+    }
+
+    #[test]
+    fn long_running_repeat_and_manual_additions_have_bounded_storage() {
+        let mut queue = Queue::new(vec!["context".to_string()], 0).unwrap();
+        queue.repeat = Repeat::Context;
+        for index in 0..10000 {
+            queue.add(format!("manual {index}"));
+            assert!(queue.advance(true));
+            assert_eq!(queue.current(), &format!("manual {index}"));
+        }
+        assert_eq!(queue.history.len(), HISTORY_LIMIT);
+        assert!(queue.items.len() <= HISTORY_LIMIT + 3);
+        assert!(queue.items.iter().filter(|item| item.is_some()).count() <= HISTORY_LIMIT + 2);
+        assert!(queue.previous());
+        assert_eq!(queue.current(), "manual 9998");
+        assert!(queue.advance(false));
+        assert_eq!(queue.current(), "manual 9999");
+        for _ in 0..10000 {
+            assert!(queue.advance(true));
+        }
+        assert_eq!(queue.history.len(), HISTORY_LIMIT);
+        assert_eq!(queue.items.iter().filter(|item| item.is_some()).count(), 1);
+    }
+
+    #[test]
+    fn repeated_uris_remain_separate_occurrences() {
+        let mut queue = Queue::new(vec!["spotify:a", "local:b", "spotify:a"], 0).unwrap();
+        assert!(queue.advance(true));
+        assert_eq!(*queue.current(), "local:b");
+        assert!(queue.advance(true));
+        assert_eq!(*queue.current(), "spotify:a");
+        assert!(!queue.advance(true));
+    }
+
+    #[test]
+    fn manual_duplicates_precede_the_remaining_context() {
+        let mut queue = Queue::new(vec!["a", "b"], 0).unwrap();
+        queue.add("c");
+        queue.add("c");
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["c", "c", "b"]
+        );
+        for expected in ["c", "c", "b"] {
+            assert!(queue.advance(true));
+            assert_eq!(*queue.current(), expected);
+        }
+        assert!(!queue.advance(true));
+    }
+
+    #[test]
+    fn repeat_track_does_not_trap_explicit_next() {
+        let mut queue = Queue::new(vec!["a", "b"], 0).unwrap();
+        queue.repeat = Repeat::Track;
+        assert!(queue.advance(true));
+        assert_eq!(*queue.current(), "a");
+        assert!(queue.advance(false));
+        assert_eq!(*queue.current(), "b");
+    }
+
+    #[test]
+    fn previous_returns_through_manual_tracks_without_losing_context() {
+        let mut queue = Queue::new(vec!["a", "b", "c"], 0).unwrap();
+        queue.add("x");
+        queue.advance(false);
+        queue.advance(false);
+        assert_eq!(*queue.current(), "b");
+        assert!(queue.previous());
+        assert_eq!(*queue.current(), "x");
+        assert!(queue.previous());
+        assert_eq!(*queue.current(), "a");
+        for expected in ["x", "b", "c"] {
+            assert!(queue.advance(false));
+            assert_eq!(*queue.current(), expected);
+        }
+    }
+
+    #[test]
+    fn repeat_context_wraps_and_invalid_shuffle_is_atomic() {
+        let mut queue = Queue::new(vec!["a", "b", "c"], 2).unwrap();
+        queue.repeat = Repeat::Context;
+        assert!(queue.advance(true));
+        assert_eq!(*queue.current(), "a");
+        assert!(!queue.reorder(vec![0, 0, 2]));
+        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["b", "c"]);
+        assert!(queue.reorder(vec![0, 2, 1]));
+        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["c", "b"]);
+    }
+
+    #[test]
+    fn previous_from_selected_offset_preserves_the_forward_path() {
+        let mut queue = Queue::new(vec!["a", "b", "c", "d"], 2).unwrap();
+        assert!(queue.previous());
+        assert_eq!(*queue.current(), "b");
+        assert!(queue.previous());
+        assert_eq!(*queue.current(), "a");
+        assert!(!queue.previous());
+        for expected in ["b", "c", "d"] {
+            assert!(queue.advance(false));
+            assert_eq!(*queue.current(), expected);
+        }
+        assert!(!queue.advance(false));
+    }
+
+    #[test]
+    fn shuffle_during_manual_track_keeps_manual_priority() {
+        let mut queue = Queue::new(vec!["a", "b", "c"], 0).unwrap();
+        queue.add("x");
+        queue.add("y");
+        queue.advance(false);
+        assert!(queue.reorder(vec![0, 2, 1]));
+        assert_eq!(*queue.current(), "x");
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["y", "c", "b"]
+        );
+        for expected in ["y", "c", "b"] {
+            assert!(queue.advance(false));
+            assert_eq!(*queue.current(), expected);
+        }
+    }
+}

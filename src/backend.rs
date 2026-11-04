@@ -384,12 +384,16 @@ pub enum ApiRequest {
     },
     AddToQueue {
         uri: String,
+        /// Already loaded metadata for the local mixed queue only.
+        item: Option<Box<PlayableItem>>,
         device_id: Option<String>,
         label: String,
     },
     AddManyToQueue {
         request: u64,
         uris: Vec<String>,
+        /// Metadata aligned with `uris`; duplicates remain separate entries.
+        items: Vec<Option<PlayableItem>>,
         device_id: Option<String>,
     },
 }
@@ -984,6 +988,7 @@ pub struct LyricsRequest {
 
 pub enum Event {
     Soloist(crate::soloist::Update),
+    MixedPlayback(bool),
     AudioCacheCleared(Result<crate::storage::AudioCleared, crate::storage::ClearAudioError>),
     /// The folder picked in the local files dialog; `None` when cancelled.
     LocalFilesFolderChosen(Option<std::path::PathBuf>),
@@ -1847,6 +1852,7 @@ impl PlaylistHeaderLookup {
 }
 
 struct Worker {
+    mixed: crate::mixed_playback::Controller,
     soloist_output_volume: crate::soloist::OutputVolume,
     soloist: Option<crate::soloist::Handle>,
     soloist_generation: u64,
@@ -1978,6 +1984,7 @@ impl Worker {
     ) -> Self {
         Self {
             soloist_output_volume: crate::soloist::OutputVolume::default(),
+            mixed: crate::mixed_playback::Controller::default(),
             soloist: None,
             soloist_generation: 0,
             #[cfg(not(test))]
@@ -2434,6 +2441,10 @@ impl Worker {
                 }
                 Command::AuthorizePlayback => self.authorize_playback(),
                 Command::RestartEngine(mut config) => {
+                    self.mixed.reserve();
+                    if self.mixed.stop().await {
+                        self.emit(Event::MixedPlayback(false));
+                    }
                     // Audio settings must not revert a proxy change whose UI
                     // acknowledgement was still in flight when this was clicked.
                     config.proxy = self.engine_config.proxy.clone();
@@ -2988,6 +2999,10 @@ impl Worker {
     }
 
     async fn stop_soloist(&mut self) {
+        self.mixed.reserve();
+        if self.mixed.stop().await {
+            self.emit(Event::MixedPlayback(false));
+        }
         self.soloist_generation += 1;
         if let Some(soloist) = self.soloist.take() {
             soloist.stop().await;
@@ -4960,6 +4975,20 @@ impl Worker {
 
     /// Cancel requests on sign-out and report completion under their original generation.
     fn dispatch(&self, request: ApiRequest) -> tokio::task::AbortHandle {
+        let mixed = self.mixed.clone();
+        let replaces_playback = matches!(
+            &request,
+            ApiRequest::Remote {
+                action: RemoteAction::Play,
+                play: Some(_),
+                ..
+            } | ApiRequest::ShufflePlay { .. }
+                | ApiRequest::Transfer { .. }
+        );
+        let mixed_ticket = replaces_playback.then(|| mixed.reserve());
+        let mixed_config = self.engine_config.clone();
+        let mixed_events = self.events.clone();
+        let mixed_waker = self.waker.clone();
         let soloist = self
             .soloist
             .as_ref()
@@ -4987,11 +5016,66 @@ impl Worker {
         let mut session = self.session.subscribe();
         let generation = *session.borrow_and_update();
         tokio::spawn(async move {
+            let mixed_session = session.clone();
             let (response, expired) = tokio::select! {
                 _ = session.changed() => return,
                 result = async {
-                    if let Some(soloist) = soloist && let Some(response) = soloist.dispatch(&request).await {
-                        return (response, Vec::new());
+                    if mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
+                            return (ApiResponse::Remote { action: RemoteAction::Play,
+                                result: Err(ApiError::Network("A newer playback choice replaced this request".into())) }, Vec::new());
+                    }
+                    if let Some(soloist) = &soloist {
+                        let requested = match &request {
+                            ApiRequest::Remote { action: RemoteAction::Play, play: Some(play), device_id, .. } => Some((play, device_id, false)),
+                            ApiRequest::ShufflePlay { play, device_id } => Some((play, device_id, true)),
+                            _ => None,
+                        };
+                        if let Some((play, device_id, shuffle)) = requested
+                            && mixed_config.local_files.is_some()
+                            && device_id.is_some()
+                            && soloist.device().is_some_and(|device| device.id == *device_id)
+                        {
+                            let prepared = prepare_mixed(MixedSources {
+                                api: &api, made_for_you: &made_for_you, new_releases: &new_releases,
+                                connect: &connect, engine: engine.as_deref(), background_session: &background_session,
+                            }, play, &mixed_config).await;
+                            match prepared {
+                                Ok(Some((items, play))) => {
+                                    let notify = Arc::new(move |error: Option<String>| {
+                                        let _ = mixed_events.send(Event::MixedPlayback(error.is_none()));
+                                        let event = match error {
+                                            Some(error) => Event::Error(error),
+                                            None => Event::Soloist(crate::soloist::Update::Changed { queue: true }),
+                                        };
+                                        let _ = mixed_events.send(event);
+                                        mixed_waker.wake();
+                                    });
+                                    let result = mixed.start(crate::mixed_playback::Start {
+                                        items, request: &play, shuffle, config: &mixed_config,
+                                        soloist: soloist.clone(), cancelled: mixed_session.clone(), notify,
+                                        ticket: mixed_ticket.unwrap_or(0),
+                                    }).await
+                                        .map_err(|error| ApiError::Network(format!("{error:#}")));
+                                    return (ApiResponse::Remote { action: RemoteAction::Play, result }, Vec::new());
+                                }
+                                Err(error) => {
+                                    if mixed.stop_reserved(mixed_ticket).await {
+                                        let _ = mixed_events.send(Event::MixedPlayback(false));
+                                    }
+                                    return (ApiResponse::Remote { action: RemoteAction::Play, result: Err(error) }, Vec::new());
+                                }
+                                Ok(None) => {}
+                            }
+                        }
+                        if replaces_playback && mixed.stop_reserved(mixed_ticket).await {
+                            let _ = mixed_events.send(Event::MixedPlayback(false));
+                        }
+                        if mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
+                            return (ApiResponse::Remote { action: RemoteAction::Play,
+                                result: Err(ApiError::Network("A newer playback choice replaced this request".into())) }, Vec::new());
+                        }
+                        if let Some(response) = mixed.dispatch(&request).await { return (response, Vec::new()); }
+                        if let Some(response) = soloist.dispatch(&request).await { return (response, Vec::new()); }
                     }
                     handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), &background_session, request).await
                 } => result,
@@ -5030,6 +5114,190 @@ impl Worker {
             }
         });
     }
+}
+
+/// Read all playlist pages before deciding whether a local queue is needed.
+/// A partially cached playlist must never become a shortened playback list.
+struct MixedSources<'a> {
+    api: &'a ApiGateway,
+    made_for_you: &'a crate::made_for_you::MadeForYou,
+    new_releases: &'a crate::new_releases::NewReleases,
+    connect: &'a crate::sonos::Controller,
+    engine: Option<&'a Engine>,
+    background_session: &'a tokio::sync::Semaphore,
+}
+
+async fn prepare_mixed(
+    sources: MixedSources<'_>,
+    play: &PlayRequest,
+    config: &EngineConfig,
+) -> ApiResult<Option<(Vec<PlayableItem>, PlayRequest)>> {
+    let MixedSources {
+        api,
+        made_for_you,
+        new_releases,
+        connect,
+        engine,
+        background_session,
+    } = sources;
+    let playlist = play
+        .context_uri
+        .as_deref()
+        .filter(|_| play.uris.is_empty())
+        .and_then(|uri| uri.strip_prefix("spotify:playlist:"));
+    let explicit_local = play
+        .uris
+        .iter()
+        .any(|uri| uri.starts_with("spotify:local:"))
+        || play
+            .context_uri
+            .as_ref()
+            .is_some_and(|uri| uri.starts_with("spotify:local:"));
+    if playlist.is_none() && !explicit_local {
+        return Ok(None);
+    }
+    let session_rows = if play.local_playlist.is_none()
+        && let Some(id) = playlist
+        && let Ok(session) = playback_session(api, engine)
+        && let Ok(Ok(rows)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            session_reads::mixed_playlist_items(session, id),
+        )
+        .await
+    {
+        match rows {
+            Some(rows) => Some(rows),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+    let mut rows = Vec::new();
+    if playlist.is_some()
+        && let Some(cached) = &play.local_playlist
+    {
+        rows = cached.as_ref().clone();
+    } else if let Some(prepared) = session_rows {
+        rows = prepared;
+    } else if let Some(id) = playlist {
+        let mut offset = 0;
+        loop {
+            let (response, _) = handle(
+                api,
+                made_for_you,
+                new_releases,
+                connect,
+                engine,
+                background_session,
+                ApiRequest::PlaylistItems {
+                    id: id.into(),
+                    offset,
+                    generation: 0,
+                },
+            )
+            .await;
+            let ApiResponse::PlaylistItems { result, .. } = response else {
+                unreachable!()
+            };
+            let page = result?;
+            let next = page.next_offset();
+            rows.extend(page.items.into_iter().map(|row| row.item.or(row.track)));
+            match next {
+                Some(next) if next > offset => offset = next,
+                Some(_) => {
+                    return Err(ApiError::Decode(
+                        "Playlist pagination did not advance".into(),
+                    ));
+                }
+                None => break,
+            }
+        }
+    } else {
+        let uris = if play.uris.is_empty() {
+            play.context_uri.iter().cloned().collect()
+        } else {
+            play.uris.clone()
+        };
+        rows = uris
+            .iter()
+            .enumerate()
+            .map(|(index, uri)| {
+                Some(crate::mixed_playback::prepared_item(
+                    uri,
+                    play.local_playlist
+                        .as_ref()
+                        .and_then(|items| items.get(index))
+                        .and_then(Option::as_ref),
+                ))
+            })
+            .collect();
+    }
+    if !rows
+        .iter()
+        .flatten()
+        .any(|item| item.uri().starts_with("spotify:local:"))
+    {
+        return Ok(None);
+    }
+    let folder = config
+        .local_files
+        .clone()
+        .ok_or_else(|| ApiError::Network("Choose your local files folder in Settings".into()))?;
+    let files = match play
+        .local_files
+        .as_ref()
+        .filter(|(indexed, _)| *indexed == folder)
+    {
+        Some((_, files)) => Arc::clone(files),
+        None => Arc::new(
+            tokio::task::spawn_blocking(move || local_file_uris(&folder))
+                .await
+                .map_err(|error| ApiError::Network(error.to_string()))?,
+        ),
+    };
+    let start = play
+        .offset_position
+        .map(|index| index as usize)
+        .or_else(|| {
+            play.offset_uri.as_ref().and_then(|uri| {
+                rows.iter()
+                    .position(|item| item.as_ref().is_some_and(|item| item.uri() == uri))
+            })
+        })
+        .unwrap_or(0);
+    let mut selected = None;
+    let mut items = Vec::new();
+    for (index, item) in rows.into_iter().enumerate() {
+        let Some(item) = item else {
+            continue;
+        };
+        if item.uri().is_empty()
+            || matches!(&item, PlayableItem::Track(track) if !track.is_local && track.is_playable == Some(false))
+        {
+            continue;
+        }
+        if item.uri().starts_with("spotify:local:")
+            && !files.contains_key(&crate::app::local_file_key(item.uri()))
+        {
+            if index == start && (play.offset_uri.is_some() || play.offset_position.is_some()) {
+                return Err(ApiError::Network(format!(
+                    "The local files folder does not contain {}",
+                    item.name()
+                )));
+            }
+            continue;
+        }
+        if selected.is_none() && index >= start {
+            selected = Some(items.len() as u32);
+        }
+        items.push(item);
+    }
+    let selected = selected
+        .ok_or_else(|| ApiError::Network("No playable songs remain in this playlist".into()))?;
+    let mut request = play.clone();
+    request.offset_position = Some(selected);
+    request.offset_uri = None;
+    Ok(Some((items, request)))
 }
 
 fn friendly_connect_error(error: &anyhow::Error) -> String {
@@ -5559,6 +5827,35 @@ async fn handle(
         );
     }
     let operation = operation_for(api, &request);
+    // Spotify's Web API cannot add local URIs. Use the same revision-checked
+    // session playlist service as exact-row removal, once, without a retry.
+    if let ApiRequest::AddToPlaylist {
+        playlist_id,
+        playlist_name,
+        uris,
+        position,
+    } = &request
+        && uris.iter().any(|uri| uri.starts_with("spotify:local:"))
+    {
+        let result = match playback_session(api, engine) {
+            Ok(session) => match tokio::time::timeout(
+                Duration::from_secs(20),
+                session_reads::add_local_playlist_items(session, playlist_id, uris, *position),
+            ).await {
+                Ok(result) => result.map_err(|error| ApiError::Network(format!("{error:#}"))),
+                Err(_) => Err(ApiError::Network("Spotify took too long to confirm the addition. Refresh the playlist before trying again.".into())),
+            },
+            Err(_) => Err(ApiError::Network("Adding local songs needs Spotify access on this computer. Connect your Spotify account in Settings and try again.".into())),
+        };
+        return (
+            ApiResponse::PlaylistItemsChanged {
+                id: playlist_id.clone(),
+                message: format!("Added to {playlist_name}"),
+                result,
+            },
+            Vec::new(),
+        );
+    }
     // A session whose long-lived connection has dropped still answers over
     // its HTTP client, so the engine's presence is the only liveness test;
     // a read the session truly cannot make falls back to the Web API below.
@@ -6032,6 +6329,7 @@ async fn handle(
             uri,
             device_id,
             label,
+            ..
         } => ApiResponse::QueueAdded {
             result: routed!(add_to_queue(&uri, device_id.as_deref())),
             label,
@@ -6040,6 +6338,7 @@ async fn handle(
             request,
             uris,
             device_id,
+            ..
         } => {
             let (added, result) = match &selected {
                 Ok(client) => client.add_many_to_queue(&uris, device_id.as_deref()).await,
@@ -6164,6 +6463,7 @@ async fn over_connect(
             uri,
             device_id,
             label,
+            ..
         } => {
             let to = connect.restricted_target(device_id.as_deref())?;
             let (_, result) = connect
@@ -6178,6 +6478,7 @@ async fn over_connect(
             request,
             uris,
             device_id,
+            ..
         } => {
             let to = connect.restricted_target(device_id.as_deref())?;
             let (added, result) = connect.add_to_queue(session, &to, uris).await;
@@ -9618,6 +9919,103 @@ fn playback_account_matches(credentials: &Credentials, account: Option<AccountId
 mod session_tests {
     use super::*;
     use crate::session_reads::Failure;
+
+    #[tokio::test]
+    async fn prepared_playback_needs_neither_spotify_reads_nor_a_folder_rescan() {
+        let api = ApiGateway::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
+        let folder = std::path::PathBuf::from("nonexistent-playback-test-folder");
+        let config = crate::app::engine_config(
+            &AppDirs {
+                config: folder.clone(),
+                state: folder.clone(),
+                cache: folder.clone(),
+            },
+            &crate::settings::Settings {
+                local_files_folder: Some(folder.to_string_lossy().into()),
+                ..crate::settings::Settings::default()
+            },
+            crate::settings::ProxyConfig::Off,
+            crate::vis::AudioTap::new(),
+            crate::eq::shared(),
+        );
+        let file = "spotify:local:A:B:C:180";
+        for case in 0..3 {
+            let has_files = case > 0;
+            let mut play = PlayRequest::context("spotify:playlist:uncached").starting_at_index(2);
+            play.local_playlist = Some(Arc::new(if has_files {
+                vec![
+                    Some(crate::mixed_playback::item_from_uri(file)),
+                    None,
+                    Some(crate::mixed_playback::item_from_uri(file)),
+                ]
+            } else {
+                Vec::new()
+            }));
+            play.local_files = Some((
+                folder.clone(),
+                Arc::new(std::collections::HashMap::from([(
+                    crate::app::local_file_key(file),
+                    folder.join("song.mp3"),
+                )])),
+            ));
+            let detailed = PlayableItem::Track(Track {
+                uri: "spotify:track:known".into(),
+                name: "Known title".into(),
+                duration_ms: 210000,
+                artists: vec![ArtistRef {
+                    name: "Known artist".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            if case == 2 {
+                play.uris = vec![detailed.uri().into(), file.into(), detailed.uri().into()];
+                play.local_playlist = Some(Arc::new(vec![
+                    Some(detailed.clone()),
+                    None,
+                    Some(detailed.clone()),
+                ]));
+            }
+            let result = prepare_mixed(
+                MixedSources {
+                    api: &api,
+                    made_for_you: &crate::made_for_you::MadeForYou::new(
+                        crate::http::Http::default(),
+                    ),
+                    new_releases: &crate::new_releases::NewReleases::new(
+                        crate::http::Http::default(),
+                    ),
+                    connect: &crate::sonos::Controller::default(),
+                    engine: None,
+                    background_session: &tokio::sync::Semaphore::new(0),
+                },
+                &play,
+                &config,
+            )
+            .await
+            .unwrap();
+            if has_files {
+                let (items, selected) = result.unwrap();
+                if case == 2 {
+                    assert_eq!(
+                        items,
+                        [
+                            detailed.clone(),
+                            crate::mixed_playback::item_from_uri(file),
+                            detailed
+                        ]
+                    );
+                    assert_eq!(selected.offset_position, Some(2));
+                } else {
+                    assert_eq!(items.len(), 2);
+                    assert_eq!(selected.offset_position, Some(1));
+                    assert_eq!(items[1].uri(), file);
+                }
+            } else {
+                assert!(result.is_none());
+            }
+        }
+    }
 
     /// Queued Shared and session work must not delay a Personal background read.
     #[tokio::test]

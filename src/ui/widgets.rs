@@ -1249,6 +1249,19 @@ pub fn context_menu_items(
     let locale = app.locale;
     ui.set_min_width(200.0);
     ui.set_max_width(300.0);
+    if uri == crate::local_library::URI {
+        if menu_item(ui, &palette, Some(Icon::Play), &gettext(locale, "Play")) {
+            app.actions.push(Action::PlayContext {
+                uri: uri.into(),
+                offset_uri: None,
+                offset_index: None,
+            });
+        }
+        if menu_item(ui, &palette, None, &gettext(locale, "Refresh")) {
+            app.actions.push(Action::Reload(Page::LocalFiles));
+        }
+        return;
+    }
     let kind = util::uri_kind(uri).unwrap_or("");
     if menu_item(ui, &palette, Some(Icon::Play), &gettext(locale, "Play")) {
         app.actions.push(Action::PlayContext {

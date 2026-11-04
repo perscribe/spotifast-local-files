@@ -1102,6 +1102,23 @@ fn place_skin(source: &std::path::Path, folder: &std::path::Path) -> std::io::Re
 
 /// Select sample pages and UI states for deterministic, unauthenticated demos.
 /// The By You fixtures cover owned rows and an intentionally unmatched search.
+fn populate_local_files(app: &mut App) {
+    let folder = std::path::PathBuf::from("demo-local-music");
+    let uris = [
+        "spotify:local:Demo+Artist:Home+Recordings:Morning+Light:182",
+        "spotify:local:Demo+Artist:Home+Recordings:Night+Drive:217",
+        "spotify:local:Another+Artist:Field+Notes:Ocean+Air:154",
+    ];
+    app.settings.local_files_folder = Some(folder.to_string_lossy().into_owned());
+    let files: std::collections::HashMap<_, _> = uris
+        .iter()
+        .map(|uri| (uri.to_string(), folder.join("sample.mp3")))
+        .collect();
+    app.local_file_rows = std::sync::Arc::new(crate::local_library::rows(files.keys()));
+    app.local_files = Some((folder, std::sync::Arc::new(files)));
+    app.local_files_revision += 1;
+}
+
 #[cfg(feature = "demo")]
 pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
     // Default screenshots to the main window regardless of saved settings.
@@ -1170,6 +1187,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
         }
     }
     if let Some(page) = page.and_then(Page::decode) {
+        if page == Page::LocalFiles {
+            populate_local_files(app);
+        }
         app.open(page);
     }
     for surface in show.unwrap_or("").split(',').map(str::trim) {
@@ -9090,6 +9110,42 @@ mod tests {
     }
 
     #[test]
+    fn local_files_library_renders_song_rows_in_both_themes() {
+        let (ctx, mut app) = accessible_app("local-files-library");
+        app.backend.set_offline(true);
+        populate_local_files(&mut app);
+        app.open(Page::LocalFiles);
+        for light in [false, true] {
+            app.settings.theme = if light {
+                crate::settings::ThemeChoice::Light
+            } else {
+                crate::settings::ThemeChoice::Dark
+            };
+            app.palette = if light {
+                crate::theme::Palette::light()
+            } else {
+                crate::theme::Palette::dark()
+            };
+            view_frame(&ctx, &mut app, vec![], crate::ui::collection::local_files);
+            let text = view_frame(&ctx, &mut app, vec![], crate::ui::collection::local_files);
+            for title in [
+                "Local files",
+                "Morning Light",
+                "Night Drive",
+                "Ocean Air",
+                "Choose folder",
+                "Refresh",
+            ] {
+                assert!(
+                    text.iter().any(|(s, _)| s == title),
+                    "missing {title}: {text:?}"
+                );
+            }
+        }
+        app.backend.shutdown();
+    }
+
+    #[test]
     fn soloist_mode_hides_only_builtin_preferences_and_preserves_them() {
         let (ctx, mut app) = accessible_app("soloist-preferences");
         app.settings.bitrate = 160;
@@ -9110,7 +9166,6 @@ mod tests {
                 "Normalize volume",
                 "Autoplay",
                 "Gapless playback",
-                "Local files",
                 "Audio cache",
                 "Equalizer",
                 "MilkDrop",
@@ -9124,6 +9179,7 @@ mod tests {
                 );
             }
             for title in [
+                "Local files",
                 "Keep music playing when the window closes",
                 "Start with your computer",
                 "Automatic update checks",
@@ -9182,7 +9238,15 @@ mod tests {
                 "{title}: {text:?}"
             );
         }
-        for title in ["Normalize volume", "Local files", "Audio cache"] {
+        let local_files = settings_text(&ctx, &mut app, "Local files");
+        assert!(
+            local_files
+                .iter()
+                .filter(|label| *label == "Local files")
+                .count()
+                > 1
+        );
+        for title in ["Normalize volume", "Audio cache"] {
             let text = settings_text(&ctx, &mut app, title);
             assert_eq!(
                 text.iter().filter(|label| *label == title).count(),
