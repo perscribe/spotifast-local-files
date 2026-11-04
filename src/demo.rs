@@ -5114,6 +5114,7 @@ mod tests {
     }
 
     /// Where a line of lyrics was drawn, in a frame of full screen lyrics.
+    #[cfg(feature = "milkdrop")]
     fn lyric_at(ctx: &egui::Context, app: &mut App, line: &str) -> egui::Pos2 {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
