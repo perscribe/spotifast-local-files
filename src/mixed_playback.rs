@@ -221,7 +221,9 @@ impl Controller {
                 LocalDecoder::new(config),
             )
         };
-        let shuffle = shuffle || state.as_ref().is_some_and(|state| state.shuffle_state);
+        // Every play carries the listener's shuffle choice. Soloist's own
+        // state can hold shuffle left over from another session; adopting it
+        // turned Shuffle on by itself, and the app then saved that as chosen.
         queue.repeat = match state.as_ref().map(|state| state.repeat_state.as_str()) {
             Some("track") => Repeat::Track,
             Some("context") => Repeat::Context,

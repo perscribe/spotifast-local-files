@@ -132,6 +132,8 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                 QueueTab::Recents => recents_contents(app, ui),
             },
         );
+        let area = ui.max_rect();
+        shuffle_queue_button(app, ui, area);
     });
     let width = response.response.rect.width();
     // Adopt the drawn width only from the person's own drag. The panel
@@ -281,6 +283,8 @@ pub fn fullscreen_column(app: &mut App, ui: &mut egui::Ui) {
             QueueTab::Recents => recents_contents(app, ui),
         },
     );
+    let area = ui.max_rect();
+    shuffle_queue_button(app, ui, area);
 }
 
 /// Saves the current and upcoming queue as a playlist.
@@ -300,6 +304,35 @@ fn save_button(
             &gettext(locale, "Save as a playlist"),
         )
         .clicked()
+}
+
+/// A round button over the bottom right of the queue that plays the queue
+/// on in a fresh random order. Drawn after the rows, so it sits on top.
+fn shuffle_queue_button(app: &mut App, ui: &mut egui::Ui, area: Rect) {
+    const DIAMETER: f32 = 40.0;
+    if app.queue_tab != QueueTab::Queue || !app.can_shuffle_queue() {
+        return;
+    }
+    let palette = app.palette;
+    // Clear of the scroll bar on the right.
+    let rect = Rect::from_min_size(
+        area.right_bottom() - egui::vec2(DIAMETER + 16.0, DIAMETER + 4.0),
+        egui::Vec2::splat(DIAMETER),
+    );
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+    if theme::circle_button(
+        &mut child,
+        Icon::Shuffle,
+        DIAMETER,
+        palette.accent,
+        palette.accent_hover,
+        palette.on_accent,
+        &gettext(app.locale, "Shuffle queue"),
+    )
+    .clicked()
+    {
+        app.actions.push(Action::ShuffleQueue);
+    }
 }
 
 /// Clears manual rows from the active local queue.

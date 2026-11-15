@@ -96,6 +96,25 @@ catalogue song, and an empty manual queue. The handoff test changes playback
 temporarily and restores the song and controls, but does not restore the
 remote playlist context.
 
+A mixed queue starts with the shuffle mode the play asked for. It used to
+also adopt shuffle left on Soloist from an earlier session, which turned
+Shuffle on by itself and saved it as the listener's choice. After a restart,
+**Play** on a restarted Soloist starts the remembered playlist again at the
+saved song, so a mixed playlist rebuilds its queue rather than playing one
+song alone.
+
+**Play** on a playlist that opens with local songs starts at its first row,
+so those songs play; it used to start at the first Spotify song. Clicking a
+Local files row resolves the folder's songs from one lookup instead of
+searching every loaded collection for each file. Stepping back with Previous
+and then changing Shuffle no longer lines the interrupted song up twice.
+
+Startup waits at most about three seconds on the loading screen in all,
+across Soloist's start, pairing and verification. While a ready Soloist has
+not yet appeared in Spotify's device list, the list is read again every 0.75
+seconds instead of every 12, so verification usually finishes in a second or
+two. A song chosen before then waits for the player, as during recovery.
+
 ## Selecting a queue row
 
 For this mod's mixed queue, selecting Next up advances occurrences in memory
@@ -107,7 +126,9 @@ For ordinary owned Soloist playback, the app reads the live queue and sends
 one Connect `skip_next` with the chosen entry's URI and UID through the signed-in
 account's playback session. This path requires native verification against the
 bundled Soloist version; a missing unique UID or rejected command reports an
-error instead of issuing a series of audible skips. Row index plus URI resolves
+error instead of issuing a series of audible skips. Without that playback
+session there is no direct jump, so the click skips to the row one Next at a
+time, as upstream does for every device. Row index plus URI resolves
 the click against the live queue, so a simultaneous queue change involving
 identical duplicates remains ambiguous. The built-in librespot player and other
 remote devices retain their existing skip behavior and Previous history.

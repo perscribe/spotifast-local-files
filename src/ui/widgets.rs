@@ -2113,12 +2113,31 @@ fn track_row_contents(
     // Row interactions.
     let mut pick = None;
     let accessible_click = response.clicked() && response.interact_pointer_pos().is_none();
-    if ui.is_enabled() && (response.double_clicked() || accessible_click) && !unavailable {
-        app.actions.push(Action::PlayFromRow {
+    if ui.is_enabled() && response.triple_clicked() && !unavailable {
+        // The double click before it held its play for this: a third click
+        // queues the song instead of playing it.
+        app.cancel_row_play(row.item.uri());
+        app.actions.push(Action::AddToQueue {
+            uri: row.item.uri().to_string(),
+            label: row.item.name().to_string(),
+        });
+    } else if ui.is_enabled() && (response.double_clicked() || accessible_click) && !unavailable {
+        let play = Action::PlayFromRow {
             context: row.context.clone(),
             uri: row.item.uri().to_string(),
             index: row.index as u32,
-        });
+        };
+        if accessible_click {
+            app.actions.push(play);
+        } else {
+            // Wait out the window a third click could still land in.
+            let wait = ui
+                .ctx()
+                .options(|options| options.input_options.max_double_click_delay);
+            app.defer_row_play(play, std::time::Duration::from_secs_f64(wait));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
     } else if ui.is_enabled() && response.clicked() {
         // The cell that holds the play control: the number column when
         // there is one, the cover when there is not.

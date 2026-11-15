@@ -382,11 +382,13 @@ pub enum ApiRequest {
         device_id: String,
         play: bool,
     },
-    /// Shuffle on, then start the context, one after the other: sent as two
-    /// independent requests they race, and shuffle sometimes lost.
+    /// Shuffle set, then start the context, one after the other: sent as two
+    /// independent requests they race, and shuffle sometimes lost. Off is
+    /// sent too when a device may still hold shuffle from another session.
     ShufflePlay {
         device_id: Option<String>,
         play: PlayRequest,
+        shuffle: bool,
     },
     AddToQueue {
         uri: String,
@@ -5034,7 +5036,7 @@ impl Worker {
                     if let Some(soloist) = &soloist {
                         let requested = match &request {
                             ApiRequest::Remote { action: RemoteAction::Play, play: Some(play), device_id, .. } => Some((play, device_id, false)),
-                            ApiRequest::ShufflePlay { play, device_id } => Some((play, device_id, true)),
+                            ApiRequest::ShufflePlay { play, device_id, shuffle } => Some((play, device_id, *shuffle)),
                             _ => None,
                         };
                         if let Some((play, device_id, shuffle)) = requested
@@ -5086,12 +5088,29 @@ impl Worker {
                         }
                         if let Some(response) = mixed.dispatch(&request).await { return Some((response, Vec::new())); }
                         if let ApiRequest::QueueJump { index, uri, device_id } = &request {
-                            let result = async {
-                                let session = playback_session(&api, engine.as_deref()).map_err(|_| ApiError::Network(
-                                    "Jumping in Soloist's queue needs this account's playback session. Reconnect playback and try again.".into()))?;
-                                soloist.jump_queue(session, device_id.as_deref(), *index, uri).await
-                                    .map_err(|error| ApiError::Network(format!("Could not jump directly to this queue song: {error:#}")))
-                            }.await;
+                            let result = match playback_session(&api, engine.as_deref()) {
+                                Ok(session) => soloist.jump_queue(session, device_id.as_deref(), *index, uri).await
+                                    .map_err(|error| ApiError::Network(format!("Could not jump directly to this queue song: {error:#}"))),
+                                // Without this account's playback session there is
+                                // no direct jump: skip to the row one Next at a
+                                // time, as upstream does for every device.
+                                Err(_) => {
+                                    let mut result = Ok(());
+                                    for _ in 0..=*index {
+                                        let next = ApiRequest::Remote { action: RemoteAction::Next, device_id: device_id.clone(), play: None, position_ms: 0, percent: 0, flag: false, repeat: String::new() };
+                                        let response = soloist.dispatch(&next).await;
+                                        let response = match response {
+                                            Some(response) => response,
+                                            None => handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), &background_session, next).await.0,
+                                        };
+                                        if let ApiResponse::Remote { result: Err(error), .. } = response {
+                                            result = Err(error);
+                                            break;
+                                        }
+                                    }
+                                    result
+                                }
+                            };
                             return Some((ApiResponse::Remote { action: RemoteAction::Play, result }, Vec::new()));
                         }
                         if let Some(response) = soloist.dispatch(&request).await { return Some((response, Vec::new())); }
@@ -6429,11 +6448,17 @@ async fn handle(
             };
             ApiResponse::Remote { action, result }
         }
-        ApiRequest::ShufflePlay { device_id, play } => {
+        ApiRequest::ShufflePlay {
+            device_id,
+            play,
+            shuffle,
+        } => {
             let device = device_id.as_deref();
-            let result = match routed!(set_shuffle(true, device)) {
-                Ok(()) => routed!(play(device, Some(&play))),
-                Err(error) => Err(error),
+            let result = match routed!(set_shuffle(shuffle, device)) {
+                Err(error) if shuffle => Err(error),
+                // Turning a leftover shuffle off is best effort: the song
+                // the listener chose still plays.
+                _ => routed!(play(device, Some(&play))),
             };
             ApiResponse::Remote {
                 action: RemoteAction::Play,
@@ -6557,9 +6582,13 @@ async fn over_connect(
                 result,
             }
         }
-        ApiRequest::ShufflePlay { device_id, play } => {
+        ApiRequest::ShufflePlay {
+            device_id,
+            play,
+            shuffle,
+        } => {
             let to = connect.restricted_target(device_id.as_deref())?;
-            let shuffle = crate::sonos::command_body(RemoteAction::Shuffle, None, 0, true, "")?;
+            let shuffle = crate::sonos::command_body(RemoteAction::Shuffle, None, 0, *shuffle, "")?;
             let start = crate::sonos::command_body(RemoteAction::Play, Some(play), 0, false, "")?;
             let result = shuffle_then_play(shuffle, start, |body| {
                 let to = &to;

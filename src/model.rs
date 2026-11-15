@@ -1293,6 +1293,9 @@ pub enum Action {
     SetAudioDevice(Option<String>),
     /// Empty Next up of its queued songs, keeping the context's own.
     ClearQueue,
+    /// Play what is playing again from where it is, its upcoming songs in a
+    /// fresh random order. Spotify cannot reorder a live queue in place.
+    ShuffleQueue,
     /// Save the current and upcoming queue as a playlist.
     SaveQueueAsPlaylist,
     /// Save a radio page's songs to a new playlist, by the seed's URI.

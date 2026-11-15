@@ -142,6 +142,12 @@ not consume a queue row or restore an older queue saved on this computer.
    and the playlist carries on after that song, even when it was paused or
    playing from a sorted view when you closed the app.
 
+   A restarted Soloist reports the last song paused but without its playlist
+   or queue. Until something plays, the queue saved at close stays on show,
+   and **Play** starts that playlist again at the song and its saved position.
+   A play on Soloist with Shuffle off also tells it so, because Soloist starts
+   with whatever shuffle Spotify last remembered for the account.
+
    A song the playlist no longer holds, such as a recommendation that followed
    its end, plays on its own at its saved position, followed by your queued
    songs and, with Autoplay on, Spotify's recommendations for that song.
@@ -175,3 +181,13 @@ counts once, and the notification reports only the rows actually added.
     rewrites the queue by clearing it and re-adding the rest, so it is
     offered only while this computer is the active player. *Next up* rows
     have no such entry; they play from the current context.
+
+13. **Triple-clicking a song queues it.** A double click still plays the
+    song, after the short window in which a third click could follow; that
+    third click adds the song to *Playing next* instead of playing it.
+
+14. **Shuffle queue reshuffles what comes next.** The round shuffle button at
+    the bottom of the queue panel starts the playing song again from where it
+    is, with Shuffle on, so its playlist continues in a fresh random order.
+    Songs you queued yourself stay first. A queue with no playlist behind it
+    plays its upcoming rows as a list in a new order.

@@ -134,9 +134,18 @@ impl<T> Queue<T> {
         let Some(previous) = previous else {
             return false;
         };
-        // Put the interrupted occurrence back at the front. The context
-        // cursor already describes where it came from, so it is not rewound.
-        self.manual.push_front(self.current);
+        if self.cursor > 0
+            && self.order.get(self.cursor) == Some(&self.current)
+            && self.order[self.cursor - 1] == previous
+        {
+            // A step back within the context moves its cursor back, so the
+            // interrupted song plays next from the context itself. Holding it
+            // in front instead left it twice in line after a shuffle change.
+            self.cursor -= 1;
+        } else {
+            // Otherwise put the interrupted occurrence back at the front.
+            self.manual.push_front(self.current);
+        }
         self.current = previous;
         true
     }
@@ -324,6 +333,17 @@ mod tests {
             assert_eq!(*queue.current(), expected);
         }
         assert!(!queue.advance(false));
+    }
+
+    #[test]
+    fn previous_then_a_shuffle_change_plays_the_interrupted_song_once() {
+        let mut queue = Queue::new(vec![0, 1, 2], 0).unwrap();
+        assert!(queue.advance(false));
+        assert!(queue.advance(false));
+        assert!(queue.previous());
+        assert_eq!(*queue.current(), 1);
+        assert!(queue.reorder(vec![0, 1, 2]));
+        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), [2]);
     }
 
     #[test]
