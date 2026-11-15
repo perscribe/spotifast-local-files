@@ -232,6 +232,12 @@ pub struct PlayRequest {
         std::path::PathBuf,
         Arc<std::collections::HashMap<String, std::path::PathBuf>>,
     )>,
+    /// The listener's repeat mode ("off", "context", "track") for a mixed
+    /// queue, rather than whatever Soloist was left in. Never sent to Spotify.
+    pub repeat: Option<String>,
+    /// Songs to put first after the chosen one in a shuffled mixed queue: the
+    /// Next up remembered from the last run. Never sent to Spotify.
+    pub upcoming: Option<Arc<Vec<String>>>,
 }
 
 impl PlayRequest {

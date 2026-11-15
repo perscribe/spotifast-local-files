@@ -116,6 +116,14 @@ the playlist carries on from that song and place, and after a restart the
 remembered song and queue stand until **Play** resumes them. The phone itself
 still plays the song alone; that part is Spotify's.
 
+Shuffle and repeat are the listener's, remembered across restarts for
+Soloist as for the built-in player. Every mixed play carries both, instead of
+the repeat-one this controller holds Soloist in while it works, and playback
+arriving on Soloist from the phone or a restart is set back to them. After a
+restart with Shuffle on, the remembered Next up leads the new shuffled order,
+and songs queued by hand are queued again. A queue read reports at most 100
+upcoming songs.
+
 On a playlist page, **Search in playlist** in the top bar filters its songs
 while the list is scrolled, the same filter as the field by the Play button.
 

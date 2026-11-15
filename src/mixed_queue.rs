@@ -49,6 +49,11 @@ impl<T> Queue<T> {
             .expect("live current occurrence")
     }
 
+    /// The occurrence at this index, while it is still held.
+    pub fn item(&self, index: usize) -> Option<&T> {
+        self.items.get(index)?.as_ref()
+    }
+
     pub fn update_current(&mut self, item: T) {
         self.items[self.current] = Some(item);
     }
@@ -173,6 +178,34 @@ impl<T> Queue<T> {
         self.order = order;
         self.cursor = cursor;
         true
+    }
+
+    /// Moves the context occurrences matching `wanted`, in that order, to
+    /// just after the current song; the rest keep their order behind them.
+    /// Each occurrence is used once, and a wanted song the context lacks is
+    /// skipped.
+    pub fn put_first<S>(&mut self, wanted: &[S], same: impl Fn(&T, &S) -> bool) -> bool {
+        let Some(at) = self.order.iter().position(|index| *index == self.current) else {
+            return false;
+        };
+        let (head, rest) = self.order.split_at(at + 1);
+        let mut rest: Vec<Option<usize>> = rest.iter().copied().map(Some).collect();
+        let mut front = Vec::with_capacity(wanted.len());
+        for want in wanted {
+            if let Some(slot) = rest.iter_mut().find(|slot| {
+                slot.and_then(|index| self.item(index))
+                    .is_some_and(|item| same(item, want))
+            }) {
+                front.extend(slot.take());
+            }
+        }
+        let order = head
+            .iter()
+            .copied()
+            .chain(front)
+            .chain(rest.into_iter().flatten())
+            .collect();
+        self.reorder(order)
     }
 
     pub fn context_order(&self) -> Vec<usize> {
@@ -333,6 +366,24 @@ mod tests {
             assert_eq!(*queue.current(), expected);
         }
         assert!(!queue.advance(false));
+    }
+
+    #[test]
+    fn remembered_songs_lead_the_shuffled_tail_once_each() {
+        let mut queue = Queue::new(vec!["a", "b", "c", "d", "b"], 0).unwrap();
+        assert!(queue.reorder(vec![0, 4, 3, 2, 1]));
+        assert!(queue.put_first(&["c", "x", "b", "b"], |item, want| item == want));
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["c", "b", "b", "d"]
+        );
+    }
+
+    #[test]
+    fn item_reads_held_occurrences_only() {
+        let queue = Queue::new(vec!["a", "b"], 0).unwrap();
+        assert_eq!(queue.item(1), Some(&"b"));
+        assert_eq!(queue.item(9), None);
     }
 
     #[test]

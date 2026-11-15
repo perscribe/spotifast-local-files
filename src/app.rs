@@ -95,6 +95,11 @@ const REMOTE_RECHECK: Duration = Duration::from_millis(1200);
 const REMOTE_PUSH_SPACING: Duration = Duration::from_secs(1);
 /// Delay before checking the queue after a local change.
 const QUEUE_RECHECK: Duration = Duration::from_millis(700);
+/// The queue read after Shuffle queue: a mixed queue has its new order at
+/// once, and a stale answer from Spotify is asked again anyway.
+const RESHUFFLE_RECHECK: Duration = Duration::from_millis(250);
+/// A device's reported shuffle and repeat, with the device that reported them.
+type RemoteModes = (bool, RepeatMode, Option<String>);
 /// Delay before reading a playlist's metadata again while Spotify still
 /// reports the snapshot from before a write.
 const PLAYLIST_SNAPSHOT_RECHECK: Duration = Duration::from_secs(1);
@@ -794,6 +799,8 @@ pub struct App {
     repeat_wanted: RepeatMode,
     /// Last local shuffle change, used to ignore its echo from the engine.
     shuffle_set_at: Option<Instant>,
+    /// When repeat was last chosen here; a lagging report is not a change.
+    repeat_set_at: Option<Instant>,
     /// When tracks recently came up unavailable, to spot a key-service
     /// cascade and reconnect once instead of skipping through an album.
     unavailable_at: Vec<Instant>,
@@ -1472,6 +1479,7 @@ impl App {
             shuffle_wanted: session.shuffle_on,
             repeat_wanted: RepeatMode::from_api(&session.repeat),
             shuffle_set_at: None,
+            repeat_set_at: None,
             unavailable_at: Vec::new(),
             last_unavailable_reconnect: None,
             premium_notice_shown: false,
@@ -4325,19 +4333,31 @@ impl App {
         if !self.resume_queue.is_empty() {
             let queued = std::mem::take(&mut self.resume_queue);
             self.session_dirty = true;
-            if now.local && self.resume_track.as_deref() == Some(now.uri.as_str()) {
+            // Our Soloist takes the queue back too, the mixed queue its
+            // local files as well.
+            let soloist = (!now.local && self.targets_own_soloist())
+                .then(|| self.soloist_device_id.clone())
+                .flatten();
+            if (now.local || soloist.is_some())
+                && self.resume_track.as_deref() == Some(now.uri.as_str())
+            {
                 for uri in queued {
+                    let local_file = uri.starts_with(LOCAL_URI_PREFIX);
+                    if local_file && soloist.is_some() && !self.mixed_playback {
+                        // Spotify's queue refuses local files.
+                        continue;
+                    }
                     self.manual_queue.push(uri.clone());
                     // Spotify's queue refuses local files; the engine
                     // queues them itself.
-                    if uri.starts_with(LOCAL_URI_PREFIX) {
+                    if local_file && now.local {
                         self.backend.player(PlayerCommand::AddToQueue(uri));
                         continue;
                     }
                     self.backend.api(ApiRequest::AddToQueue {
                         item: self.known_queue_item(&uri).map(Box::new),
                         uri,
-                        device_id: self.local_device_id.clone(),
+                        device_id: soloist.clone().or_else(|| self.local_device_id.clone()),
                         label: String::new(),
                     });
                 }
@@ -8360,50 +8380,23 @@ impl App {
                                 .as_ref()
                                 .map(|item| item.uri().to_string())
                         });
-                        let shuffle_on = |remote: &RemoteSnapshot| {
+                        let modes = |remote: &RemoteSnapshot| {
                             (
                                 remote.state.shuffle_state,
+                                RepeatMode::from_api(&remote.state.repeat_state),
                                 remote.state.device.as_ref().and_then(|d| d.id.clone()),
                             )
                         };
-                        let previous_shuffle = self.remote.as_ref().map(shuffle_on);
-                        let previous_device = previous_shuffle
+                        let previous_modes = self.remote.as_ref().map(modes);
+                        let previous_device = previous_modes
                             .as_ref()
-                            .and_then(|(_, device)| device.clone());
+                            .and_then(|(_, _, device)| device.clone());
                         self.remote = state.map(|state| RemoteSnapshot {
                             state,
                             received_at: Instant::now(),
                         });
-                        if let (Some((previous, previous_device)), Some((current, device))) =
-                            (previous_shuffle, self.remote.as_ref().map(shuffle_on))
-                            && previous != current
-                            && self
-                                .shuffle_set_at
-                                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
-                        {
-                            if previous_device == device {
-                                // Accept shuffle changes made on that device.
-                                self.shuffle_wanted = current;
-                                self.session_dirty = true;
-                            } else if device.is_some() && device == self.soloist_device_id {
-                                // Playback moved onto our Soloist carrying the
-                                // shuffle Spotify last remembered; keep ours.
-                                let wanted = self.shuffle_wanted;
-                                self.shuffle_set_at = Some(Instant::now());
-                                if let Some(remote) = self.remote.as_mut() {
-                                    remote.state.shuffle_state = wanted;
-                                }
-                                self.backend.api(ApiRequest::Remote {
-                                    action: RemoteAction::Shuffle,
-                                    device_id: device,
-                                    play: None,
-                                    position_ms: 0,
-                                    percent: 0,
-                                    flag: wanted,
-                                    repeat: String::new(),
-                                });
-                            }
-                        }
+                        let current_modes = self.remote.as_ref().map(modes);
+                        self.reconcile_remote_modes(previous_modes, current_modes);
                         if self.mixed_playback
                             && let Some(context) = self
                                 .remote
@@ -10791,6 +10784,7 @@ impl App {
         let mut request = request;
         if self.targets_own_soloist() {
             self.prepare_local_playback(&mut request);
+            request.repeat = Some(self.repeat_wanted.api_name().to_string());
         }
         if request.context_uri.as_deref() == Some(crate::local_library::URI)
             && matches!(self.target(), Target::Remote(_))
@@ -11295,6 +11289,20 @@ impl App {
             None => PlayRequest::tracks(vec![track]),
         };
         request.position_ms = self.resume_position_ms;
+        // The Next up on show from the last run leads a shuffled mixed queue
+        // again; the songs queued by hand come back on their own.
+        if self.queue_remembered
+            && let Some(queue) = self.queue.get()
+        {
+            request.upcoming = Some(Arc::new(
+                queue
+                    .queue
+                    .iter()
+                    .skip(self.resume_queue.len())
+                    .map(|item| item.uri().to_string())
+                    .collect(),
+            ));
+        }
         self.play_resumed(request);
         true
     }
@@ -11673,6 +11681,11 @@ impl App {
                 self.backend.player(PlayerCommand::Repeat(mode));
             }
             Target::Remote(device_id) => {
+                // Remembered like shuffle, so a restart and the next play on
+                // Soloist keep the listener's choice.
+                self.repeat_wanted = mode;
+                self.repeat_set_at = Some(Instant::now());
+                self.session_dirty = true;
                 if let Some(remote) = self.remote.as_mut() {
                     remote.state.repeat_state = mode.api_name().to_string();
                 }
@@ -11978,6 +11991,69 @@ impl App {
         }
     }
 
+    /// Shuffle and repeat follow the listener. A change reported by the
+    /// device that was already playing is a choice made there and is kept.
+    /// Playback arriving on our Soloist, from another device or a restart,
+    /// carries whatever Spotify last remembered, so the modes chosen here are
+    /// sent to it instead.
+    fn reconcile_remote_modes(
+        &mut self,
+        previous: Option<RemoteModes>,
+        current: Option<RemoteModes>,
+    ) {
+        let Some((shuffle, repeat, device)) = current else {
+            return;
+        };
+        let settled =
+            |at: Option<Instant>| at.is_none_or(|at| at.elapsed() > Duration::from_secs(5));
+        let same_device = previous
+            .as_ref()
+            .is_some_and(|(_, _, previous)| *previous == device);
+        if same_device {
+            let (previous_shuffle, previous_repeat, _) = previous.expect("checked above");
+            if previous_shuffle != shuffle && settled(self.shuffle_set_at) {
+                self.shuffle_wanted = shuffle;
+                self.session_dirty = true;
+            }
+            if previous_repeat != repeat && settled(self.repeat_set_at) {
+                self.repeat_wanted = repeat;
+                self.session_dirty = true;
+            }
+            return;
+        }
+        if device.is_none() || device != self.soloist_device_id || self.mixed_playback {
+            return;
+        }
+        let mode = |action, flag, repeat: RepeatMode| ApiRequest::Remote {
+            action,
+            device_id: device.clone(),
+            play: None,
+            position_ms: 0,
+            percent: 0,
+            flag,
+            repeat: repeat.api_name().to_string(),
+        };
+        if shuffle != self.shuffle_wanted {
+            self.shuffle_set_at = Some(Instant::now());
+            if let Some(remote) = self.remote.as_mut() {
+                remote.state.shuffle_state = self.shuffle_wanted;
+            }
+            self.backend.api(mode(
+                RemoteAction::Shuffle,
+                self.shuffle_wanted,
+                RepeatMode::Off,
+            ));
+        }
+        if repeat != self.repeat_wanted {
+            self.repeat_set_at = Some(Instant::now());
+            if let Some(remote) = self.remote.as_mut() {
+                remote.state.repeat_state = self.repeat_wanted.api_name().to_string();
+            }
+            self.backend
+                .api(mode(RemoteAction::Repeat, false, self.repeat_wanted));
+        }
+    }
+
     /// Playback on our Soloist that came back from another device holds only
     /// its song, since Spotify never held the mixed playlist. When the last
     /// mixed playlist has that song, a request to carry on from it there.
@@ -12024,29 +12100,25 @@ impl App {
         self.now_playing().is_some() && self.queue.get().is_some_and(|queue| queue.queue.len() > 1)
     }
 
-    /// Shuffles what comes next while the song keeps playing. Next up takes
-    /// a new order on screen at once; the player then turns Shuffle off and
-    /// on, which deals a fresh order (a mixed queue reorders itself), and the
-    /// queue is read again to show the order it really took. Songs queued by
-    /// hand stay first.
+    /// Shuffles what comes next while the song keeps playing. The player
+    /// turns Shuffle off and on, which deals a fresh order (a mixed queue
+    /// reorders itself at once), and the queue is read again right after to
+    /// show the order it really took. Songs queued by hand stay first.
     fn shuffle_queue(&mut self) {
-        use rand::seq::SliceRandom;
         if self.now_playing().is_none() {
             return;
         }
         // Answers still showing the order from before are stale.
         self.note_shuffle_pending();
-        if let Loadable::Loaded(queue) = &mut self.queue {
-            let at = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
-            queue.queue[at..].shuffle(&mut rand::rng());
-        }
         self.shuffle_wanted = true;
         self.shuffle_set_at = Some(Instant::now());
         self.session_dirty = true;
         if let Some(assumed) = &mut self.assumed_context {
             assumed.shuffle = Some(true);
         }
-        self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+        // One order on screen, the real one: a shuffled preview here was
+        // replaced by the player's own order a moment later, a second shuffle.
+        self.queue_recheck_at = Some(Instant::now() + RESHUFFLE_RECHECK);
         match self.target() {
             Target::Local => {
                 self.local.shuffle = true;
@@ -17301,14 +17373,86 @@ mod tests {
         });
         app.apply(Action::ShuffleQueue, &ctx);
         assert!(app.backend.take_remote_play_requests().is_empty());
-        let shown = &app.queue.get().unwrap().queue;
-        assert_ne!(shown, &rows, "Next up takes a new order at once");
-        assert_eq!(shown.len(), rows.len());
+        assert_eq!(
+            app.queue.get().map(|queue| &queue.queue),
+            Some(&rows),
+            "one new order on screen, the player's, not a preview first"
+        );
+        assert!(
+            app.queue_recheck_at
+                .is_some_and(|at| at <= Instant::now() + RESHUFFLE_RECHECK)
+        );
         assert!(matches!(
             &app.backend.take_remote_shuffle_requests()[..],
             [ApiRequest::Reshuffle { device_id: Some(device) }] if device == "speaker"
         ));
         assert!(app.shuffle_wanted);
+        app.backend.shutdown();
+    }
+
+    /// Repeat chosen for Soloist is remembered like shuffle, goes with each
+    /// play there, and is put back when playback arrives on it carrying
+    /// Spotify's leftover repeat-one.
+    #[test]
+    fn repeat_chosen_for_soloist_is_remembered_and_restored() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.soloist_device_id = Some("own".into());
+        app.selected_device = Some("own".into());
+        app.set_repeat(RepeatMode::Context);
+        assert_eq!(app.repeat_wanted, RepeatMode::Context);
+        // The mode the session saves while the built-in player is idle.
+        assert_eq!(app.local_repeat(), RepeatMode::Context);
+
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Uris(vec!["spotify:track:a".into()].into()),
+                uri: "spotify:track:a".into(),
+                index: 0,
+            },
+            &ctx,
+        );
+        let requests = app.backend.take_remote_play_requests();
+        let play = match &requests[..] {
+            [
+                ApiRequest::Remote {
+                    play: Some(play), ..
+                },
+            ]
+            | [ApiRequest::ShufflePlay { play, .. }] => play,
+            other => panic!("unexpected playback requests: {other:?}"),
+        };
+        assert_eq!(play.repeat.as_deref(), Some("context"));
+
+        // Back on Soloist from the phone, holding the controller's repeat-one.
+        app.backend.take_remote_shuffle_requests();
+        app.repeat_set_at = None;
+        let seq = app.remote_poll_seq;
+        let mut phone = soloist_snapshot(Some("spotify:track:a"), false);
+        phone.state.device.as_mut().unwrap().id = Some("phone".into());
+        phone.state.repeat_state = "context".into();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: Ok(Some(phone.state)),
+        });
+        let mut back = soloist_snapshot(Some("spotify:track:a"), false);
+        back.state.repeat_state = "track".into();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: Ok(Some(back.state)),
+        });
+        assert_eq!(
+            app.repeat_wanted,
+            RepeatMode::Context,
+            "a leftover is not a choice"
+        );
+        assert_eq!(
+            app.remote
+                .as_ref()
+                .map(|remote| remote.state.repeat_state.as_str()),
+            Some("context"),
+            "and Soloist is told the chosen mode"
+        );
         app.backend.shutdown();
     }
 

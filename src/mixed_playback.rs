@@ -16,6 +16,9 @@ use crate::mixed_queue::{Queue as PlayQueue, Repeat};
 use crate::player::{EngineConfig, FilePlayer, LocalState, Playback};
 use crate::soloist::Client;
 
+/// Upcoming rows a queue read reports; the panel shows no more than this.
+const QUEUE_SHOWN: usize = 100;
+
 #[derive(Clone, Default)]
 pub(crate) struct Controller(
     Arc<Mutex<Option<Playing>>>,
@@ -224,7 +227,13 @@ impl Controller {
         // Every play carries the listener's shuffle choice. Soloist's own
         // state can hold shuffle left over from another session; adopting it
         // turned Shuffle on by itself, and the app then saved that as chosen.
-        queue.repeat = match state.as_ref().map(|state| state.repeat_state.as_str()) {
+        // Like shuffle, the play names the listener's repeat mode; Soloist's
+        // own state is often the repeat-one this controller left it in.
+        let repeat = request
+            .repeat
+            .as_deref()
+            .or_else(|| state.as_ref().map(|state| state.repeat_state.as_str()));
+        queue.repeat = match repeat {
             Some("track") => Repeat::Track,
             Some("context") => Repeat::Context,
             _ => Repeat::Off,
@@ -261,6 +270,9 @@ impl Controller {
         };
         if shuffle {
             playing.shuffle(true);
+            if let Some(upcoming) = &request.upcoming {
+                playing.put_first(upcoming);
+            }
         }
         if !self.current(ticket) {
             playing.files.stop();
@@ -340,7 +352,14 @@ impl Controller {
                 seq: *seq,
                 result: Ok(Queue {
                     currently_playing: Some(session.queue.current().clone()),
-                    queue: session.queue.upcoming().cloned().collect(),
+                    // Enough for the panel; copying a whole long playlist on
+                    // every refresh cost memory and time for rows never shown.
+                    queue: session
+                        .queue
+                        .upcoming()
+                        .take(QUEUE_SHOWN)
+                        .cloned()
+                        .collect(),
                 }),
             }),
             ApiRequest::QueueJump { index, uri, .. } => {
@@ -648,6 +667,14 @@ impl Playing {
             }
         }
         Ok(false)
+    }
+
+    /// Moves these songs, in this order, to the front of the shuffled context
+    /// after the current one: a restart shows the Next up it closed with.
+    /// Songs the context lacks are skipped; each occurrence is used once.
+    fn put_first(&mut self, uris: &[String]) {
+        self.queue
+            .put_first(uris, |item, uri| item.uri() == uri.as_str());
     }
 
     fn shuffle(&mut self, enabled: bool) {
