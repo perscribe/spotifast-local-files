@@ -390,6 +390,11 @@ pub enum ApiRequest {
         play: PlayRequest,
         shuffle: bool,
     },
+    /// A fresh shuffle order for what comes next, leaving the song playing:
+    /// shuffle off, then on, one after the other.
+    Reshuffle {
+        device_id: Option<String>,
+    },
     AddToQueue {
         uri: String,
         /// Already loaded metadata for the local mixed queue only.
@@ -1455,7 +1460,7 @@ impl Backend {
             ApiRequest::Remote {
                 action: RemoteAction::Shuffle,
                 ..
-            }
+            } | ApiRequest::Reshuffle { .. }
         ) {
             self.remote_shuffle_requests
                 .lock()
@@ -5086,6 +5091,24 @@ impl Worker {
                         if mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
                             return None;
                         }
+                        if let ApiRequest::Reshuffle { device_id } = &request {
+                            let shuffle = |flag| ApiRequest::Remote { action: RemoteAction::Shuffle, device_id: device_id.clone(), play: None, position_ms: 0, percent: 0, flag, repeat: String::new() };
+                            // A mixed queue reorders itself on every shuffle on.
+                            if let Some(response) = mixed.dispatch(&shuffle(true)).await { return Some((response, Vec::new())); }
+                            let mut result = Ok(());
+                            for flag in [false, true] {
+                                let request = shuffle(flag);
+                                let response = match soloist.dispatch(&request).await {
+                                    Some(response) => response,
+                                    None => handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), &background_session, request).await.0,
+                                };
+                                if let ApiResponse::Remote { result: Err(error), .. } = response {
+                                    result = Err(error);
+                                    break;
+                                }
+                            }
+                            return Some((ApiResponse::Remote { action: RemoteAction::Shuffle, result }, Vec::new()));
+                        }
                         if let Some(response) = mixed.dispatch(&request).await { return Some((response, Vec::new())); }
                         if let ApiRequest::QueueJump { index, uri, device_id } = &request {
                             let result = match playback_session(&api, engine.as_deref()) {
@@ -5476,6 +5499,7 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         | ApiRequest::Remote { .. }
         | ApiRequest::Transfer { .. }
         | ApiRequest::ShufflePlay { .. }
+        | ApiRequest::Reshuffle { .. }
         | ApiRequest::AddToQueue { .. }
         | ApiRequest::AddManyToQueue { .. } => Operation::Playback,
         ApiRequest::RecentlyPlayed { .. }
@@ -6448,6 +6472,17 @@ async fn handle(
             };
             ApiResponse::Remote { action, result }
         }
+        ApiRequest::Reshuffle { device_id } => {
+            let device = device_id.as_deref();
+            let result = match routed!(set_shuffle(false, device)) {
+                Ok(()) => routed!(set_shuffle(true, device)),
+                Err(error) => Err(error),
+            };
+            ApiResponse::Remote {
+                action: RemoteAction::Shuffle,
+                result,
+            }
+        }
         ApiRequest::ShufflePlay {
             device_id,
             play,
@@ -6518,6 +6553,7 @@ fn command_device(request: &ApiRequest) -> Option<&str> {
     match request {
         ApiRequest::Remote { device_id, .. }
         | ApiRequest::ShufflePlay { device_id, .. }
+        | ApiRequest::Reshuffle { device_id }
         | ApiRequest::AddToQueue { device_id, .. }
         | ApiRequest::AddManyToQueue { device_id, .. } => device_id.as_deref(),
         ApiRequest::Transfer { device_id, .. } => Some(device_id),

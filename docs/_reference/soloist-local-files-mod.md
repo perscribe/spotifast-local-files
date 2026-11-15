@@ -109,6 +109,16 @@ Local files row resolves the folder's songs from one lookup instead of
 searching every loaded collection for each file. Stepping back with Previous
 and then changing Shuffle no longer lines the interrupted song up twice.
 
+Spotify never holds a mixed queue's playlist, so playback taken to the phone
+and back, or a restarted Soloist, reports one song alone. Spotifast remembers
+the mixed playlist: when playback comes back to Soloist on one of its songs,
+the playlist carries on from that song and place, and after a restart the
+remembered song and queue stand until **Play** resumes them. The phone itself
+still plays the song alone; that part is Spotify's.
+
+On a playlist page, **Search in playlist** in the top bar filters its songs
+while the list is scrolled, the same filter as the field by the Play button.
+
 Startup waits at most about three seconds on the loading screen in all,
 across Soloist's start, pairing and verification. While a ready Soloist has
 not yet appeared in Spotify's device list, the list is read again every 0.75

@@ -782,6 +782,9 @@ pub struct App {
         std::sync::Arc<HashMap<String, std::path::PathBuf>>,
     )>,
     mixed_playback: bool,
+    /// The playlist the last mixed queue played. Spotify never holds it, so
+    /// playback that leaves for another device comes back with one song.
+    mixed_context: Option<String>,
     pub local_file_rows: Arc<Vec<TableItem>>,
     pub local_files_revision: u64,
     /// Requested shuffle mode, applied to every context until changed.
@@ -1465,6 +1468,7 @@ impl App {
             local_file_rows: Arc::new(Vec::new()),
             local_files_revision: 0,
             mixed_playback: false,
+            mixed_context: None,
             shuffle_wanted: session.shuffle_on,
             repeat_wanted: RepeatMode::from_api(&session.repeat),
             shuffle_set_at: None,
@@ -2451,6 +2455,20 @@ impl App {
         }
         let item = remote.state.item.as_ref()?;
         let device = remote.state.device.as_ref();
+        // A restarted Soloist holds, paused, the last song Spotify gave it. In
+        // a mixed queue that is often not what this computer last played, and
+        // never with its playlist: the remembered song stands until a play.
+        if self.queue_remembered
+            && self.resume_track.is_some()
+            && !remote.state.is_playing
+            && self.settings.soloist_enabled
+            && self
+                .soloist_device_id
+                .as_deref()
+                .is_none_or(|own| Some(own) == device.and_then(|d| d.id.as_deref()))
+        {
+            return None;
+        }
         let playing = match self.optimistic_playing {
             Some((playing, at)) if at.elapsed() < PLAYBACK_HOLD => playing,
             _ => remote.state.is_playing,
@@ -8349,6 +8367,9 @@ impl App {
                             )
                         };
                         let previous_shuffle = self.remote.as_ref().map(shuffle_on);
+                        let previous_device = previous_shuffle
+                            .as_ref()
+                            .and_then(|(_, device)| device.clone());
                         self.remote = state.map(|state| RemoteSnapshot {
                             state,
                             received_at: Instant::now(),
@@ -8382,6 +8403,25 @@ impl App {
                                     repeat: String::new(),
                                 });
                             }
+                        }
+                        if self.mixed_playback
+                            && let Some(context) = self
+                                .remote
+                                .as_ref()
+                                .and_then(|remote| remote.state.context.as_ref())
+                                .filter(|context| !context.uri.is_empty())
+                        {
+                            // Remembered for when playback comes back here.
+                            self.mixed_context = Some(context.uri.clone());
+                        } else if let Some(remote) = self.remote.as_ref()
+                            && remote.state.is_playing
+                            && remote.state.device.as_ref().and_then(|d| d.id.clone())
+                                != previous_device
+                            && let Some(request) = self.mixed_context_to_recover()
+                        {
+                            // Back on our Soloist from another device with only
+                            // its song: the mixed playlist carries on from there.
+                            self.play_resumed(request);
                         }
                         if let Some(context) = self
                             .remote
@@ -10742,6 +10782,10 @@ impl App {
             return;
         }
         self.queue_remembered = false;
+        if request.context_uri != self.mixed_context {
+            // Something else plays now; a later song alone is not from there.
+            self.mixed_context = None;
+        }
         // Shuffle applies across contexts until disabled. A selected row still
         // starts first; otherwise choose a random starting track.
         let mut request = request;
@@ -11326,33 +11370,19 @@ impl App {
                 }
                 if playing != Some(true)
                     && self.queue_remembered
-                    && self.resume_context.is_some()
-                    && let Some(remote) = self.remote_fresh()
-                    && remote
-                        .state
-                        .context
-                        .as_ref()
-                        .is_none_or(|context| context.uri.is_empty())
+                    && self.resume_only()
+                    && self.resume_last()
                 {
                     // A restarted Soloist holds the last song alone, so a plain
-                    // Play would lose its playlist and queue. Start it again
-                    // from the remembered context at the same place.
-                    let item = remote
-                        .state
-                        .item
-                        .as_ref()
-                        .map(|item| item.uri().to_string());
-                    let progress = remote.state.progress_ms;
-                    if item.is_none() || item == self.resume_track {
-                        if item.is_some()
-                            && let Some(progress) = progress
-                        {
-                            self.resume_position_ms = progress;
-                        }
-                        if self.resume_last() {
-                            return;
-                        }
-                    }
+                    // Play would lose its playlist and queue. The remembered
+                    // song starts again from its playlist at its saved place.
+                    return;
+                }
+                if playing != Some(true)
+                    && let Some(request) = self.mixed_context_to_recover()
+                {
+                    self.play_resumed(request);
+                    return;
                 }
                 self.set_play_pending(vec!["::toggle".into()]);
                 if playing == Some(true) {
@@ -11948,41 +11978,91 @@ impl App {
         }
     }
 
+    /// Playback on our Soloist that came back from another device holds only
+    /// its song, since Spotify never held the mixed playlist. When the last
+    /// mixed playlist has that song, a request to carry on from it there.
+    fn mixed_context_to_recover(&self) -> Option<PlayRequest> {
+        if self.mixed_playback {
+            return None;
+        }
+        let context = self.mixed_context.as_deref()?;
+        let remote = self.remote_fresh()?;
+        let device = remote.state.device.as_ref()?.id.as_deref()?;
+        if Some(device) != self.soloist_device_id.as_deref()
+            || remote
+                .state
+                .context
+                .as_ref()
+                .is_some_and(|context| !context.uri.is_empty())
+        {
+            return None;
+        }
+        let item = remote.state.item.as_ref()?.uri();
+        // A playlist on show must hold the song; one not loaded is read again
+        // by the mixed start, which reports a song it lacks.
+        let held = context
+            .strip_prefix("spotify:playlist:")
+            .and_then(|id| self.playlist_pages.get(id))
+            .is_none_or(|page| {
+                page.items
+                    .items
+                    .iter()
+                    .filter_map(|row| row.playable())
+                    .any(|row| row.uri() == item)
+            });
+        if !held {
+            return None;
+        }
+        let mut request =
+            PlayRequest::context(context.to_string()).starting_at_uri(item.to_string());
+        request.position_ms = remote.state.progress_ms.unwrap_or(0);
+        Some(request)
+    }
+
     /// Whether the queue panel offers to shuffle what comes next.
     pub fn can_shuffle_queue(&self) -> bool {
         self.now_playing().is_some() && self.queue.get().is_some_and(|queue| queue.queue.len() > 1)
     }
 
-    /// Spotify cannot reorder a live queue, so the playing song starts again
-    /// from its place with Shuffle on: its playlist keeps playing, in a fresh
-    /// order, and the songs queued by hand stay first. A queue with no
-    /// playlist behind it plays its upcoming rows as a list instead.
+    /// Shuffles what comes next while the song keeps playing. Next up takes
+    /// a new order on screen at once; the player then turns Shuffle off and
+    /// on, which deals a fresh order (a mixed queue reorders itself), and the
+    /// queue is read again to show the order it really took. Songs queued by
+    /// hand stay first.
     fn shuffle_queue(&mut self) {
-        let Some(now) = self.now_playing() else {
+        use rand::seq::SliceRandom;
+        if self.now_playing().is_none() {
             return;
-        };
-        let context = self
-            .playing_context_uri()
-            .filter(|context| !context.is_empty())
-            .or_else(|| {
-                self.resume_context
-                    .clone()
-                    .filter(|_| self.resume_track.as_deref() == Some(now.uri.as_str()))
-            });
-        let mut request = match context {
-            Some(context) => PlayRequest::context(context).starting_at_uri(now.uri.clone()),
-            None => {
-                let mut uris = vec![now.uri.clone()];
-                if let Some(queue) = self.queue.get() {
-                    let at = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
-                    uris.extend(queue.queue[at..].iter().map(|item| item.uri().to_string()));
-                }
-                let (uris, index) = cap_uris(&uris, 0);
-                PlayRequest::tracks(uris).starting_at_index(index)
+        }
+        // Answers still showing the order from before are stale.
+        self.note_shuffle_pending();
+        if let Loadable::Loaded(queue) = &mut self.queue {
+            let at = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
+            queue.queue[at..].shuffle(&mut rand::rng());
+        }
+        self.shuffle_wanted = true;
+        self.shuffle_set_at = Some(Instant::now());
+        self.session_dirty = true;
+        if let Some(assumed) = &mut self.assumed_context {
+            assumed.shuffle = Some(true);
+        }
+        self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+        match self.target() {
+            Target::Local => {
+                self.local.shuffle = true;
+                self.backend.player(PlayerCommand::Shuffle(false));
+                self.backend.player(PlayerCommand::Shuffle(true));
             }
-        };
-        request.position_ms = now.position_ms;
-        self.play_request(request, true);
+            Target::Remote(None) if self.remote_fresh().is_none() => {
+                // Nothing plays yet; the next Play uses the mode.
+            }
+            Target::Remote(device_id) => {
+                if let Some(remote) = self.remote.as_mut() {
+                    remote.state.shuffle_state = true;
+                }
+                self.backend.api(ApiRequest::Reshuffle { device_id });
+            }
+        }
     }
 
     /// Replays the manually queued songs on the local engine in their
@@ -17032,10 +17112,17 @@ mod tests {
             username: "listener".into(),
         };
         app.network_reachable = true;
+        app.settings.soloist_enabled = true;
+        app.soloist_status = crate::soloist::Status::Ready {
+            name: "owned".into(),
+            version: "test".into(),
+            expires: u64::MAX,
+        };
         app.soloist_device_id = Some("own".into());
         app.selected_device = Some("own".into());
         app.resume_context = Some("spotify:playlist:kept".into());
         app.resume_track = Some("spotify:track:song".into());
+        app.resume_position_ms = 39_000;
         let rows: Vec<PlayableItem> = ["spotify:track:next", "spotify:track:later"]
             .into_iter()
             .map(|uri| {
@@ -17050,7 +17137,12 @@ mod tests {
             queue: rows,
         });
         app.queue_remembered = true;
-        app.remote = Some(soloist_snapshot(Some("spotify:track:song"), false));
+        // Soloist holds an older song from the mixed queue, alone and paused.
+        app.remote = Some(soloist_snapshot(Some("spotify:track:stale"), false));
+        assert!(
+            app.now_playing_live().is_none() && app.resume_only(),
+            "the remembered song stands"
+        );
 
         let seq = app.queue_seq;
         app.refresh_queue(true);
@@ -17073,7 +17165,7 @@ mod tests {
         };
         assert_eq!(play.context_uri.as_deref(), Some("spotify:playlist:kept"));
         assert_eq!(play.offset_uri.as_deref(), Some("spotify:track:song"));
-        assert_eq!(play.position_ms, 5_000);
+        assert_eq!(play.position_ms, 39_000);
         assert!(
             !app.queue_remembered,
             "the live queue takes over after Play"
@@ -17175,10 +17267,10 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// Shuffle queue plays the song again from where it is, its playlist in
-    /// a fresh order.
+    /// Shuffle queue deals Next up a new order while the song keeps playing:
+    /// no play is sent, the rows change at once, and the player reshuffles.
     #[test]
-    fn shuffle_queue_restarts_the_playlist_shuffled_from_the_playing_song() {
+    fn shuffle_queue_reshuffles_without_restarting_the_song() {
         let mut app = headless_app();
         let ctx = egui::Context::default();
         app.selected_device = Some("speaker".into());
@@ -17195,22 +17287,74 @@ mod tests {
             uri: "spotify:playlist:kept".into(),
             ..Default::default()
         });
+        let rows: Vec<PlayableItem> = (0..40)
+            .map(|index| {
+                PlayableItem::Track(Track {
+                    uri: format!("spotify:track:{index}"),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        app.queue = Loadable::Loaded(Queue {
+            currently_playing: None,
+            queue: rows.clone(),
+        });
         app.apply(Action::ShuffleQueue, &ctx);
-        let requests = app.backend.take_remote_play_requests();
-        let [
-            ApiRequest::ShufflePlay {
-                play,
-                shuffle: true,
-                ..
-            },
-        ] = &requests[..]
-        else {
-            panic!("unexpected playback requests: {requests:?}");
+        assert!(app.backend.take_remote_play_requests().is_empty());
+        let shown = &app.queue.get().unwrap().queue;
+        assert_ne!(shown, &rows, "Next up takes a new order at once");
+        assert_eq!(shown.len(), rows.len());
+        assert!(matches!(
+            &app.backend.take_remote_shuffle_requests()[..],
+            [ApiRequest::Reshuffle { device_id: Some(device) }] if device == "speaker"
+        ));
+        assert!(app.shuffle_wanted);
+        app.backend.shutdown();
+    }
+
+    /// Playback taken to another device and back to our Soloist arrives with
+    /// one song, since Spotify never held the mixed playlist. That playlist
+    /// carries on from the song and its place.
+    #[test]
+    fn mixed_playback_back_on_soloist_continues_its_playlist() {
+        let mut app = headless_app();
+        app.settings.soloist_enabled = true;
+        app.soloist_status = crate::soloist::Status::Ready {
+            name: "owned".into(),
+            version: "test".into(),
+            expires: u64::MAX,
         };
-        assert_eq!(play.context_uri.as_deref(), Some("spotify:playlist:kept"));
+        app.soloist_device_id = Some("own".into());
+        app.mixed_context = Some("spotify:playlist:mixed".into());
+        let seq = app.remote_poll_seq;
+        let mut phone = soloist_snapshot(Some("spotify:track:song"), false);
+        phone.state.device.as_mut().unwrap().id = Some("phone".into());
+        phone.state.is_playing = true;
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: Ok(Some(phone.state)),
+        });
+        assert!(app.backend.take_remote_play_requests().is_empty());
+
+        let mut back = soloist_snapshot(Some("spotify:track:song"), false);
+        back.state.is_playing = true;
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: Ok(Some(back.state)),
+        });
+        let requests = app.backend.take_remote_play_requests();
+        let play = match &requests[..] {
+            [
+                ApiRequest::Remote {
+                    play: Some(play), ..
+                },
+            ]
+            | [ApiRequest::ShufflePlay { play, .. }] => play,
+            other => panic!("unexpected playback requests: {other:?}"),
+        };
+        assert_eq!(play.context_uri.as_deref(), Some("spotify:playlist:mixed"));
         assert_eq!(play.offset_uri.as_deref(), Some("spotify:track:song"));
         assert_eq!(play.position_ms, 5_000);
-        assert!(app.shuffle_wanted);
         app.backend.shutdown();
     }
 

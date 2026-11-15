@@ -187,7 +187,7 @@ counts once, and the notification reports only the rows actually added.
     third click adds the song to *Playing next* instead of playing it.
 
 14. **Shuffle queue reshuffles what comes next.** The round shuffle button at
-    the bottom of the queue panel starts the playing song again from where it
-    is, with Shuffle on, so its playlist continues in a fresh random order.
-    Songs you queued yourself stay first. A queue with no playlist behind it
-    plays its upcoming rows as a list in a new order.
+    the bottom of the queue panel gives *Next up* a new random order at once,
+    while the song keeps playing. Shuffle turns on, the player deals its
+    fresh order, and the queue is read again to show it. Songs you queued
+    yourself stay first.

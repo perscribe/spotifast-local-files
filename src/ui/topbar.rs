@@ -12,6 +12,10 @@ use crate::theme::{self, Icon, Palette};
 
 /// The gap the bar keeps between everything it lays out.
 const ITEM_SPACING: f32 = 8.0;
+/// The playlist search beside the main one: this wide at most, and shown
+/// only while each field keeps at least the minimum.
+const PLAYLIST_SEARCH_WIDTH: f32 = 260.0;
+const PLAYLIST_SEARCH_MIN: f32 = 150.0;
 /// The account avatar, and the icon in each of the three buttons beside it.
 const AVATAR_SIZE: f32 = 36.0;
 const ICON_BUTTON_ICON: f32 = 19.0;
@@ -351,7 +355,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let lead = width - ui.available_width() + window_controls.topbar_width;
             ui.ctx().data_mut(|data| data.insert_temp(lead_id(), lead));
             let fit = topbar_fit(search_room, controls, badges(true), badges(false));
-            let search_width = fit.search;
+            // On a playlist, a second field searches its songs, so a song far
+            // down a long list is found without scrolling back to the header.
+            let playlist = match app.page() {
+                Page::Playlist(id) if app.playlist_pages.contains_key(id) => Some(id.clone()),
+                _ => None,
+            };
+            let playlist_width = if playlist.is_some() && fit.search >= 2.0 * PLAYLIST_SEARCH_MIN {
+                (fit.search * 0.45).min(PLAYLIST_SEARCH_WIDTH)
+            } else {
+                0.0
+            };
+            let search_width = fit.search
+                - if playlist_width > 0.0 {
+                    playlist_width + ITEM_SPACING
+                } else {
+                    0.0
+                };
             let id = egui::Id::new("global-search");
             let before = app.search.query.clone();
             let selected = egui::TextEdit::load_state(ui.ctx(), id)
@@ -393,6 +413,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 response.surrender_focus();
+            }
+            if playlist_width > 0.0
+                && let Some(page) = playlist
+                    .as_deref()
+                    .and_then(|id| app.playlist_pages.get_mut(id))
+            {
+                // The same filter as the field beside the playlist's Play button.
+                let filter = super::widgets::search_field(
+                    ui,
+                    &palette,
+                    locale,
+                    egui::Id::new("topbar-playlist-search"),
+                    &mut page.filter,
+                    &gettext(locale, "Search in playlist"),
+                    playlist_width,
+                );
+                if filter.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    filter.surrender_focus();
+                }
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
