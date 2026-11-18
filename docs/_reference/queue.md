@@ -182,6 +182,11 @@ counts once, and the notification reports only the rows actually added.
     offered only while this computer is the active player. *Next up* rows
     have no such entry; they play from the current context.
 
+    A playlist with local files playing on Soloist is the exception: its
+    queue is Spotifast's own, so any row, in *Playing next* or *Next up*,
+    has **Remove from queue**. A removed *Next up* row stays out for the
+    rest of that play, repeats included; other copies of the song stay.
+
 13. **Triple-clicking a song queues it.** A double click still plays the
     song, after the short window in which a third click could follow; that
     third click adds the song to *Playing next* instead of playing it.

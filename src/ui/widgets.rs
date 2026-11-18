@@ -997,8 +997,9 @@ fn item_menu_at(
             label: label.clone(),
         });
     }
-    // Only a song the user queued, and only on this computer's queue: the
-    // context's rows play themselves, and no other queue can be rewritten.
+    // A song the user queued on this computer's queue, where the context's
+    // rows play themselves, or any row of the mixed queue Spotifast runs on
+    // its Soloist. No other queue can be rewritten.
     if let (Some(RowContext::Queue), Some(index)) = (context, index)
         && app.can_remove_from_queue(index)
         && menu_item(

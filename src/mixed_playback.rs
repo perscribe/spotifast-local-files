@@ -18,6 +18,12 @@ use crate::soloist::Client;
 
 /// Upcoming rows a queue read reports; the panel shows no more than this.
 const QUEUE_SHOWN: usize = 100;
+/// Spotify songs handed to Soloist after the playing one, so the phone and
+/// any other Spotify app show what comes next. A local file ends the run.
+const RUN_AHEAD: usize = 50;
+/// Soloist can still report options from before a command this long after
+/// it; a difference later than this was made in another Spotify app.
+const OPTIONS_SETTLE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default)]
 pub(crate) struct Controller(
@@ -35,6 +41,9 @@ pub(crate) struct Start<'a> {
     pub cancelled: watch::Receiver<u64>,
     pub notify: Arc<dyn Fn(Option<String>) + Send + Sync>,
     pub ticket: u64,
+    /// This account's playback session. With it, Soloist is handed the songs
+    /// ahead as a list instead of one song at a time.
+    pub session: Option<librespot_core::session::Session>,
 }
 
 struct Playing {
@@ -54,6 +63,14 @@ struct Playing {
     last_poll: Instant,
     finished: bool,
     buffering: bool,
+    session: Option<librespot_core::session::Session>,
+    /// The songs Soloist holds after the playing one, in its order.
+    held: Vec<String>,
+    /// Whether Soloist was last told to repeat the playing song. It holds the
+    /// song so its end can be caught when Soloist cannot carry on by itself.
+    repeat_track_set: bool,
+    /// When Spotifast last changed Soloist's shuffle or repeat.
+    options_sent: Instant,
 }
 
 // Catalogue playback needs only Soloist. Keep the configuration, not a second
@@ -190,6 +207,7 @@ impl Controller {
             mut cancelled,
             notify,
             ticket,
+            session,
         } = start;
         anyhow::ensure!(
             self.current(ticket),
@@ -267,6 +285,10 @@ impl Controller {
             last_poll: Instant::now() - Duration::from_secs(1),
             finished: false,
             buffering: false,
+            session,
+            held: Vec::new(),
+            repeat_track_set: true,
+            options_sent: Instant::now(),
         };
         if shuffle {
             playing.shuffle(true);
@@ -336,6 +358,7 @@ impl Controller {
         let target = match request {
             ApiRequest::Remote { device_id, .. }
             | ApiRequest::QueueJump { device_id, .. }
+            | ApiRequest::RemoveFromQueue { device_id, .. }
             | ApiRequest::AddToQueue { device_id, .. }
             | ApiRequest::AddManyToQueue { device_id, .. } => device_id.as_ref(),
             _ => None,
@@ -407,10 +430,17 @@ impl Controller {
                     result,
                 })
             }
+            ApiRequest::RemoveFromQueue { rows, .. } => {
+                let result = session.remove(rows).await.map_err(failure);
+                Some(ApiResponse::QueueRemoved { result })
+            }
             ApiRequest::AddToQueue {
                 uri, item, label, ..
             } => {
                 session.queue.add(prepared_item(uri, item.as_deref()));
+                // Soloist's list no longer matches; a failure here only
+                // delays the next song's fresh list, so the add stands.
+                let _ = session.sync_hold().await;
                 Some(ApiResponse::QueueAdded {
                     label: label.clone(),
                     result: Ok(()),
@@ -428,6 +458,7 @@ impl Controller {
                         items.get(index).and_then(Option::as_ref),
                     ));
                 }
+                let _ = session.sync_hold().await;
                 Some(ApiResponse::QueueBatchAdded {
                     request: *request,
                     added: uris.len(),
@@ -518,10 +549,14 @@ impl Playing {
             self.soloist
                 .control(json!({"command":"set_shuffle", "enabled":false}))
                 .await?;
+            self.options_sent = Instant::now();
             let requested_at = Instant::now();
-            self.soloist
-                .control(json!({"command":"play", "uri":uri}))
-                .await?;
+            self.held = self.play_run(&uri).await;
+            if self.held.is_empty() {
+                self.soloist
+                    .control(json!({"command":"play", "uri":uri}))
+                    .await?;
+            }
             // Seek only after the requested item has replaced the old one.
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -540,9 +575,11 @@ impl Playing {
             self.soloist
                 .control(json!({"command":"set_repeat_context", "enabled":false}))
                 .await?;
+            self.repeat_track_set = self.hold();
             self.soloist
-                .control(json!({"command":"set_repeat_track", "enabled":true}))
+                .control(json!({"command":"set_repeat_track", "enabled":self.repeat_track_set}))
                 .await?;
+            self.options_sent = Instant::now();
             if position > 0 {
                 self.soloist
                     .control(json!({"command":"seek", "position_ms":position}))
@@ -570,6 +607,21 @@ impl Playing {
     }
 
     async fn advance(&mut self, natural: bool) -> Result<()> {
+        if !natural && self.follows_by_skip() {
+            // Soloist already holds the next song: skip to it, gaplessly,
+            // instead of loading a fresh list.
+            self.soloist.control(json!({"command":"skip_next"})).await?;
+            self.queue.jump(0);
+            self.held.remove(0);
+            self.finished = false;
+            self.buffering = false;
+            self.position = 0;
+            self.observed = Instant::now();
+            self.started = Instant::now();
+            self.confirmed = false;
+            self.playing = true;
+            return self.sync_hold().await;
+        }
         if self.queue.advance(natural) {
             self.start_current(0).await
         } else {
@@ -628,6 +680,7 @@ impl Playing {
             {
                 bail!("Playback moved to another device");
             }
+            let adopted = self.adopt_options(&state).await?;
             if state
                 .item
                 .as_ref()
@@ -644,7 +697,10 @@ impl Playing {
                     self.observed = Instant::now();
                     return Ok(false);
                 }
-                let ended = self.confirmed
+                // Only a held song wraps; otherwise Soloist carries on to
+                // the next song itself, and that is followed below.
+                let ended = self.repeat_track_set
+                    && self.confirmed
                     && self.playing
                     && state.is_playing
                     && soloist_boundary(self.position, next_position, duration);
@@ -659,14 +715,193 @@ impl Playing {
                 self.observed = Instant::now();
                 self.playing = state.is_playing;
                 self.confirmed = true;
+                return Ok(adopted);
             } else if self.confirmed {
+                if let Some(item) = state.item
+                    && self.follow(item.uri())
+                {
+                    // Soloist moved through the songs it was handed, by
+                    // itself or from the phone: the queue moves with it.
+                    self.queue.update_current(item);
+                    self.position = state.progress_ms.unwrap_or(0);
+                    self.observed = Instant::now();
+                    self.playing = state.is_playing;
+                    self.buffering = buffering;
+                    self.sync_hold().await?;
+                    return Ok(true);
+                }
                 // Respect playback chosen in another client; do not fight it.
                 bail!(
                     "Playback changed outside Spotifast; select the playlist again to resume its local queue"
                 );
+            } else if self.started.elapsed() > Duration::from_secs(10) {
+                // A skip to a held song that never landed: load it instead.
+                self.start_current(0).await?;
+                return Ok(true);
             }
+            return Ok(adopted);
         }
         Ok(false)
+    }
+
+    /// The Spotify songs that come after the playing one, up to the next
+    /// local file: what Soloist should hold.
+    fn run_ahead(&self) -> Vec<String> {
+        upcoming_run(self.queue.upcoming().map(PlayableItem::uri))
+    }
+
+    /// Whether Soloist must hold the playing song on repeat: the listener
+    /// chose it, nothing follows that Soloist can play, or the queue changed
+    /// since Soloist was handed its list, which the next song then renews.
+    fn hold(&self) -> bool {
+        self.queue.repeat == Repeat::Track || self.held.is_empty() || self.held != self.run_ahead()
+    }
+
+    fn follows_by_skip(&self) -> bool {
+        !self.repeat_track_set
+            && !self.finished
+            && !local(self.queue.current())
+            && !self.held.is_empty()
+            && self.held == self.run_ahead()
+    }
+
+    /// Tells Soloist whether to hold the song, when that has changed.
+    async fn sync_hold(&mut self) -> Result<()> {
+        if local(self.queue.current()) || self.finished {
+            return Ok(());
+        }
+        let hold = self.hold();
+        if hold != self.repeat_track_set {
+            self.soloist
+                .control(json!({"command":"set_repeat_track", "enabled":hold}))
+                .await?;
+            self.repeat_track_set = hold;
+            self.options_sent = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Plays `uri` on Soloist followed by the songs ahead, as one list over
+    /// this account's playback session, and returns what Soloist now holds
+    /// after it. Without the session, or when Spotify refuses, nothing is
+    /// held and the caller plays the song alone.
+    async fn play_run(&self, uri: &str) -> Vec<String> {
+        let after = self.run_ahead();
+        let (Some(session), Some(device)) = (&self.session, self.device.id.as_deref()) else {
+            return Vec::new();
+        };
+        if after.is_empty() {
+            return Vec::new();
+        }
+        let uris = std::iter::once(uri.to_owned())
+            .chain(after.iter().cloned())
+            .collect();
+        let Some(body) = crate::sonos::command_body(
+            RemoteAction::Play,
+            Some(&PlayRequest::tracks(uris)),
+            0,
+            false,
+            "",
+        ) else {
+            return Vec::new();
+        };
+        match crate::sonos::command(session, device, &body).await {
+            Ok(()) => after,
+            Err(error) => {
+                log::debug!("Soloist could not take the songs ahead as a list: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Moves the queue to `uri` when it is where Soloist would have gone:
+    /// one of the songs it holds, or the song before. False otherwise.
+    fn follow(&mut self, uri: &str) -> bool {
+        let upcoming: Vec<&str> = self
+            .queue
+            .upcoming()
+            .take(self.held.len())
+            .map(PlayableItem::uri)
+            .collect();
+        if let Some(skipped) = followed(&self.held, &upcoming, uri) {
+            self.queue.jump(skipped);
+            self.held.drain(..=skipped);
+            return true;
+        }
+        // Previous on the phone: Soloist's list still follows the song.
+        let mut back = self.queue.clone();
+        if back.previous() && back.current().uri() == uri {
+            let interrupted = self.queue.current().uri().to_owned();
+            self.queue = back;
+            self.held.insert(0, interrupted);
+            return true;
+        }
+        false
+    }
+
+    /// Takes up Shuffle or Repeat changed in another Spotify app, such as
+    /// the phone. Soloist plays the list as handed, so its own shuffle and
+    /// repeat go back to what this queue needs, and the queue changes.
+    async fn adopt_options(&mut self, state: &PlaybackState) -> Result<bool> {
+        if self.options_sent.elapsed() < OPTIONS_SETTLE || !self.confirmed {
+            return Ok(false);
+        }
+        let held = if self.repeat_track_set {
+            "track"
+        } else {
+            "off"
+        };
+        let shuffle = state.shuffle_state;
+        let repeat = (state.repeat_state != held).then_some(match state.repeat_state.as_str() {
+            "context" => Repeat::Context,
+            "track" => Repeat::Track,
+            _ => Repeat::Off,
+        });
+        if !shuffle && repeat.is_none() {
+            return Ok(false);
+        }
+        if shuffle {
+            // Soloist's shuffle is always off here, so on means a tap.
+            self.shuffle(!self.shuffle);
+            self.soloist
+                .control(json!({"command":"set_shuffle", "enabled":false}))
+                .await?;
+        }
+        if let Some(repeat) = repeat {
+            self.queue.repeat = repeat;
+            self.soloist
+                .control(json!({"command":"set_repeat_context", "enabled":false}))
+                .await?;
+            self.repeat_track_set = self.hold();
+            self.soloist
+                .control(json!({"command":"set_repeat_track", "enabled":self.repeat_track_set}))
+                .await?;
+        } else {
+            self.sync_hold().await?;
+        }
+        self.options_sent = Instant::now();
+        Ok(true)
+    }
+
+    /// Takes the named rows of Next up out of line. A row whose index no
+    /// longer holds its song is left alone.
+    async fn remove(&mut self, rows: &[(usize, String)]) -> Result<()> {
+        let upcoming: Vec<&str> = self.queue.upcoming().map(PlayableItem::uri).collect();
+        let mut indexes: Vec<usize> = rows
+            .iter()
+            .filter(|(index, uri)| upcoming.get(*index) == Some(&uri.as_str()))
+            .map(|(index, _)| *index)
+            .collect();
+        anyhow::ensure!(
+            !indexes.is_empty(),
+            "The queue changed. Refresh it and try again."
+        );
+        indexes.sort_unstable();
+        indexes.dedup();
+        for index in indexes.into_iter().rev() {
+            self.queue.remove(index);
+        }
+        self.sync_hold().await
     }
 
     /// Moves these songs, in this order, to the front of the shuffled context
@@ -805,6 +1040,24 @@ pub(crate) fn item_from_uri(uri: &str) -> PlayableItem {
         crate::session_reads::normalize_local_track_labels(&mut track);
     }
     PlayableItem::Track(track)
+}
+
+/// The Spotify songs at the head of `upcoming`, up to the first local file.
+fn upcoming_run<'a>(upcoming: impl Iterator<Item = &'a str>) -> Vec<String> {
+    upcoming
+        .take_while(|uri| !uri.starts_with("spotify:local:"))
+        .take(RUN_AHEAD)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// How many held songs Soloist passed to reach `uri`, less one, when the
+/// queue still lists them in the same order: `jump` takes that index.
+fn followed(held: &[String], upcoming: &[&str], uri: &str) -> Option<usize> {
+    held.iter()
+        .zip(upcoming)
+        .take_while(|(held, upcoming)| held.as_str() == **upcoming)
+        .position(|(held, _)| held == uri)
 }
 
 /// A late acknowledgement can arrive after the first two seconds of audio.
@@ -952,6 +1205,7 @@ mod tests {
                     cancelled: receiver.clone(),
                     notify: Arc::new(|_| {}),
                     ticket: controller.reserve(),
+                    session: None,
                 })
                 .await
                 .unwrap();
@@ -1177,6 +1431,7 @@ mod tests {
                     cancelled: receiver,
                     notify,
                     ticket: controller.reserve(),
+                    session: None,
                 })
                 .await?;
             eprintln!("Started catalogue song near its end");
@@ -1298,6 +1553,238 @@ mod tests {
             .control(json!({"command":"set_repeat_track", "enabled":saved.repeat_state == "track"}))
             .await?;
         result.and(restored)
+    }
+
+    #[test]
+    fn the_run_ahead_stops_at_a_local_file_and_follows_only_matching_songs() {
+        let upcoming = [
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:local:x",
+            "spotify:track:c",
+        ];
+        assert_eq!(
+            upcoming_run(upcoming.into_iter()),
+            ["spotify:track:a", "spotify:track:b"]
+        );
+        let held: Vec<String> = ["spotify:track:a", "spotify:track:b", "spotify:track:a"]
+            .map(String::from)
+            .to_vec();
+        let same = ["spotify:track:a", "spotify:track:b", "spotify:track:a"];
+        assert_eq!(followed(&held, &same, "spotify:track:a"), Some(0));
+        assert_eq!(followed(&held, &same, "spotify:track:b"), Some(1));
+        // A queue that changed under the list is not followed past the change.
+        let changed = ["spotify:track:a", "spotify:track:new", "spotify:track:a"];
+        assert_eq!(followed(&held, &changed, "spotify:track:b"), None);
+        assert_eq!(followed(&held, &same, "spotify:track:other"), None);
+    }
+
+    /// A stand-in Soloist: plays what it is told and reports its options.
+    #[derive(Default)]
+    struct FakeSoloist {
+        uri: String,
+        shuffle: bool,
+        repeat: &'static str,
+    }
+
+    async fn fake_soloist(
+        state: Arc<std::sync::Mutex<FakeSoloist>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let command = socket.next().await.unwrap().unwrap();
+                let command: serde_json::Value =
+                    serde_json::from_str(command.to_text().unwrap()).unwrap();
+                let name = command["command"].as_str().unwrap().to_owned();
+                let response = {
+                    let mut state = state.lock().unwrap();
+                    match name.as_str() {
+                        "get_state" => json!({"type":"playback_state", "is_active":true,
+                            "status":"playing", "volume":50, "position":{"position_ms":0},
+                            "options":{"shuffle":state.shuffle, "repeat":state.repeat},
+                            "item":{"entity_type":"track", "uri":state.uri,
+                                "decorations":{"playback":{"duration_ms":180000}}}}),
+                        "get_queue" => json!({"type":"queue_changed", "upcoming":[]}),
+                        other => {
+                            match other {
+                                "play" => state.uri = command["uri"].as_str().unwrap().to_owned(),
+                                "set_shuffle" => state.shuffle = command["enabled"] == true,
+                                "set_repeat_track" => {
+                                    state.repeat = if command["enabled"] == true {
+                                        "track"
+                                    } else {
+                                        "off"
+                                    }
+                                }
+                                "set_repeat_context" if command["enabled"] == true => {
+                                    state.repeat = "context"
+                                }
+                                _ => {}
+                            }
+                            json!({"type":"command_result", "command":other})
+                        }
+                    }
+                };
+                socket
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        (port, server)
+    }
+
+    async fn wait_until(controller: &Controller, done: impl Fn(&Playing) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if controller.0.lock().await.as_ref().is_some_and(&done) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the mixed queue did not reach the expected state");
+    }
+
+    /// Soloist holds the Spotify songs ahead, so the phone shows them and
+    /// can skip through them. The queue follows Soloist there, takes up a
+    /// shuffle tapped on the phone, and holds the song once a removal means
+    /// Soloist's list is out of date.
+    #[tokio::test]
+    async fn the_queue_follows_soloist_through_the_songs_it_holds() {
+        let fake = Arc::new(std::sync::Mutex::new(FakeSoloist {
+            uri: "spotify:track:initial".into(),
+            repeat: "off",
+            ..Default::default()
+        }));
+        let (port, server) = fake_soloist(Arc::clone(&fake)).await;
+        let soloist = Client::default();
+        soloist.listening(Some(port));
+        soloist.bind(Some(Device {
+            id: Some("test".into()),
+            ..Default::default()
+        }));
+        let config = crate::app::engine_config(
+            &crate::paths::AppDirs {
+                config: "test".into(),
+                state: "test".into(),
+                cache: "test".into(),
+            },
+            &crate::settings::Settings::default(),
+            crate::settings::ProxyConfig::Off,
+            crate::vis::AudioTap::new(),
+            crate::eq::shared(),
+        );
+        let controller = Controller::default();
+        let (_cancel, receiver) = watch::channel(0);
+        let songs = ["a", "b", "c", "d"].map(|id| format!("spotify:track:{id}"));
+        controller
+            .start(Start {
+                items: songs.iter().map(|uri| item_from_uri(uri)).collect(),
+                request: &PlayRequest::default(),
+                shuffle: false,
+                config: &config,
+                soloist: soloist.clone(),
+                cancelled: receiver.clone(),
+                notify: Arc::new(|_| {}),
+                ticket: controller.reserve(),
+                session: None,
+            })
+            .await
+            .unwrap();
+        {
+            let mut guard = controller.0.lock().await;
+            let playing = guard.as_mut().unwrap();
+            // Without a session the song plays alone, held on repeat.
+            assert!(playing.held.is_empty());
+            assert!(playing.repeat_track_set);
+            assert_eq!(fake.lock().unwrap().repeat, "track");
+            // As if the list had been handed over the session.
+            playing.held = playing.run_ahead();
+            assert!(!playing.hold());
+            playing.sync_hold().await.unwrap();
+            assert_eq!(fake.lock().unwrap().repeat, "off");
+        }
+        wait_until(&controller, |playing| playing.confirmed).await;
+
+        // The phone skips two songs ahead.
+        fake.lock().unwrap().uri = songs[2].clone();
+        wait_until(&controller, |playing| {
+            playing.queue.current().uri() == songs[2]
+        })
+        .await;
+        {
+            let guard = controller.0.lock().await;
+            let playing = guard.as_ref().unwrap();
+            assert_eq!(playing.held, [songs[3].clone()]);
+            assert_eq!(
+                playing
+                    .queue
+                    .upcoming()
+                    .map(PlayableItem::uri)
+                    .collect::<Vec<_>>(),
+                [songs[3].as_str()]
+            );
+            assert!(!playing.repeat_track_set, "Soloist carries on by itself");
+        }
+
+        // Removing what Soloist holds next makes it hold this song instead.
+        let Some(ApiResponse::QueueRemoved { result: Ok(()) }) = controller
+            .dispatch(&ApiRequest::RemoveFromQueue {
+                rows: vec![(0, songs[3].clone())],
+                device_id: Some("test".into()),
+            })
+            .await
+        else {
+            panic!("removal failed");
+        };
+        assert_eq!(fake.lock().unwrap().repeat, "track");
+        {
+            let guard = controller.0.lock().await;
+            let playing = guard.as_ref().unwrap();
+            assert_eq!(playing.queue.upcoming().count(), 0);
+        }
+        // A row that no longer holds its song is refused.
+        let Some(ApiResponse::QueueRemoved { result: Err(_) }) = controller
+            .dispatch(&ApiRequest::RemoveFromQueue {
+                rows: vec![(0, songs[3].clone())],
+                device_id: Some("test".into()),
+            })
+            .await
+        else {
+            panic!("a stale removal must fail");
+        };
+
+        // Shuffle tapped on the phone turns this queue's shuffle on, and
+        // Soloist's own goes back off.
+        controller.0.lock().await.as_mut().unwrap().options_sent = Instant::now() - OPTIONS_SETTLE;
+        fake.lock().unwrap().shuffle = true;
+        wait_until(&controller, |playing| playing.shuffle).await;
+        assert!(!fake.lock().unwrap().shuffle);
+
+        // Repeat chosen on the phone is the listener's repeat.
+        controller.0.lock().await.as_mut().unwrap().options_sent = Instant::now() - OPTIONS_SETTLE;
+        fake.lock().unwrap().repeat = "context";
+        wait_until(&controller, |playing| {
+            playing.queue.repeat == Repeat::Context
+        })
+        .await;
+        assert_eq!(
+            fake.lock().unwrap().repeat,
+            "track",
+            "Soloist holds the last song"
+        );
+
+        controller.reserve();
+        controller.stop().await;
+        server.abort();
     }
 
     #[test]

@@ -168,6 +168,12 @@ pub enum ApiRequest {
         uri: String,
         device_id: Option<String>,
     },
+    /// Take these upcoming rows, each named by its index and song, out of
+    /// a queue Spotifast owns. Only the mixed queue answers it.
+    RemoveFromQueue {
+        rows: Vec<(usize, String)>,
+        device_id: Option<String>,
+    },
     RecentlyPlayed {
         /// Request owner. Home and Recents use separate generation counters,
         /// so generation alone cannot route the response.
@@ -658,6 +664,9 @@ pub enum ApiResponse {
     },
     QueueAdded {
         label: String,
+        result: ApiResult<()>,
+    },
+    QueueRemoved {
         result: ApiResult<()>,
     },
     QueueBatchAdded {
@@ -1436,6 +1445,7 @@ impl Backend {
             request,
             ApiRequest::AlbumQueueTracks { .. }
                 | ApiRequest::QueueJump { .. }
+                | ApiRequest::RemoveFromQueue { .. }
                 | ApiRequest::AddToQueue { .. }
                 | ApiRequest::AddManyToQueue { .. }
         ) {
@@ -5072,6 +5082,7 @@ impl Worker {
                                         items, request: &play, shuffle, config: &mixed_config,
                                         soloist: soloist.clone(), cancelled: mixed_session.clone(), notify,
                                         ticket: mixed_ticket.unwrap_or(0),
+                                        session: playback_session(&api, engine.as_deref()).ok().cloned(),
                                     }).await
                                         .map_err(|error| ApiError::Network(format!("{error:#}")));
                                     return Some((ApiResponse::Remote { action: RemoteAction::Play, result }, Vec::new()));
@@ -5496,6 +5507,7 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         | ApiRequest::PlaybackState { .. }
         | ApiRequest::Queue { .. }
         | ApiRequest::QueueJump { .. }
+        | ApiRequest::RemoveFromQueue { .. }
         | ApiRequest::Remote { .. }
         | ApiRequest::Transfer { .. }
         | ApiRequest::ShufflePlay { .. }
@@ -6072,6 +6084,11 @@ async fn handle(
         ApiRequest::PlaybackState { seq } => ApiResponse::PlaybackState {
             seq,
             result: routed!(playback_state()),
+        },
+        ApiRequest::RemoveFromQueue { .. } => ApiResponse::QueueRemoved {
+            result: Err(ApiError::Network(
+                "This queue can't be edited here. Refresh the queue and try again.".into(),
+            )),
         },
         ApiRequest::QueueJump { .. } => ApiResponse::Remote {
             action: RemoteAction::Play,

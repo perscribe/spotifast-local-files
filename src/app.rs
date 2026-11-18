@@ -7490,9 +7490,21 @@ impl App {
     }
 
     /// Whether the queue row at `index` is one of the manually queued
-    /// songs the active local queue lets the user take out.
+    /// songs the active local queue lets the user take out. A mixed queue
+    /// on our Soloist is Spotifast's own, so any of its rows can go.
     pub fn can_remove_from_queue(&self, index: usize) -> bool {
-        self.queue_locally_reorderable() && index < self.queued_rows_len()
+        (self.queue_locally_reorderable() && index < self.queued_rows_len())
+            || (self.mixed_queue_editable()
+                && self
+                    .queue
+                    .get()
+                    .is_some_and(|queue| index < queue.queue.len()))
+    }
+
+    /// Whether the playing queue is the mixed one Spotifast runs on our
+    /// Soloist, which it can edit row by row.
+    fn mixed_queue_editable(&self) -> bool {
+        self.mixed_playback && self.targets_own_soloist()
     }
 
     /// Takes the chosen rows out of Playing next. Neither the Web API nor
@@ -7501,6 +7513,7 @@ impl App {
     /// longer holds its song is left alone.
     fn remove_from_queue(&mut self, rows: Vec<(usize, String)>) {
         if !self.queue_locally_reorderable() {
+            self.remove_from_mixed_queue(rows);
             return;
         }
         let queued_len = self.queued_rows_len();
@@ -7558,6 +7571,71 @@ impl App {
         }
         self.queue_removed = Some((removed, Instant::now()));
         self.resync_local_queue();
+    }
+
+    /// Takes rows out of the mixed queue on our Soloist, from either section.
+    /// The rows go at once; the backend's queue answers straight after.
+    fn remove_from_mixed_queue(&mut self, rows: Vec<(usize, String)>) {
+        if !self.mixed_queue_editable() {
+            return;
+        }
+        let queued_len = self.queued_rows_len();
+        let Loadable::Loaded(queue) = &self.queue else {
+            return;
+        };
+        let mut rows: Vec<(usize, String)> = rows
+            .into_iter()
+            .filter(|(index, uri)| {
+                queue
+                    .queue
+                    .get(*index)
+                    .is_some_and(|item| item.uri() == uri)
+            })
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        if rows.is_empty() {
+            return;
+        }
+        let mut removed = std::collections::HashSet::new();
+        for (index, uri) in rows.iter().rev() {
+            let Loadable::Loaded(queue) = &mut self.queue else {
+                return;
+            };
+            if *index < queued_len {
+                // The same copy of the song among the queued rows.
+                let occurrence = queue.queue[..*index]
+                    .iter()
+                    .filter(|item| item.uri() == uri)
+                    .count();
+                if let Some(manual) = self
+                    .manual_queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, queued)| *queued == uri)
+                    .nth(occurrence)
+                    .map(|(manual, _)| manual)
+                {
+                    self.remove_manual_queue_row(manual);
+                }
+            }
+            let Loadable::Loaded(queue) = &mut self.queue else {
+                return;
+            };
+            queue.queue.remove(*index);
+            removed.insert(uri.clone());
+        }
+        if let Some((earlier, at)) = self.queue_removed.take()
+            && at.elapsed() < PLAYBACK_HOLD
+        {
+            removed.extend(earlier);
+        }
+        self.queue_removed = Some((removed, Instant::now()));
+        self.queue_seq += 1;
+        self.backend.api(ApiRequest::RemoveFromQueue {
+            rows,
+            device_id: self.soloist_device_id.clone(),
+        });
     }
 
     /// Clears manually queued tracks while keeping the context's upcoming rows.
@@ -9980,6 +10058,18 @@ impl App {
                         .replace("{error}", &error.to_string()),
                 ),
             },
+            ApiResponse::QueueRemoved { result } => {
+                if let Err(error) = result {
+                    self.toast_error(
+                        // Translators: {error} is an error message.
+                        gettext(self.locale, "Couldn't remove from queue: {error}")
+                            .replace("{error}", &error.to_string()),
+                    );
+                }
+                // Either way the backend's queue is the truth now.
+                self.queue_removed = None;
+                self.refresh_queue(true);
+            }
             ApiResponse::QueueAdded { label: _, result } => match result {
                 Ok(()) => {
                     // Refresh the queue after the optimistic update.
@@ -21445,6 +21535,68 @@ mod tests {
         assert!(app.backend.take_player_commands().is_empty());
         assert!(app.backend.take_remote_play_requests().is_empty());
         assert_eq!(queue_uris(&app).1, ["spotify:track:tail"]);
+    }
+
+    /// A mixed queue on our Soloist is Spotifast's own, so a song in
+    /// either section can be removed. The row goes at once, the hand-queued
+    /// copy with it, and the backend is asked to take out the same rows.
+    #[test]
+    fn mixed_queue_rows_on_soloist_can_be_removed_from_either_section() {
+        let mut app = headless_app();
+        app.local_ready = false;
+        app.selected_device = Some("soloist".into());
+        app.soloist_device_id = Some("soloist".into());
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                item: Some(queued_song("spotify:track:current")),
+                is_playing: true,
+                device: Some(Device {
+                    id: Some("soloist".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.manual_queue = vec!["spotify:track:mine".into()];
+        app.queue = loaded_queue(
+            "spotify:track:current",
+            &[
+                "spotify:track:mine",
+                "spotify:track:next",
+                "spotify:track:tail",
+            ],
+        );
+        assert!(!app.can_remove_from_queue(1), "only a mixed queue is ours");
+        app.mixed_playback = true;
+        assert!(app.can_remove_from_queue(0));
+        assert!(app.can_remove_from_queue(2));
+        assert!(!app.can_remove_from_queue(3));
+
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::RemoveFromQueue {
+                rows: vec![
+                    (1, "spotify:track:next".into()),
+                    (0, "spotify:track:mine".into()),
+                    // The row moved: left alone.
+                    (0, "spotify:track:tail".into()),
+                ],
+            },
+            &ctx,
+        );
+        assert_eq!(queue_uris(&app).1, ["spotify:track:tail"]);
+        assert!(app.manual_queue.is_empty());
+        assert!(matches!(
+            app.backend.take_queue_requests().as_slice(),
+            [ApiRequest::RemoveFromQueue { rows, device_id: Some(id) }]
+                if id == "soloist"
+                    && rows == &[
+                        (0, "spotify:track:mine".to_string()),
+                        (1, "spotify:track:next".to_string()),
+                    ]
+        ));
+        assert!(app.backend.take_player_commands().is_empty());
     }
 
     /// The click names a song: when the rows have shifted under the

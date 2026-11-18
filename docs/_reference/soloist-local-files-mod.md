@@ -70,8 +70,16 @@ decoder before starting catalogue audio. It uses Soloist's documented
 loopback WebSocket commands. The file decoder does not authenticate to Spotify
 or announce a second Connect device. No music or account data is uploaded.
 
-While coordinating a mixed queue, Spotifast holds Soloist in repeat-one mode
-to prevent its remote queue from racing a file handoff. Spotifast implements
+While coordinating a mixed queue, Spotifast hands Soloist the playing song
+followed by the Spotify songs after it, up to the next local file (at most
+50), as one list over the same-account playback session. The phone and
+other Spotify apps then show those songs as what plays next, and Next,
+Previous, or a tapped song in them moves Spotifast's queue too. Soloist is
+held in repeat-one only where it cannot carry on by itself: on the last
+Spotify song before a local file, when Repeat one is chosen, and after the
+queue changed since the list was handed over (a song added, removed or
+reshuffled), until the next song hands over a fresh list. Without the
+playback session, each song is played alone in repeat-one as before. Spotifast implements
 the selected repeat and shuffle modes in its own queue and restores those
 options when mixed playback ends. A handoff can have a short gap or repeat a
 small part of the song's opening while the end is detected. Gapless playback
@@ -108,6 +116,15 @@ so those songs play; it used to start at the first Spotify song. Clicking a
 Local files row resolves the folder's songs from one lookup instead of
 searching every loaded collection for each file. Stepping back with Previous
 and then changing Shuffle no longer lines the interrupted song up twice.
+
+Shuffle or Repeat changed on the phone while a mixed queue plays on Soloist
+is taken up by the mixed queue: Shuffle reshuffles Next up, and Repeat
+becomes the listener's choice. Soloist's own shuffle stays off, since it
+plays the list in the order handed, so the phone shows Shuffle off, and
+shows repeat-one while Soloist holds a song.
+
+Any row of a mixed queue, in Playing next or Next up, can be removed with
+**Remove from queue**.
 
 Spotify never holds a mixed queue's playlist, so playback taken to the phone
 and back, or a restarted Soloist, reports one song alone. Spotifast remembers

@@ -119,7 +119,9 @@ impl<T> Queue<T> {
         self.current = next;
         if self.history.len() > HISTORY_LIMIT
             && let Some(expired) = self.history.pop_front()
-            && expired >= self.order.len()
+            // A removed row shortens `order`, so its length no longer
+            // tells context slots from slots added by hand.
+            && !self.order.contains(&expired)
             && expired != self.current
             && !self.manual.contains(&expired)
             && !self.history.contains(&expired)
@@ -208,6 +210,35 @@ impl<T> Queue<T> {
         self.reorder(order)
     }
 
+    /// Takes the occurrence at this position of `upcoming()` out of line,
+    /// a queued copy or a context row alike. Other copies of the song stay.
+    /// A removed context row is gone for this play, repeats included.
+    pub fn remove(&mut self, index: usize) -> bool {
+        if index < self.manual.len() {
+            let Some(removed) = self.manual.remove(index) else {
+                return false;
+            };
+            // Previous can put a context occurrence back in front; only a
+            // slot that was added by hand and is held nowhere else is freed.
+            if !self.order.contains(&removed)
+                && removed != self.current
+                && !self.manual.contains(&removed)
+                && !self.history.contains(&removed)
+            {
+                self.items[removed] = None;
+                self.free.push(removed);
+            }
+            return true;
+        }
+        let at = self.cursor + 1 + (index - self.manual.len());
+        if at >= self.order.len() {
+            return false;
+        }
+        // The slot keeps its item: history may still step back onto it.
+        self.order.remove(at);
+        true
+    }
+
     pub fn context_order(&self) -> Vec<usize> {
         self.order.clone()
     }
@@ -244,6 +275,56 @@ mod tests {
             assert!(queue.previous());
             assert_eq!(queue.current(), &"middle");
         }
+    }
+
+    #[test]
+    fn removing_takes_one_occurrence_from_either_section() {
+        let mut queue = Queue::new(vec!["a", "b", "same", "c", "same"], 0).unwrap();
+        queue.repeat = Repeat::Context;
+        queue.add("q1");
+        queue.add("same");
+        queue.add("q2");
+        // A queued copy: the context's copies of the song stay.
+        assert!(queue.remove(1));
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["q1", "q2", "b", "same", "c", "same"]
+        );
+        // The second context copy, by position.
+        assert!(queue.remove(5));
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["q1", "q2", "b", "same", "c"]
+        );
+        assert!(!queue.remove(5), "past the end changes nothing");
+        // The removed row stays out when the context repeats.
+        for _ in 0..5 {
+            assert!(queue.advance(true));
+        }
+        assert_eq!(queue.current(), &"c");
+        assert!(queue.advance(true));
+        assert_eq!(queue.current(), &"a");
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["b", "same", "c"]
+        );
+    }
+
+    #[test]
+    fn a_shortened_context_never_frees_a_slot_it_still_plays() {
+        let mut queue = Queue::new((0..6).collect(), 0).unwrap();
+        queue.repeat = Repeat::Context;
+        assert!(queue.remove(0));
+        // Long enough for every context slot to expire from history.
+        for _ in 0..(HISTORY_LIMIT * 3) {
+            assert!(queue.advance(true));
+            let _ = queue.current();
+            assert!(queue.upcoming().count() < 6);
+        }
+        assert!(
+            queue.reorder(vec![0, 5, 2, 3, 4]),
+            "song 1 left the context"
+        );
     }
 
     #[test]
