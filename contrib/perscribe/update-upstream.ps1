@@ -33,9 +33,10 @@ optionally w64devkit\bin, for a Rust toolchain that is not on PATH. Defaults
 to the SPOTIFAST_TOOLCHAIN environment variable.
 
 .PARAMETER SkipMilkDrop
-Runs clippy and the tests with `--no-default-features --features
-soloist-native-audio`, for a machine without MilkDrop's native prerequisites
-(vcpkg, CMake, libclang), such as the GNU Windows toolchain.
+Runs clippy and the tests with `--no-default-features`, leaving out MilkDrop
+and native Soloist audio capture, for a machine without their native
+prerequisites (vcpkg, CMake, libclang, the Windows SDK audio headers), such
+as the GNU Windows toolchain.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File contrib\perscribe\update-upstream.ps1 -DryRun
@@ -218,7 +219,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 $features = @()
 if ($SkipMilkDrop) {
-    $features = @('--no-default-features', '--features', 'soloist-native-audio')
+    $features = @('--no-default-features')
 }
 $featureText = ''
 if ($features.Count -gt 0) {

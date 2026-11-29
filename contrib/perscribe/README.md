@@ -33,9 +33,9 @@ touches neither the index nor the working tree.
 
 When cargo is not on PATH, pass `-ToolchainRoot <folder>` (or set
 `SPOTIFAST_TOOLCHAIN`) to a folder holding `cargo\`, `rustup\` and optionally
-`w64devkit\bin`. Without MilkDrop's native prerequisites (vcpkg, CMake,
-libclang), add `-SkipMilkDrop` to run clippy and the tests with
-`--no-default-features --features soloist-native-audio`.
+`w64devkit\bin`. On the GNU Windows toolchain, which lacks the native
+prerequisites of MilkDrop and native Soloist audio capture, add
+`-SkipMilkDrop` to run clippy and the tests with `--no-default-features`.
 
 ## Resolving conflicts
 
