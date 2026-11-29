@@ -97,6 +97,12 @@ pub(super) fn hero_images<'a>(
 
 pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
     let palette = app.palette;
+    // The pinned table header names the page. The page's own state is
+    // taken out of the app while it draws, so the hero leaves the title.
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(egui::Id::new(PINNED_TITLE), (pass, hero.title.to_string()));
+    });
     let art = app.backend.art().clone();
     let softened = hero
         .images
@@ -854,33 +860,25 @@ fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         .pagination
         .filter(|page| page.total > 0 && sort.is_none() && needle.is_empty());
     let rows = finite.map_or(entry.visible.len(), |page| page.total as usize);
-    if rows > 0
-        && let Some(column) = widgets::table_header(
-            ui,
-            &palette,
-            app.locale,
-            table.show_album,
-            table.show_added,
-            table.show_added_by,
-            table.show_plays,
-            show_cover,
-            sort,
-        )
-    {
-        let next = next_sort(sort, column);
-        match next {
-            Some(sort) => {
-                app.table_sorts.insert(table.page.clone(), sort);
-                app.note_session_change();
-                // A sort covers the whole list, so the rest must load.
-                app.actions.push(Action::LoadMore(table.page.clone()));
-            }
-            None => {
-                app.table_sorts.remove(&table.page);
-                app.note_session_change();
-            }
-        }
-    }
+    let header_top = ui.cursor().top();
+    let mut sort_click = (rows > 0)
+        .then(|| {
+            widgets::table_header(
+                ui,
+                &palette,
+                app.locale,
+                table.show_album,
+                table.show_added,
+                table.show_added_by,
+                table.show_plays,
+                show_cover,
+                sort,
+            )
+        })
+        .flatten();
+    // Rows under the pinned header are hidden, so the first visible row,
+    // the one that offers Retry or takes a drop, is the first below it.
+    let rows_top = ui.clip_rect().top() + pinned_height(ui, rows, header_top);
     // What is displayed is what plays: a sorted view plays in its own
     // order, as a plain list of tracks, and its rows cannot edit server
     // positions that no longer match the screen.
@@ -915,7 +913,7 @@ fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         let pos = ui
             .ctx()
             .pointer_latest_pos()
-            .filter(|pos| ui.clip_rect().contains(*pos))?;
+            .filter(|pos| ui.clip_rect().contains(*pos) && pos.y >= rows_top)?;
         let row = (pos.y - list_top) / row_height;
         // The blank space after the final row accepts an append, including
         // the empty-playlist state, where there is no existing row to hit.
@@ -1009,7 +1007,7 @@ fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
                 && !retry_shown
                 && table.error.is_some()
                 && !table.loading
-                && ui.cursor().top() >= ui.clip_rect().top();
+                && ui.cursor().top() >= rows_top;
             retry_shown |= retry;
             let label = if unavailable {
                 gettext(locale, "Unavailable")
@@ -1155,6 +1153,31 @@ fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             }
         }
     }
+    if rows > 0 {
+        sort_click = sort_click.or(pinned_header(
+            app,
+            ui,
+            &table,
+            &context,
+            header_top,
+            (show_cover, sort),
+        ));
+    }
+    if let Some(column) = sort_click {
+        let next = next_sort(sort, column);
+        match next {
+            Some(sort) => {
+                app.table_sorts.insert(table.page.clone(), sort);
+                app.note_session_change();
+                // A sort covers the whole list, so the rest must load.
+                app.actions.push(Action::LoadMore(table.page.clone()));
+            }
+            None => {
+                app.table_sorts.remove(&table.page);
+                app.note_session_change();
+            }
+        }
+    }
     if finite.is_none() && table.loading {
         if table.items.is_empty() {
             widgets::skeleton_rows(ui, &palette, app.locale, 8);
@@ -1192,6 +1215,166 @@ fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             table.can_load_more && !table.loading,
         );
     }
+}
+
+/// The height of the title row above the pinned column headings.
+const PINNED_TITLE_HEIGHT: f32 = 48.0;
+/// Where this frame's hero leaves the page title for the pinned header.
+const PINNED_TITLE: &str = "pinned-header-title";
+/// The height of the table's column headings, with the space after them.
+const TABLE_HEADER_HEIGHT: f32 = 34.0;
+
+/// How much of the page's top the pinned header covers: nothing until the
+/// table's own header, drawn at `header_top`, has scrolled above it.
+fn pinned_height(ui: &egui::Ui, rows: usize, header_top: f32) -> f32 {
+    if rows > 0 && header_top + TABLE_HEADER_HEIGHT < ui.clip_rect().top() {
+        PINNED_TITLE_HEIGHT + TABLE_HEADER_HEIGHT + 6.0
+    } else {
+        0.0
+    }
+}
+
+/// Once the table's own header has scrolled above the page, a copy of it
+/// stays pinned at the top, under the page's title and a compact Play
+/// button, as Spotify does. It is drawn after the rows, so it paints over
+/// them and takes the clicks where it covers them; a row reached with the
+/// keyboard is scrolled out from under it. Answers with the heading that
+/// was clicked.
+fn pinned_header(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    table: &Table<'_>,
+    context: &RowContext,
+    header_top: f32,
+    (show_cover, sort): (bool, Option<TableSort>),
+) -> Option<SortColumn> {
+    let clip = ui.clip_rect();
+    let height = pinned_height(ui, 1, header_top);
+    if height == 0.0 {
+        return None;
+    }
+    let palette = app.palette;
+    let locale = app.locale;
+    let columns = ui.max_rect().x_range();
+    let bar = Rect::from_x_y_ranges(clip.x_range(), clip.top()..=clip.top() + height);
+    // Claimed first, so the bar's own controls sit above it and the rows
+    // under the bar get neither its clicks nor its hover.
+    ui.interact(bar, ui.id().with("pinned-header-bar"), Sense::click());
+    ui.painter().rect_filled(bar, 0.0, palette.window);
+    widgets::paint_vertical_gradient(
+        ui,
+        Rect::from_min_size(bar.left_bottom(), vec2(bar.width(), 10.0)),
+        egui::Color32::from_black_alpha(if palette.dark { 90 } else { 28 }),
+        egui::Color32::TRANSPARENT,
+    );
+    let inner = Rect::from_x_y_ranges(columns, bar.y_range());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .id_salt("pinned-header")
+            .layout(Layout::top_down(Align::Min)),
+    );
+    let pass = ui.ctx().cumulative_pass_nr();
+    let title = ui
+        .ctx()
+        .data(|data| data.get_temp::<(u64, String)>(egui::Id::new(PINNED_TITLE)))
+        .filter(|(drawn, title)| *drawn == pass && !title.is_empty())
+        .map(|(_, title)| title);
+    let context_uri = match context {
+        RowContext::Context { uri, .. } => Some(uri.as_str()),
+        RowContext::View { context_uri, .. } => Some(context_uri.as_str()),
+        RowContext::Uris(_) | RowContext::Queue => None,
+    };
+    let context_here =
+        context_uri.is_some_and(|uri| app.playing_context_uri().as_deref() == Some(uri));
+    let playing_here = context_here && app.believed_playing();
+    child.allocate_ui_with_layout(
+        vec2(inner.width(), PINNED_TITLE_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            if !matches!(context, RowContext::Queue)
+                && theme::circle_button(
+                    ui,
+                    if playing_here {
+                        Icon::PauseFilled
+                    } else {
+                        Icon::PlayFilled
+                    },
+                    34.0,
+                    palette.accent,
+                    palette.accent_hover,
+                    palette.on_accent,
+                    &gettext(locale, if playing_here { "Pause" } else { "Play" }),
+                )
+                .clicked()
+            {
+                // As the page's own Play: its context resumes, another
+                // starts from the top of what the table shows.
+                app.actions.push(match context {
+                    _ if context_here => Action::TogglePlay,
+                    RowContext::Context { uri, .. } => Action::PlayContext {
+                        uri: uri.clone(),
+                        offset_uri: None,
+                        offset_index: None,
+                    },
+                    RowContext::Uris(uris) => Action::PlayFromRow {
+                        context: context.clone(),
+                        uri: uris.first().cloned().unwrap_or_default(),
+                        index: 0,
+                    },
+                    _ => Action::PlayFromRow {
+                        context: context.clone(),
+                        uri: String::new(),
+                        index: 0,
+                    },
+                });
+            }
+            if let Some(title) = title {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(title)
+                            .font(theme::bold(18.0))
+                            .color(palette.text),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+            }
+        },
+    );
+    let clicked = widgets::table_header(
+        &mut child,
+        &palette,
+        locale,
+        table.show_album,
+        table.show_added,
+        table.show_added_by,
+        table.show_plays,
+        show_cover,
+        sort,
+    );
+    // A row the keyboard moves to may sit under the bar: bring it out.
+    let focused = ui.ctx().memory(|memory| memory.focused());
+    let seen = ui.id().with("pinned-header-focus");
+    let moved = ui.ctx().data_mut(|data| {
+        let moved = data.get_temp::<Option<egui::Id>>(seen) != Some(focused);
+        data.insert_temp(seen, focused);
+        moved
+    });
+    if moved
+        && let Some(rect) = focused
+            .and_then(|id| ui.ctx().read_response(id))
+            .map(|response| response.rect)
+        && rect.top() < bar.bottom()
+        && rect.bottom() > bar.top()
+        && rect.top() >= header_top + TABLE_HEADER_HEIGHT
+        // A row spans the table; the bar's own headings are narrow.
+        && rect.width() > inner.width() / 2.0
+    {
+        ui.scroll_with_delta(vec2(0.0, bar.bottom() - rect.top()));
+    }
+    clicked
 }
 
 /// Select all, Cut, Copy, Paste, Delete, and the queue keys on a song list. Cut

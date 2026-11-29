@@ -377,6 +377,7 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                             Page::Artist(id) => artist::show(app, ui, &id),
                             Page::Show(id) => show::show(app, ui, &id),
                             Page::Radio(seed) => radio::radio(app, ui, &seed),
+                            Page::HomeShelf(shelf) => home::shelf_page(app, ui, shelf),
                             Page::Queue => queue::page(app, ui),
                             Page::Settings => settings::show(app, ui),
                         }
@@ -706,18 +707,23 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
         return;
     }
     let palette = app.palette;
+    // Only a toast with a button takes the pointer; the others let clicks
+    // through to the page under them.
+    let interactable = app.toasts.iter().any(|toast| toast.action.is_some());
+    let mut pressed = None;
     egui::Area::new(egui::Id::new("toasts"))
         .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -bottom_offset))
         .order(egui::Order::Tooltip)
-        .interactable(false)
+        .interactable(interactable)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             for toast in &app.toasts {
                 let age = toast.created.elapsed().as_secs_f32();
+                let lifetime = toast.lifetime().as_secs_f32();
                 let alpha = if age < 0.15 {
                     age / 0.15
-                } else if age > 2.8 {
-                    ((3.2 - age) / 0.4).clamp(0.0, 1.0)
+                } else if age > lifetime - 0.4 {
+                    ((lifetime - age) / 0.4).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
@@ -751,10 +757,21 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
                                 280.0,
                             );
                             ui.add(egui::Label::new(galley));
+                            if let Some(button) = &toast.action {
+                                ui.add_space(4.0);
+                                if theme::soft_button(ui, &palette, None, &button.label, false)
+                                    .clicked()
+                                {
+                                    pressed = Some(toast.id);
+                                }
+                            }
                         });
                     });
             }
         });
+    if let Some(id) = pressed {
+        app.actions.push(Action::ToastAction(id));
+    }
 }
 
 #[cfg(test)]

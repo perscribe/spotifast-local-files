@@ -126,8 +126,52 @@ pub enum Page {
     /// Spotify's radio seeded by a song, playlist, album, or artist, by the
     /// seed's URI.
     Radio(String),
+    /// Every card of one Home shelf, as a grid.
+    HomeShelf(HomeShelf),
     Queue,
     Settings,
+}
+
+/// A Home shelf whose cards can open as a page of their own. The page
+/// shows the cards Home already holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HomeShelf {
+    MadeForYou,
+    TopMixes,
+    RecentlyPlayed,
+    Podcasts,
+    TopArtists,
+}
+
+impl HomeShelf {
+    pub const ALL: [HomeShelf; 5] = [
+        Self::MadeForYou,
+        Self::TopMixes,
+        Self::RecentlyPlayed,
+        Self::Podcasts,
+        Self::TopArtists,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MadeForYou => "made-for-you",
+            Self::TopMixes => "top-mixes",
+            Self::RecentlyPlayed => "recent",
+            Self::Podcasts => "podcasts",
+            Self::TopArtists => "top-artists",
+        }
+    }
+
+    pub fn title(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
+        use crate::i18n::gettext;
+        match self {
+            Self::MadeForYou => gettext(locale, "Made for you"),
+            Self::TopMixes => gettext(locale, "Your top mixes"),
+            Self::RecentlyPlayed => gettext(locale, "Recently played"),
+            Self::Podcasts => gettext(locale, "Your podcasts"),
+            Self::TopArtists => gettext(locale, "Your top artists"),
+        }
+    }
 }
 
 impl Page {
@@ -148,6 +192,7 @@ impl Page {
             Page::Artist(id) => format!("artist:{id}"),
             Page::Show(id) => format!("show:{id}"),
             Page::Radio(seed) => format!("radio:{seed}"),
+            Page::HomeShelf(shelf) => format!("home-shelf:{}", shelf.key()),
             Page::Queue => "queue".into(),
             Page::Settings => "settings".into(),
         }
@@ -175,6 +220,9 @@ impl Page {
                     "artist" => Page::Artist(id.into()),
                     "show" => Page::Show(id.into()),
                     "radio" if crate::util::station_uri(id).is_some() => Page::Radio(id.into()),
+                    "home-shelf" => {
+                        Page::HomeShelf(HomeShelf::ALL.into_iter().find(|shelf| shelf.key() == id)?)
+                    }
                     _ => return None,
                 }
             }
@@ -890,6 +938,9 @@ pub struct PlaylistPage {
     /// When to read the metadata again while Spotify still reports the
     /// pre-write snapshot.
     pub snapshot_recheck_at: Option<Instant>,
+    /// The latest removal while no other change has followed it; Undo is
+    /// offered once Spotify has made it.
+    pub removal_undo: Option<RemovalUndo>,
 }
 
 /// A contiguous playlist prefix on disk, valid for exactly one snapshot.
@@ -1124,9 +1175,43 @@ pub enum ToastKind {
 
 #[derive(Clone, Debug)]
 pub struct Toast {
+    /// Names this toast for its button, which may outlive its index.
+    pub id: u64,
     pub message: String,
     pub kind: ToastKind,
     pub created: Instant,
+    /// A small button in the toast, such as Undo.
+    pub action: Option<ToastAction>,
+}
+
+impl Toast {
+    pub const LIFETIME: std::time::Duration = std::time::Duration::from_millis(3200);
+    /// A toast with a button stays long enough to reach for it.
+    pub const ACTION_LIFETIME: std::time::Duration = std::time::Duration::from_millis(8000);
+
+    pub fn lifetime(&self) -> std::time::Duration {
+        if self.action.is_some() {
+            Self::ACTION_LIFETIME
+        } else {
+            Self::LIFETIME
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToastAction {
+    pub label: String,
+    pub action: Action,
+}
+
+/// The rows the latest removal from a playlist took, so that Undo can put
+/// each one back where it was.
+#[derive(Clone, Debug)]
+pub struct RemovalUndo {
+    pub serial: u64,
+    /// Each removed row and its position before the removal, in ascending
+    /// order of position.
+    pub rows: Vec<(u32, PlayableItem)>,
 }
 
 /// Actions emitted while drawing and applied afterward to avoid borrow conflicts.
@@ -1284,6 +1369,14 @@ pub enum Action {
         /// holds more than once loses only the picked copies.
         positions: Vec<u32>,
     },
+    /// Puts back the rows of a playlist's latest removal, see
+    /// [`RemovalUndo`].
+    UndoPlaylistRemoval {
+        playlist_id: String,
+        serial: u64,
+    },
+    /// The button of a toast was pressed: its action runs and it closes.
+    ToastAction(u64),
     MoveInPlaylist {
         playlist_id: String,
         from: u32,

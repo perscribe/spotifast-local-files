@@ -7,7 +7,7 @@ use egui::{CornerRadius, Rect, Sense, Vec2, pos2, vec2};
 use crate::api::models::{Album, Episode, PlayableItem, Playlist, Show, pick_image};
 use crate::app::App;
 use crate::i18n::gettext;
-use crate::model::{Action, Loadable, Page, RowContext, TopPeriod};
+use crate::model::{Action, HomeShelf, Loadable, Page, RowContext, TopPeriod};
 use crate::theme::{self, Icon};
 
 use super::widgets::{self, TrackRow};
@@ -335,11 +335,13 @@ fn made_for_you(app: &mut App, ui: &mut egui::Ui) {
     if playlists.is_empty() && !loading && failure.is_none() {
         return;
     }
-    widgets::shelf(
+    let all = widgets::shelf_with_show_all(
         ui,
         &palette,
+        app.locale,
         "made-for-you",
-        &gettext(app.locale, "Made for you"),
+        &HomeShelf::MadeForYou.title(app.locale),
+        playlists.len(),
         |ui| {
             if playlists.is_empty() && loading {
                 widgets::skeleton_cards(ui, &palette, app.locale, 7, false);
@@ -351,6 +353,52 @@ fn made_for_you(app: &mut App, ui: &mut egui::Ui) {
             playlist_cards(app, ui, "home-made_for_you-menu", &playlists);
         },
     );
+    show_all(app, all, HomeShelf::MadeForYou);
+}
+
+fn show_all(app: &mut App, clicked: bool, shelf: HomeShelf) {
+    if clicked {
+        app.actions.push(Action::Open(Page::HomeShelf(shelf)));
+    }
+}
+
+/// Every card of one Home shelf, wrapped into rows. It shows what Home
+/// already holds and asks Spotify for nothing.
+pub fn shelf_page(app: &mut App, ui: &mut egui::Ui, shelf: HomeShelf) {
+    let palette = app.palette;
+    ui.add_space(6.0);
+    theme::text(
+        ui,
+        shelf.title(app.locale).as_ref(),
+        theme::bold(30.0),
+        palette.text,
+    );
+    ui.add_space(16.0);
+    let menu = format!("home-shelf-{}-menu", shelf.key());
+    match shelf {
+        HomeShelf::MadeForYou | HomeShelf::TopMixes => {
+            let playlists = if shelf == HomeShelf::MadeForYou {
+                &app.home.made_for_you
+            } else {
+                &app.home.top_mixes
+            };
+            let playlists = playlists.get().cloned().unwrap_or_default();
+            widgets::grid(ui, |ui| playlist_cards(app, ui, &menu, &playlists));
+        }
+        HomeShelf::RecentlyPlayed => {
+            let tracks = recent_tracks(app);
+            widgets::grid(ui, |ui| recent_cards(app, ui, &tracks));
+        }
+        HomeShelf::Podcasts => {
+            let episodes = shelf_episodes(app);
+            widgets::grid(ui, |ui| podcast_cards(app, ui, &episodes));
+        }
+        HomeShelf::TopArtists => {
+            let artists = app.home.top_artists.get().cloned().unwrap_or_default();
+            widgets::grid(ui, |ui| artist_cards(app, ui, &artists));
+        }
+    }
+    ui.add_space(16.0);
 }
 
 fn top_mixes(app: &mut App, ui: &mut egui::Ui) {
@@ -364,13 +412,16 @@ fn top_mixes(app: &mut App, ui: &mut egui::Ui) {
     else {
         return;
     };
-    widgets::shelf(
+    let all = widgets::shelf_with_show_all(
         ui,
         &palette,
+        app.locale,
         "top-mixes",
-        &gettext(app.locale, "Your top mixes"),
+        &HomeShelf::TopMixes.title(app.locale),
+        playlists.len(),
         |ui| playlist_cards(app, ui, "home-top_mixes-menu", &playlists),
     );
+    show_all(app, all, HomeShelf::TopMixes);
 }
 
 /// The latest releases from followed artists. A card opens its release;
@@ -507,8 +558,8 @@ fn playlist_cards(app: &mut App, ui: &mut egui::Ui, menu: &str, playlists: &[Pla
 
 fn recently_played(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let history = match app.home.recently_played.clone() {
-        Loadable::Loaded(history) => history,
+    match &app.home.recently_played {
+        Loadable::Loaded(_) => {}
         Loadable::Loading | Loadable::NotLoaded => {
             widgets::shelf(
                 ui,
@@ -520,6 +571,7 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
         Loadable::Failed(message) => {
+            let message = message.clone();
             widgets::shelf(
                 ui,
                 &palette,
@@ -531,10 +583,31 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
             );
             return;
         }
-    };
+    }
+    let tracks = recent_tracks(app);
+    if tracks.is_empty() {
+        return;
+    }
+    let all = widgets::shelf_with_show_all(
+        ui,
+        &palette,
+        app.locale,
+        "recent",
+        &HomeShelf::RecentlyPlayed.title(app.locale),
+        tracks.len(),
+        |ui| recent_cards(app, ui, &tracks),
+    );
+    show_all(app, all, HomeShelf::RecentlyPlayed);
+}
+
+/// The recently played songs a shelf shows, each once.
+fn recent_tracks(app: &App) -> Vec<crate::api::models::PlayHistory> {
     let mut seen = std::collections::HashSet::new();
-    let tracks: Vec<_> = history
+    app.home
+        .recently_played
+        .get()
         .into_iter()
+        .flatten()
         .filter(|entry| {
             entry
                 .track
@@ -543,62 +616,50 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
                 .is_some_and(|id| seen.insert(id.clone()))
         })
         .take(16)
-        .collect();
-    if tracks.is_empty() {
-        return;
-    }
-    widgets::shelf(
-        ui,
-        &palette,
-        "recent",
-        &gettext(app.locale, "Recently played"),
-        |ui| {
-            let current = app.current_track_uri();
-            let playing = app.believed_playing();
-            for entry in &tracks {
-                let track = &entry.track;
-                let song_here = current.as_deref() == Some(track.uri.as_str());
-                let card_art = app.art_px(widgets::CARD_ART);
-                let card = widgets::card(
-                    ui,
-                    app,
-                    track.image(card_art),
-                    &track.name,
-                    &track.artist_names(),
-                    widgets::CardCover::square(song_here && playing),
-                );
-                if card.play {
-                    if song_here {
-                        app.actions.push(Action::TogglePlay);
-                    } else {
-                        app.actions.push(Action::PlayUris {
-                            uris: vec![track.uri.clone()],
-                            index: 0,
-                        });
-                    }
-                }
-                if card.clicked
-                    && let Some(album) = &track.album
-                    && !album.id.is_empty()
-                {
-                    app.actions
-                        .push(Action::Open(Page::Album(album.id.clone())));
-                }
-                egui::Popup::context_menu(&card.response)
-                    .id(ui.make_persistent_id(("home-recently_played-menu", &track.uri)))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| {
-                        widgets::item_menu(
-                            ui,
-                            app,
-                            &PlayableItem::Track(track.clone()),
-                            None,
-                            None,
-                        );
-                    });
+        .cloned()
+        .collect()
+}
+
+fn recent_cards(app: &mut App, ui: &mut egui::Ui, tracks: &[crate::api::models::PlayHistory]) {
+    let palette = app.palette;
+    let current = app.current_track_uri();
+    let playing = app.believed_playing();
+    for entry in tracks {
+        let track = &entry.track;
+        let song_here = current.as_deref() == Some(track.uri.as_str());
+        let card_art = app.art_px(widgets::CARD_ART);
+        let card = widgets::card(
+            ui,
+            app,
+            track.image(card_art),
+            &track.name,
+            &track.artist_names(),
+            widgets::CardCover::square(song_here && playing),
+        );
+        if card.play {
+            if song_here {
+                app.actions.push(Action::TogglePlay);
+            } else {
+                app.actions.push(Action::PlayUris {
+                    uris: vec![track.uri.clone()],
+                    index: 0,
+                });
             }
-        },
-    );
+        }
+        if card.clicked
+            && let Some(album) = &track.album
+            && !album.id.is_empty()
+        {
+            app.actions
+                .push(Action::Open(Page::Album(album.id.clone())));
+        }
+        egui::Popup::context_menu(&card.response)
+            .id(ui.make_persistent_id(("home-recently_played-menu", &track.uri)))
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| {
+                widgets::item_menu(ui, app, &PlayableItem::Track(track.clone()), None, None);
+            });
+    }
 }
 
 /// Why an episode is on the podcast shelf.
@@ -681,79 +742,82 @@ pub(crate) fn podcast_episodes(
         .collect()
 }
 
-fn podcasts(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let episodes = podcast_episodes(
+fn shelf_episodes(app: &App) -> Vec<(Show, Episode, EpisodeReason)> {
+    podcast_episodes(
         &app.home.podcasts,
         |show| app.audiobook_shows.contains(&show.uri) || app.is_saved(&show.uri) == Some(false),
         jiff::Zoned::now().date(),
-    );
+    )
+}
+
+fn podcasts(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let episodes = shelf_episodes(app);
     if episodes.is_empty() {
         return;
     }
-    widgets::shelf(
+    let all = widgets::shelf_with_show_all(
         ui,
         &palette,
+        app.locale,
         "podcasts",
-        &gettext(app.locale, "Your podcasts"),
-        |ui| {
-            let current = app.current_track_uri();
-            let playing = app.believed_playing();
-            for (show, episode, reason) in &episodes {
-                let episode_here = current.as_deref() == Some(episode.uri.as_str());
-                let subtitle = match reason {
-                    EpisodeReason::Continue { left_ms } => {
-                        // Translators: {time} is the time left in an episode, such as 12 min; {show} is the podcast's name.
-                        gettext(app.locale, "{time} left • {show}")
-                            .replace(
-                                "{time}",
-                                &crate::util::format_episode_ms(app.locale, *left_ms),
-                            )
-                            .replace("{show}", &show.name)
-                    }
-                    EpisodeReason::New => {
-                        // Translators: {show} is the podcast's name.
-                        gettext(app.locale, "New • {show}").replace("{show}", &show.name)
-                    }
-                };
-                let card_art = app.art_px(widgets::CARD_ART);
-                let card = widgets::card(
-                    ui,
-                    app,
-                    pick_image(&episode.images, card_art)
-                        .or_else(|| pick_image(&show.images, card_art)),
-                    &episode.name,
-                    &subtitle,
-                    widgets::CardCover::square(episode_here && playing),
-                );
-                if card.play {
-                    if episode_here {
-                        app.actions.push(Action::TogglePlay);
-                    } else {
-                        app.actions.push(Action::PlayEpisode {
-                            uri: episode.uri.clone(),
-                            resume_ms: episode.resume_ms(),
-                        });
-                    }
-                }
-                if card.clicked && !show.id.is_empty() {
-                    app.actions.push(Action::Open(Page::Show(show.id.clone())));
-                }
-                egui::Popup::context_menu(&card.response)
-                    .id(ui.make_persistent_id(("home-podcasts-menu", &episode.uri)))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| {
-                        widgets::item_menu(
-                            ui,
-                            app,
-                            &PlayableItem::Episode(episode.clone()),
-                            None,
-                            None,
-                        );
-                    });
-            }
-        },
+        &HomeShelf::Podcasts.title(app.locale),
+        episodes.len(),
+        |ui| podcast_cards(app, ui, &episodes),
     );
+    show_all(app, all, HomeShelf::Podcasts);
+}
+
+fn podcast_cards(app: &mut App, ui: &mut egui::Ui, episodes: &[(Show, Episode, EpisodeReason)]) {
+    let palette = app.palette;
+    let current = app.current_track_uri();
+    let playing = app.believed_playing();
+    for (show, episode, reason) in episodes {
+        let episode_here = current.as_deref() == Some(episode.uri.as_str());
+        let subtitle = match reason {
+            EpisodeReason::Continue { left_ms } => {
+                // Translators: {time} is the time left in an episode, such as 12 min; {show} is the podcast's name.
+                gettext(app.locale, "{time} left • {show}")
+                    .replace(
+                        "{time}",
+                        &crate::util::format_episode_ms(app.locale, *left_ms),
+                    )
+                    .replace("{show}", &show.name)
+            }
+            EpisodeReason::New => {
+                // Translators: {show} is the podcast's name.
+                gettext(app.locale, "New • {show}").replace("{show}", &show.name)
+            }
+        };
+        let card_art = app.art_px(widgets::CARD_ART);
+        let card = widgets::card(
+            ui,
+            app,
+            pick_image(&episode.images, card_art).or_else(|| pick_image(&show.images, card_art)),
+            &episode.name,
+            &subtitle,
+            widgets::CardCover::square(episode_here && playing),
+        );
+        if card.play {
+            if episode_here {
+                app.actions.push(Action::TogglePlay);
+            } else {
+                app.actions.push(Action::PlayEpisode {
+                    uri: episode.uri.clone(),
+                    resume_ms: episode.resume_ms(),
+                });
+            }
+        }
+        if card.clicked && !show.id.is_empty() {
+            app.actions.push(Action::Open(Page::Show(show.id.clone())));
+        }
+        egui::Popup::context_menu(&card.response)
+            .id(ui.make_persistent_id(("home-podcasts-menu", &episode.uri)))
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| {
+                widgets::item_menu(ui, app, &PlayableItem::Episode(episode.clone()), None, None);
+            });
+    }
 }
 
 fn top_artists(app: &mut App, ui: &mut egui::Ui) {
@@ -786,49 +850,54 @@ fn top_artists(app: &mut App, ui: &mut egui::Ui) {
     if artists.is_empty() {
         return;
     }
-    widgets::shelf(
+    let all = widgets::shelf_with_show_all(
         ui,
         &palette,
+        app.locale,
         "top-artists",
-        &gettext(app.locale, "Your top artists"),
-        |ui| {
-            for artist in &artists {
-                let context_here =
-                    app.playing_context_uri().as_deref() == Some(artist.uri.as_str());
-                let playing_here = context_here && app.believed_playing();
-                let card_art = app.art_px(widgets::CARD_ART);
-                let card = widgets::card(
-                    ui,
-                    app,
-                    pick_image(&artist.images, card_art),
-                    &artist.name,
-                    &gettext(app.locale, "Artist"),
-                    widgets::CardCover::portrait(playing_here),
-                );
-                if card.play {
-                    if context_here {
-                        app.actions.push(Action::TogglePlay);
-                    } else {
-                        app.actions.push(Action::PlayContext {
-                            uri: artist.uri.clone(),
-                            offset_uri: None,
-                            offset_index: None,
-                        });
-                    }
-                }
-                if card.clicked {
-                    app.actions
-                        .push(Action::Open(Page::Artist(artist.id.clone())));
-                }
-                egui::Popup::context_menu(&card.response)
-                    .id(ui.make_persistent_id(("home-top_artists-menu", &artist.uri)))
-                    .frame(widgets::menu_frame(&palette))
-                    .show(|ui| {
-                        widgets::context_menu_items(ui, app, &artist.uri, &artist.name, None);
-                    });
-            }
-        },
+        &HomeShelf::TopArtists.title(app.locale),
+        artists.len(),
+        |ui| artist_cards(app, ui, &artists),
     );
+    show_all(app, all, HomeShelf::TopArtists);
+}
+
+fn artist_cards(app: &mut App, ui: &mut egui::Ui, artists: &[crate::api::models::Artist]) {
+    let palette = app.palette;
+    for artist in artists {
+        let context_here = app.playing_context_uri().as_deref() == Some(artist.uri.as_str());
+        let playing_here = context_here && app.believed_playing();
+        let card_art = app.art_px(widgets::CARD_ART);
+        let card = widgets::card(
+            ui,
+            app,
+            pick_image(&artist.images, card_art),
+            &artist.name,
+            &gettext(app.locale, "Artist"),
+            widgets::CardCover::portrait(playing_here),
+        );
+        if card.play {
+            if context_here {
+                app.actions.push(Action::TogglePlay);
+            } else {
+                app.actions.push(Action::PlayContext {
+                    uri: artist.uri.clone(),
+                    offset_uri: None,
+                    offset_index: None,
+                });
+            }
+        }
+        if card.clicked {
+            app.actions
+                .push(Action::Open(Page::Artist(artist.id.clone())));
+        }
+        egui::Popup::context_menu(&card.response)
+            .id(ui.make_persistent_id(("home-top_artists-menu", &artist.uri)))
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| {
+                widgets::context_menu_items(ui, app, &artist.uri, &artist.name, None);
+            });
+    }
 }
 
 fn track_list(

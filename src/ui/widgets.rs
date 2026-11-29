@@ -3243,6 +3243,61 @@ pub fn linked_shelf(
     clicked
 }
 
+/// Whether `count` cards overflow a shelf `width` wide, so that a Show all
+/// link is worth offering.
+pub fn shelf_overflows(count: usize, width: f32) -> bool {
+    let cards = count as f32;
+    cards * CARD_WIDTH + (cards - 1.0).max(0.0) * CARD_GAP / 2.0 > width
+}
+
+/// A [`shelf`] of `count` cards that offers Show all at the end of its
+/// title row when they do not all fit; true when it was clicked.
+pub fn shelf_with_show_all(
+    ui: &mut Ui,
+    palette: &Palette,
+    locale: Locale,
+    id: &str,
+    title: &str,
+    count: usize,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    ui.add_space(8.0);
+    let mut clicked = false;
+    if shelf_overflows(count, ui.available_width()) {
+        ui.horizontal(|ui| {
+            let label = gettext(locale, "Show all");
+            let font = theme::semibold(13.0);
+            let label_width = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font.clone(), palette.secondary)
+                .size()
+                .x;
+            // The title gives way first, so the link stays on narrow windows.
+            ui.allocate_ui_with_layout(
+                vec2((ui.available_width() - label_width - 16.0).max(0.0), 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title)
+                                .font(theme::bold(17.0))
+                                .color(palette.text),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                clicked = theme::link(ui, &*label, font, palette.secondary).clicked();
+            });
+        });
+    } else {
+        theme::section_title(ui, palette, title);
+    }
+    shelf_cards(ui, id, add_contents);
+    clicked
+}
+
 fn shelf_cards(ui: &mut Ui, id: &str, add_contents: impl FnOnce(&mut Ui)) {
     ui.add_space(4.0);
     crate::autoscroll::show(

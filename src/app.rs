@@ -68,7 +68,6 @@ const ROOTLIST_REFRESH: Duration = Duration::from_secs(5);
 /// matching what librespot does during playback.
 const RESTART_BEFORE_PREVIOUS: u32 = 3_000;
 
-const TOAST_LIFETIME: Duration = Duration::from_millis(3200);
 /// Match other interface animations. egui subtracts the predicted frame time
 /// from delayed repaints, so 33 ms drives roughly one frame per 16 ms.
 const TOAST_FRAME: Duration = Duration::from_millis(33);
@@ -735,6 +734,8 @@ pub struct App {
     pub lyrics_line_shown: Option<Option<usize>>,
     pub show_devices: bool,
     pub toasts: Vec<Toast>,
+    /// Numbers each toast and each playlist removal Undo can name.
+    toast_serial: u64,
     pub actions: Vec<Action>,
     volume_before_mute: Option<u8>,
     /// Context and track URIs whose pending play buttons show a spinner.
@@ -1485,6 +1486,7 @@ impl App {
             lyrics_line_shown: None,
             show_devices: false,
             toasts: Vec::new(),
+            toast_serial: 0,
             actions: Vec::new(),
             volume_before_mute: None,
             pending_play_keys: Vec::new(),
@@ -3711,6 +3713,8 @@ impl App {
                 }
             }
             Page::Search => {}
+            // Shows only what Home already holds.
+            Page::HomeShelf(_) => {}
             Page::LikedSongs => {
                 if !self.liked_songs.cache_checked {
                     self.ensure_liked_songs();
@@ -4681,7 +4685,7 @@ impl App {
             self.settings_dirty = true;
         }
         self.toasts
-            .retain(|toast| toast.created.elapsed() < TOAST_LIFETIME);
+            .retain(|toast| toast.created.elapsed() < toast.lifetime());
         // The chosen row stays marked only while its song is the current
         // one; a later return to that song may be another copy.
         if self
@@ -6557,6 +6561,8 @@ impl App {
                 }
             }
             Page::Search => {}
+            // Shows only what Home already holds.
+            Page::HomeShelf(_) => {}
             Page::LikedSongs => self.ensure_liked_songs(),
             Page::LocalFiles => {}
             Page::Albums => {
@@ -9505,12 +9511,38 @@ impl App {
                 result,
             } => {
                 self.playlist_busy = false;
+                let mut undo = None;
                 if let Some(page) = self.playlist_pages.get_mut(&id) {
                     page.pending_writes = page.pending_writes.saturating_sub(1);
+                    if result.is_err() {
+                        page.removal_undo = None;
+                    } else if page.pending_writes == 0 {
+                        // Every change has landed and the latest was a
+                        // removal: its rows can go back.
+                        undo = page.removal_undo.as_ref().map(|undo| {
+                            let name = page
+                                .playlist
+                                .get()
+                                .map(|playlist| playlist.name.clone())
+                                .unwrap_or_default();
+                            (undo.serial, name)
+                        });
+                    }
                 }
                 match result {
                     Ok(snapshot) => {
-                        if !message.is_empty() {
+                        if let Some((serial, name)) = undo.filter(|_| !message.is_empty()) {
+                            self.toast_with_action(
+                                // Translators: {playlist} is a playlist name.
+                                gettext(self.locale, "Removed from {playlist}")
+                                    .replace("{playlist}", &name),
+                                gettext(self.locale, "Undo"),
+                                Action::UndoPlaylistRemoval {
+                                    playlist_id: id.clone(),
+                                    serial,
+                                },
+                            );
+                        } else if !message.is_empty() {
                             self.toast(message);
                         }
                         let mut generation = None;
@@ -9781,7 +9813,23 @@ impl App {
                             (_, true) => gettext(self.locale, "Saved to Your Library"),
                             (_, false) => gettext(self.locale, "Removed from Your Library"),
                         };
-                        if !current_uris.is_empty() {
+                        let liked_removal = !saved
+                            && current_uris
+                                .first()
+                                .is_some_and(|uri| util::uri_kind(uri) == Some("track"));
+                        if liked_removal {
+                            // Saving them again puts them back at the top of
+                            // Liked Songs: Spotify orders it by when each
+                            // song was saved.
+                            self.toast_with_action(
+                                message,
+                                gettext(self.locale, "Undo"),
+                                Action::SetSavedMany {
+                                    uris: current_uris.clone(),
+                                    saved: true,
+                                },
+                            );
+                        } else if !current_uris.is_empty() {
                             self.toast(message);
                         }
                     }
@@ -13373,6 +13421,7 @@ impl App {
     }
 
     fn prepare_playlist_mutation(&mut self, id: &str) {
+        self.forget_removal_undo(id);
         let Some(page) = self.playlist_pages.get_mut(id) else {
             return;
         };
@@ -13391,6 +13440,137 @@ impl App {
         page.cache_append_valid = false;
         page.cache_restored_through = None;
         page.pending_cache = None;
+    }
+
+    /// Another change to the playlist moves the rows a removal's Undo
+    /// would put back, so it is no longer offered.
+    fn forget_removal_undo(&mut self, playlist_id: &str) {
+        if let Some(page) = self.playlist_pages.get_mut(playlist_id) {
+            page.removal_undo = None;
+        }
+        for toast in &mut self.toasts {
+            if matches!(&toast.action, Some(ToastAction {
+                action: Action::UndoPlaylistRemoval { playlist_id: id, .. },
+                ..
+            }) if id == playlist_id)
+            {
+                toast.action = None;
+            }
+        }
+    }
+
+    /// The rows a removal of `uris` (or of exactly `rows`) takes from the
+    /// loaded playlist, with their positions, when they are all known: by
+    /// URI, Spotify takes every copy, so every row must be loaded.
+    fn removal_undo_rows(
+        &self,
+        playlist_id: &str,
+        uris: &[String],
+        rows: Option<&[crate::session_reads::RemovedRow]>,
+    ) -> Option<Vec<(u32, PlayableItem)>> {
+        let items = &self.playlist_pages.get(playlist_id)?.items;
+        if items.base_offset != 0 {
+            return None;
+        }
+        let mut removed: Vec<(u32, PlayableItem)> = match rows {
+            Some(rows) => rows
+                .iter()
+                .map(|row| {
+                    let item = items.items.get(row.position as usize)?.playable()?;
+                    (item.uri() == row.uri).then(|| (row.position, item.clone()))
+                })
+                .collect::<Option<_>>()?,
+            None => {
+                let complete = items.next_offset.is_none()
+                    && items
+                        .total
+                        .is_none_or(|total| total as usize == items.items.len());
+                if !complete {
+                    return None;
+                }
+                items
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, row)| {
+                        let item = row.playable()?;
+                        uris.iter()
+                            .any(|uri| uri == item.uri())
+                            .then(|| (index as u32, item.clone()))
+                    })
+                    .collect()
+            }
+        };
+        removed.sort_by_key(|(position, _)| *position);
+        removed.dedup_by_key(|(position, _)| *position);
+        (!removed.is_empty()).then_some(removed)
+    }
+
+    fn remember_removal_undo(&mut self, playlist_id: &str, rows: Option<Vec<(u32, PlayableItem)>>) {
+        let serial = self.next_toast_serial();
+        if let (Some(page), Some(rows)) = (self.playlist_pages.get_mut(playlist_id), rows) {
+            page.removal_undo = Some(RemovalUndo { serial, rows });
+        }
+    }
+
+    /// Puts the rows of the playlist's latest removal back where they were:
+    /// on screen now, then on Spotify one run at a time. The songs were in
+    /// the playlist a moment ago, so no duplicate question is asked.
+    fn undo_playlist_removal(&mut self, playlist_id: String, serial: u64) {
+        let Some(page) = self.playlist_pages.get_mut(&playlist_id) else {
+            return;
+        };
+        if page
+            .removal_undo
+            .as_ref()
+            .is_none_or(|undo| undo.serial != serial)
+        {
+            return;
+        }
+        let Some(undo) = page.removal_undo.take() else {
+            return;
+        };
+        let playlist_name = page
+            .playlist
+            .get()
+            .map(|playlist| playlist.name.clone())
+            .unwrap_or_default();
+        self.prepare_playlist_mutation(&playlist_id);
+        self.playlist_busy = true;
+        let added = undo.rows.len().try_into().unwrap_or(u32::MAX);
+        let added_by = self.user_id().map(|id| UserRef {
+            id: Some(id.to_string()),
+        });
+        let added_at = Some(jiff::Timestamp::now().to_string());
+        if let Some(page) = self.playlist_pages.get_mut(&playlist_id) {
+            // In ascending order each row's position already counts the
+            // rows restored before it.
+            for (position, item) in &undo.rows {
+                page.local_additions.insert(item.uri().to_string());
+                if page.items.base_offset == 0 && (*position as usize) <= page.items.items.len() {
+                    page.items.items.insert(
+                        *position as usize,
+                        PlaylistItem {
+                            added_at: added_at.clone(),
+                            added_by: added_by.clone(),
+                            is_local: item.uri().starts_with(LOCAL_URI_PREFIX),
+                            item: Some(item.clone()),
+                            track: None,
+                        },
+                    );
+                }
+            }
+            page.items.total = page.items.total.map(|total| total.saturating_add(added));
+            page.items.revision = page.items.revision.wrapping_add(1);
+            if let Some(playlist) = page.playlist.get_mut() {
+                increase_playlist_total(playlist, added);
+            }
+        }
+        self.backend.api(ApiRequest::RestoreToPlaylist {
+            playlist_id,
+            playlist_name,
+            runs: restore_runs(&undo.rows),
+        });
     }
 
     fn request_playlist_add(
@@ -14241,9 +14421,12 @@ impl App {
                 positions,
             } => {
                 if let Some(rows) = self.repeated_rows_to_remove(&playlist_id, &uris, &positions) {
-                    self.remove_playlist_rows(playlist_id, rows);
+                    let undo = self.removal_undo_rows(&playlist_id, &uris, Some(&rows));
+                    self.remove_playlist_rows(playlist_id.clone(), rows);
+                    self.remember_removal_undo(&playlist_id, undo);
                     return;
                 }
+                let undo = self.removal_undo_rows(&playlist_id, &uris, None);
                 let snapshot_id = self
                     .playlist_pages
                     .get(&playlist_id)
@@ -14272,11 +14455,23 @@ impl App {
                     }
                 }
                 self.playlist_busy = true;
+                self.remember_removal_undo(&playlist_id, undo);
                 self.backend.api(ApiRequest::RemoveFromPlaylist {
                     playlist_id,
                     uris,
                     snapshot_id,
                 });
+            }
+            Action::UndoPlaylistRemoval {
+                playlist_id,
+                serial,
+            } => self.undo_playlist_removal(playlist_id, serial),
+            Action::ToastAction(id) => {
+                if let Some(index) = self.toasts.iter().position(|toast| toast.id == id)
+                    && let Some(button) = self.toasts.remove(index).action
+                {
+                    self.apply(button.action, ctx);
+                }
             }
             Action::MoveInPlaylist {
                 playlist_id,
@@ -15475,22 +15670,56 @@ impl App {
         }
     }
 
+    fn next_toast_serial(&mut self) -> u64 {
+        self.toast_serial = self.toast_serial.wrapping_add(1);
+        self.toast_serial
+    }
+
     pub fn toast(&mut self, message: impl Into<String>) {
+        let id = self.next_toast_serial();
         self.toasts.push(Toast {
+            id,
             message: message.into(),
             kind: ToastKind::Info,
             created: Instant::now(),
+            action: None,
         });
         self.toasts.truncate(4);
+    }
+
+    /// A toast with a button, such as Undo. It is the newest, so the oldest
+    /// toasts make room for it.
+    pub fn toast_with_action(
+        &mut self,
+        message: impl Into<String>,
+        label: impl Into<String>,
+        action: Action,
+    ) {
+        let id = self.next_toast_serial();
+        self.toasts.push(Toast {
+            id,
+            message: message.into(),
+            kind: ToastKind::Info,
+            created: Instant::now(),
+            action: Some(ToastAction {
+                label: label.into(),
+                action,
+            }),
+        });
+        let excess = self.toasts.len().saturating_sub(4);
+        self.toasts.drain(..excess);
     }
 
     pub fn toast_error(&mut self, message: impl Into<String>) {
         let message = message.into();
         log::warn!("{message}");
+        let id = self.next_toast_serial();
         self.toasts.push(Toast {
+            id,
             message,
             kind: ToastKind::Error,
             created: Instant::now(),
+            action: None,
         });
     }
 
@@ -16525,6 +16754,21 @@ fn same_recording_hint(left: &Track, right: &Track) -> bool {
                 (Some(left), Some(right)) => left == right,
                 _ => left.name == right.name,
             })
+}
+
+/// Consecutive positions go back as one addition, of at most the 100 songs
+/// Spotify takes at once.
+fn restore_runs(rows: &[(u32, PlayableItem)]) -> Vec<(u32, Vec<String>)> {
+    let mut runs: Vec<(u32, Vec<String>)> = Vec::new();
+    for (position, item) in rows {
+        match runs.last_mut() {
+            Some((start, uris)) if uris.len() < 100 && *start + uris.len() as u32 == *position => {
+                uris.push(item.uri().to_string());
+            }
+            _ => runs.push((*position, vec![item.uri().to_string()])),
+        }
+    }
+    runs
 }
 
 fn increase_playlist_total(playlist: &mut Playlist, added: u32) {
@@ -34377,6 +34621,201 @@ mod tests {
             assert_eq!(row_uris(&app), left);
             assert!(app.backend.take_playlist_row_removals().is_empty());
         }
+    }
+
+    /// The Undo button of the newest toast, once Spotify has made the
+    /// removal.
+    fn confirm_removal(app: &mut App) -> Option<u64> {
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "edit".into(),
+            message: "Removed from playlist".into(),
+            result: Ok(Some("removed".into())),
+        });
+        let toast = app.toasts.last()?;
+        toast.action.as_ref().map(|_| toast.id)
+    }
+
+    /// Undo puts every removed row back at its own position, in order, even
+    /// when the removal took several copies and rows that were apart, and
+    /// never asks about duplicates.
+    #[test]
+    fn undoing_a_removal_restores_each_row_where_it_was() {
+        let (a, b, c, d) = (
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:track:c",
+            "spotify:track:d",
+        );
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        playlist_with_rows(&mut app, &[a, b, a, c, d]);
+        if let Some(playlist) = app
+            .playlist_pages
+            .get_mut("edit")
+            .unwrap()
+            .playlist
+            .get_mut()
+        {
+            playlist.name = "Mix".into();
+        }
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::RemoveFromPlaylist {
+                playlist_id: "edit".into(),
+                uris: vec![a.into(), c.into()],
+                positions: vec![],
+            },
+            &ctx,
+        );
+        assert_eq!(row_uris(&app), [b, d]);
+        let undo = confirm_removal(&mut app).expect("the removal offers Undo");
+        assert_eq!(app.toasts.last().unwrap().message, "Removed from Mix");
+        app.backend.take_playlist_add_requests();
+        app.apply(Action::ToastAction(undo), &ctx);
+        assert_eq!(row_uris(&app), [a, b, a, c, d], "shown back at once");
+        assert!(app.dialog.is_none(), "no duplicate question");
+        assert!(app.toasts.iter().all(|toast| toast.id != undo));
+        let page = &app.playlist_pages["edit"];
+        assert_eq!(page.items.total, Some(5));
+        assert_eq!(page.pending_writes, 1);
+        let sent = app.backend.take_playlist_add_requests();
+        let [
+            ApiRequest::RestoreToPlaylist {
+                playlist_id, runs, ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("one restore, got {sent:?}");
+        };
+        assert_eq!(playlist_id, "edit");
+        assert_eq!(
+            runs,
+            &[
+                (0, vec![a.to_string()]),
+                (2, vec![a.to_string(), c.to_string()])
+            ]
+        );
+        // A second press of the same Undo does nothing more.
+        app.apply(
+            Action::UndoPlaylistRemoval {
+                playlist_id: "edit".into(),
+                serial: undo,
+            },
+            &ctx,
+        );
+        assert!(app.backend.take_playlist_add_requests().is_empty());
+    }
+
+    /// One copy of a repeated song goes back to its own row; the other
+    /// copy keeps its place.
+    #[test]
+    fn undoing_the_removal_of_one_copy_restores_that_copy() {
+        let (twice, keep) = ("spotify:track:twice", "spotify:track:keep");
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        playlist_with_rows(&mut app, &[twice, keep, twice, keep]);
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::RemoveFromPlaylist {
+                playlist_id: "edit".into(),
+                uris: vec![twice.into(), keep.into()],
+                positions: vec![2, 1],
+            },
+            &ctx,
+        );
+        assert_eq!(row_uris(&app), [twice, keep]);
+        let undo = confirm_removal(&mut app).expect("the removal offers Undo");
+        app.apply(Action::ToastAction(undo), &ctx);
+        assert_eq!(row_uris(&app), [twice, keep, twice, keep]);
+        let sent = app.backend.take_playlist_add_requests();
+        assert!(
+            matches!(sent.as_slice(), [ApiRequest::RestoreToPlaylist { runs, .. }]
+                if runs == &[(1, vec![keep.to_string(), twice.to_string()])]),
+            "{sent:?}"
+        );
+    }
+
+    /// Undo is offered only for the latest change, and only once Spotify
+    /// has made it: a later change or a failure takes it away.
+    #[test]
+    fn a_later_change_or_a_failure_withdraws_the_undo() {
+        let (a, b) = ("spotify:track:a", "spotify:track:b");
+        let remove = |app: &mut App| {
+            app.apply(
+                Action::RemoveFromPlaylist {
+                    playlist_id: "edit".into(),
+                    uris: vec![a.into()],
+                    positions: vec![0],
+                },
+                &egui::Context::default(),
+            );
+        };
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        playlist_with_rows(&mut app, &[a, b, b]);
+        remove(&mut app);
+        assert!(confirm_removal(&mut app).is_some());
+        app.apply(
+            Action::MoveInPlaylist {
+                playlist_id: "edit".into(),
+                from: 0,
+                to: 2,
+            },
+            &egui::Context::default(),
+        );
+        assert!(app.toasts.iter().all(|toast| toast.action.is_none()));
+        assert!(app.playlist_pages["edit"].removal_undo.is_none());
+
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        playlist_with_rows(&mut app, &[a, b]);
+        remove(&mut app);
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "edit".into(),
+            message: "Removed from playlist".into(),
+            result: Err(crate::api::ApiError::Network("offline".into())),
+        });
+        assert!(app.toasts.iter().all(|toast| toast.action.is_none()));
+        assert!(app.playlist_pages["edit"].removal_undo.is_none());
+    }
+
+    #[test]
+    fn restored_runs_join_neighbours_up_to_spotifys_limit() {
+        let rows: Vec<(u32, PlayableItem)> = (0..150)
+            .chain([200])
+            .map(|position| {
+                (
+                    position,
+                    crate::mixed_playback::item_from_uri("spotify:track:x"),
+                )
+            })
+            .collect();
+        let runs = restore_runs(&rows);
+        let shape: Vec<(u32, usize)> = runs.iter().map(|(at, uris)| (*at, uris.len())).collect();
+        assert_eq!(shape, [(0, 100), (100, 50), (200, 1)]);
+    }
+
+    /// Removing songs from Liked Songs offers Undo, which saves them again.
+    #[test]
+    fn removing_liked_songs_offers_saving_them_again() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let uris = vec!["spotify:track:a".to_string(), "spotify:track:b".to_string()];
+        app.handle_api(ApiResponse::SavedChanged {
+            uris: uris.clone(),
+            saved: false,
+            result: Ok(()),
+        });
+        let toast = app.toasts.last().unwrap();
+        assert!(matches!(
+            &toast.action,
+            Some(ToastAction { action: Action::SetSavedMany { uris: again, saved: true }, .. })
+                if again == &uris
+        ));
+        let id = toast.id;
+        app.apply(Action::ToastAction(id), &egui::Context::default());
+        assert!(app.toasts.iter().all(|toast| toast.id != id));
+        assert!(uris.iter().all(|uri| app.is_saved(uri) == Some(true)));
     }
 
     #[test]
