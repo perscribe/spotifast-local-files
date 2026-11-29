@@ -7401,7 +7401,13 @@ impl App {
                 if let Some(playlist) = self.playlist_pages.get_mut(id) {
                     playlist.items.loading = true;
                     playlist.items.error = None;
-                    if playlist.pending_writes > 0 || playlist.optimistic_snapshot.is_some() {
+                    // Once the rechecks gave up, a refresh asked for by hand
+                    // reads the list as Spotify has it rather than waiting
+                    // again for a version that may never come back.
+                    let confirmation_gave_up = playlist.snapshot_rechecks > 3;
+                    if playlist.pending_writes > 0
+                        || (playlist.optimistic_snapshot.is_some() && !confirmation_gave_up)
+                    {
                         // A refresh must not turn pre-write rows into a new,
                         // apparently current generation. Wait for the write's
                         // metadata confirmation before asking for rows.
@@ -9129,7 +9135,7 @@ impl App {
                         .as_ref()
                         .ok()
                         .and_then(|playlist| playlist.snapshot_id.as_deref());
-                    if reported == Some(expected) {
+                    if reported.is_some_and(|reported| snapshot_includes(reported, expected)) {
                         page.optimistic_snapshot = None;
                         page.snapshot_rechecks = 0;
                         page.snapshot_recheck_at = None;
@@ -17114,6 +17120,27 @@ fn engine_error_text(locale: Locale, error: &str) -> String {
         .into_owned();
     }
     error.to_owned()
+}
+
+/// Whether the playlist version Spotify reports already contains the one a
+/// write produced. A snapshot id is the list's revision in base64, and a
+/// revision starts with a four-byte, big-endian count of the changes made
+/// so far, so a later edit (from a phone, or a second change here) reports
+/// a higher count than the write's and still includes it. Anything that
+/// does not decode that way only counts when it is the same id.
+fn snapshot_includes(reported: &str, expected: &str) -> bool {
+    use base64::Engine as _;
+    if reported == expected {
+        return true;
+    }
+    let count = |snapshot: &str| {
+        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(snapshot.trim_end_matches('='))
+            .ok()?;
+        let head: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+        (bytes.len() > 4).then(|| u32::from_be_bytes(head))
+    };
+    matches!((count(reported), count(expected)), (Some(reported), Some(expected)) if reported >= expected)
 }
 
 fn friendly_page_error(locale: Locale, error: &crate::api::ApiError) -> String {
@@ -33268,6 +33295,69 @@ mod tests {
         page.snapshot_rechecks = 4;
         app.load_more(Page::Playlist(id.into()));
         assert!(app.playlist_pages[id].items.error.is_some());
+    }
+
+    /// A snapshot id as Spotify writes one: the revision's change count
+    /// followed by its hash, in base64.
+    fn revision_snapshot(count: u32, hash: u8) -> String {
+        use base64::Engine as _;
+        let mut revision = count.to_be_bytes().to_vec();
+        revision.extend([hash; 20]);
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(revision)
+    }
+
+    #[test]
+    fn a_later_playlist_version_confirms_the_write_it_follows() {
+        let written = revision_snapshot(7, 1);
+        assert!(snapshot_includes(&revision_snapshot(9, 2), &written));
+        assert!(snapshot_includes(&written, &written));
+        assert!(!snapshot_includes(&revision_snapshot(6, 3), &written));
+        assert!(!snapshot_includes("before", "after"));
+
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.playlist_pages.insert(
+            "best".into(),
+            PlaylistPage {
+                generation: 4,
+                optimistic_snapshot: Some(written),
+                ..Default::default()
+            },
+        );
+        app.handle_api(ApiResponse::Playlist {
+            id: "best".into(),
+            generation: 4,
+            result: Ok(Playlist {
+                id: "best".into(),
+                // Edited again on the phone before this read.
+                snapshot_id: Some(revision_snapshot(8, 5)),
+                ..Default::default()
+            }),
+        });
+        let page = &app.playlist_pages["best"];
+        assert_eq!(page.optimistic_snapshot, None, "the write is in there");
+        assert_eq!(page.snapshot_recheck_at, None);
+    }
+
+    #[test]
+    fn refreshing_after_the_rechecks_gave_up_reads_the_list_again() {
+        let mut app = headless_app();
+        let id = "lagging";
+        let page = app.playlist_pages.entry(id.to_string()).or_default();
+        page.optimistic_snapshot = Some("written".into());
+        page.snapshot_rechecks = 4;
+        app.load_more(Page::Playlist(id.into()));
+        assert!(app.playlist_pages[id].items.error.is_some());
+
+        app.retry_window(Page::Playlist(id.into()));
+        let page = &app.playlist_pages[id];
+        assert_eq!(page.optimistic_snapshot, None);
+        assert!(page.items.error.is_none());
+        assert_eq!(
+            app.backend.take_playlist_item_requests().len(),
+            1,
+            "the rows are asked for again"
+        );
     }
 
     #[test]
