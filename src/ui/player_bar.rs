@@ -1161,10 +1161,15 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
-    // The Listening activity button is the first to go in a narrow window,
-    // so it never crowds the transport.
-    let left = ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
-    if left - transport_right >= TRANSPORT_GAP
+    // The Listening activity and sleep timer buttons are the first to go in
+    // a narrow window, the sleep timer first, so they never crowd the
+    // transport.
+    let fits = |ui: &egui::Ui| {
+        let left =
+            ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
+        left - transport_right >= TRANSPORT_GAP
+    };
+    if fits(ui)
         && theme::icon_button(
             ui,
             Icon::Users,
@@ -1181,6 +1186,88 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     {
         app.actions.push(Action::ToggleFriendsPanel);
     }
+    if fits(ui) {
+        sleep_timer(app, ui);
+    }
+}
+
+/// The sleep timer's button, lit while a timer runs, with its menu of
+/// times. Its tooltip says how long is left.
+fn sleep_timer(app: &mut App, ui: &mut egui::Ui) {
+    use crate::app::SleepTimer;
+    use crate::model::SleepChoice;
+    let palette = app.palette;
+    let locale = app.locale;
+    let running = app.sleep_timer.is_some();
+    let tooltip = match &app.sleep_timer {
+        None => gettext(locale, "Sleep timer").into_owned(),
+        Some(SleepTimer::At(deadline)) => {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            // Translators: {time} is how long until the music pauses, as 12:34.
+            gettext(locale, "Sleep timer: {time} left").replace(
+                "{time}",
+                &util::format_duration_ms(
+                    u32::try_from(left.as_millis().div_ceil(1000) * 1000).unwrap_or(u32::MAX),
+                ),
+            )
+        }
+        Some(SleepTimer::EndOfSong { .. }) => {
+            gettext(locale, "Sleep timer: end of song").into_owned()
+        }
+    };
+    let button = theme::icon_button(
+        ui,
+        Icon::Moon,
+        18.0,
+        if running {
+            palette.accent
+        } else {
+            palette.secondary
+        },
+        if running {
+            palette.accent_hover
+        } else {
+            palette.text
+        },
+        &tooltip,
+    );
+    // The countdown in the tooltip keeps moving while it is read.
+    if running && button.hovered() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    let playing = app.now_playing().is_some();
+    egui::Popup::menu(&button)
+        .frame(super::widgets::menu_frame(&palette))
+        .show(|ui| {
+            ui.set_min_width(180.0);
+            for minutes in SleepChoice::MINUTES {
+                let label =
+                    crate::i18n::ngettext(locale, "{count} minute", "{count} minutes", minutes)
+                        .replace("{count}", &minutes.to_string());
+                if super::widgets::menu_item(ui, &palette, None, &label) {
+                    app.actions
+                        .push(Action::SetSleepTimer(SleepChoice::Minutes(minutes)));
+                }
+            }
+            if super::widgets::menu_item_enabled(
+                ui,
+                &palette,
+                None,
+                &gettext(locale, "End of song"),
+                playing,
+            ) {
+                app.actions
+                    .push(Action::SetSleepTimer(SleepChoice::EndOfSong));
+            }
+            if running {
+                super::widgets::menu_separator(ui, &palette);
+                if super::widgets::menu_item(ui, &palette, None, &gettext(locale, "Turn off timer"))
+                {
+                    app.actions.push(Action::SetSleepTimer(SleepChoice::Off));
+                }
+            }
+        });
 }
 
 #[cfg(test)]

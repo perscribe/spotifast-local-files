@@ -301,6 +301,12 @@ Spotify does; click again for the length. Spotifast remembers the choice.
 Clicking the playing song's title or cover opens its album with the song
 selected and scrolled into view.
 
+The moon button in the player bar is a sleep timer: choose 15, 30, 45 or 60
+minutes, or **End of song**, and the music pauses then, whichever player is
+playing. While a timer runs the button is lit and its tooltip shows the time
+left; **Turn off timer** cancels it. The timer is forgotten when Spotifast
+quits. In a narrow window the button gives way before any other.
+
 The default local output smooths volume and mute changes over 30 ms. Explicit
 track changes and play/pause/stop use nominal 50 ms fades. Stopping can shorten
 the fade to the queued audio. Natural track transitions remain gapless.

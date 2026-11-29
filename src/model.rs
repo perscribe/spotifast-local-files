@@ -1129,6 +1129,21 @@ pub struct Toast {
     pub created: Instant,
 }
 
+/// A choice in the player bar's sleep timer menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepChoice {
+    /// Pause after this many minutes.
+    Minutes(u32),
+    /// Pause when the playing song ends.
+    EndOfSong,
+    Off,
+}
+
+impl SleepChoice {
+    /// The menu's timed choices, in minutes.
+    pub const MINUTES: [u32; 4] = [15, 30, 45, 60];
+}
+
 /// Actions emitted while drawing and applied afterward to avoid borrow conflicts.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -1458,6 +1473,8 @@ pub enum Action {
     /// A click on the player bar's right time: the song's length or what is
     /// left of it.
     ToggleRemainingTime,
+    /// Start, change or turn off the sleep timer.
+    SetSleepTimer(SleepChoice),
     /// Set the visualizer mode directly.
     SetVisualiser(crate::settings::VisMode),
     /// Open or close the playlist window under the mini player.

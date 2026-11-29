@@ -228,6 +228,26 @@ pub struct NowPlaying {
     pub resuming: bool,
 }
 
+/// When the sleep timer stops the music. It pauses through the same action
+/// as the Pause button, so it works whichever player is playing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SleepTimer {
+    /// Pause at this moment.
+    At(Instant),
+    /// Pause as the song `uri` ends. `ending` records that it was last seen
+    /// in its final seconds, so the next song taking over means it played
+    /// out; a song skipped by hand passes the timer on to the next one.
+    EndOfSong { uri: String, ending: bool },
+}
+
+/// How close to its end a song counts as playing out, for the end of song
+/// sleep timer, and how early before the end it pauses, so the next song
+/// does not start.
+const SLEEP_ENDING: Duration = Duration::from_secs(5);
+const SLEEP_EARLY: Duration = Duration::from_millis(250);
+/// How often the end of song timer looks at the playing song.
+const SLEEP_CHECK: Duration = Duration::from_secs(1);
+
 /// What Soloist's state does to the window: see `App::soloist_view`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoloistView {
@@ -909,6 +929,8 @@ pub struct App {
     /// The song a link opened its album for, as the link named it and as
     /// Spotify plays it, until that page's list has picked its row.
     linked_song: Option<(Page, [String; 2])>,
+    /// When the sleep timer pauses playback; kept only while the app runs.
+    pub sleep_timer: Option<SleepTimer>,
     prerelease_request: Option<u64>,
     prerelease_serial: u64,
     /// The songs behind the links last copied from a track table, so a
@@ -1533,6 +1555,7 @@ impl App {
             editable_by_grant: std::collections::BTreeSet::new(),
             pending_link: None,
             linked_song: None,
+            sleep_timer: None,
             prerelease_request: None,
             prerelease_serial: 0,
             copied_songs: Vec::new(),
@@ -4776,6 +4799,11 @@ impl App {
         }
         self.sync_skin(ctx);
         self.retry_lyrics_when_due(Instant::now());
+        // A hidden window runs this pass too, so the timer pauses the music
+        // it plays in the background.
+        if let Some(wait) = self.check_sleep_timer(Instant::now()) {
+            ctx.request_repaint_after(wait);
+        }
         if let Some(at) = self.lyrics_retry_at {
             ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
         }
@@ -10177,6 +10205,77 @@ impl App {
         self.evict_stale_pages();
     }
 
+    /// Starts, changes or turns off the sleep timer, counting from `now`.
+    /// End of song needs a song to wait for.
+    fn set_sleep_timer(&mut self, choice: SleepChoice, now: Instant) {
+        self.sleep_timer = match choice {
+            SleepChoice::Minutes(minutes) => Some(SleepTimer::At(
+                now + Duration::from_secs(u64::from(minutes) * 60),
+            )),
+            SleepChoice::EndOfSong => self.now_playing().map(|playing| SleepTimer::EndOfSong {
+                uri: playing.uri,
+                ending: false,
+            }),
+            SleepChoice::Off => None,
+        };
+    }
+
+    /// Pauses the music once the sleep timer's moment has come, at `at`,
+    /// and says how soon to look again while it runs. Music already paused
+    /// stays paused; the timer is spent either way.
+    fn check_sleep_timer(&mut self, at: Instant) -> Option<Duration> {
+        let due = match self.sleep_timer.clone()? {
+            SleepTimer::At(deadline) => match deadline.checked_duration_since(at) {
+                Some(wait) if !wait.is_zero() => return Some(wait),
+                _ => true,
+            },
+            SleepTimer::EndOfSong { uri, ending } => {
+                let Some(now) = self.now_playing() else {
+                    return Some(SLEEP_CHECK);
+                };
+                if now.uri != uri {
+                    // A song that played out hands over to the next one,
+                    // which must not play on; one skipped by hand passes
+                    // the timer on to the song chosen instead.
+                    if !ending {
+                        self.sleep_timer = Some(SleepTimer::EndOfSong {
+                            uri: now.uri,
+                            ending: false,
+                        });
+                        return Some(SLEEP_CHECK);
+                    }
+                    true
+                } else {
+                    let left = Duration::from_millis(u64::from(
+                        now.duration_ms.saturating_sub(now.position_ms),
+                    ));
+                    let known = now.duration_ms > 0;
+                    if known && now.playing && left <= SLEEP_EARLY {
+                        true
+                    } else {
+                        self.sleep_timer = Some(SleepTimer::EndOfSong {
+                            uri,
+                            ending: known && left <= SLEEP_ENDING,
+                        });
+                        let wait = if known && now.playing {
+                            (left - SLEEP_EARLY).min(SLEEP_CHECK)
+                        } else {
+                            SLEEP_CHECK
+                        };
+                        return Some(wait);
+                    }
+                }
+            }
+        };
+        if due {
+            self.sleep_timer = None;
+            if self.believed_playing() {
+                self.actions.push(Action::TogglePlay);
+            }
+        }
+        None
+    }
+
     /// Opens `page` with the playing song's row picked and scrolled into
     /// view, the way a song link opens its album: the list loads until the
     /// song turns up, and lets go if it never does. A page without a song
@@ -14701,6 +14800,7 @@ impl App {
                 self.settings.show_remaining_time = !self.settings.show_remaining_time;
                 self.settings_dirty = true;
             }
+            Action::SetSleepTimer(choice) => self.set_sleep_timer(choice, Instant::now()),
             Action::CycleVisualiser => {
                 self.settings.vis = self.settings.vis.next();
                 self.settings_dirty = true;
@@ -25149,6 +25249,7 @@ mod tests {
         crate::demo::populate(&mut app);
         let mut shown_at = None;
         let mut button_at = None;
+        let mut sleep_at = None;
         for width in (760..=1600).step_by(8) {
             let width = width as f32;
             let mut tree = None;
@@ -25194,9 +25295,23 @@ mod tests {
             } else {
                 assert!(shown_at.is_none(), "it stays once shown, gone at {width}");
             }
+            // The sleep timer sits left of Listening activity and goes first.
+            if let Some(sleep) = button("Sleep timer") {
+                sleep_at.get_or_insert(width);
+                let friends = button("Listening activity").expect("Listening activity stays");
+                assert!(sleep.y0 > 700.0, "in the player bar at {width}");
+                assert!(
+                    sleep.x1 <= friends.x0,
+                    "before Listening activity at {width}"
+                );
+                assert!(sleep.x0 - repeat.x1 >= 10.0, "clear of Repeat at {width}");
+            } else {
+                assert!(sleep_at.is_none(), "it stays once shown, gone at {width}");
+            }
         }
         assert!(button_at.is_some_and(|width| width > 760.0 && width <= 840.0));
         assert!(shown_at.is_some_and(|width| Some(width) > button_at && width <= 920.0));
+        assert!(sleep_at.is_some_and(|width| Some(width) > shown_at && width <= 1000.0));
         app.backend.shutdown();
     }
 
@@ -36650,6 +36765,142 @@ mod tests {
                 .iter()
                 .any(|toast| toast.message.starts_with("Gone: "))
         );
+    }
+
+    /// An app playing `uri` on this computer, `position_ms` into a song of
+    /// `duration_ms`, held still so the tests choose the time.
+    fn sleepy_app(uri: &str, position_ms: u32, duration_ms: u32) -> App {
+        let mut app = headless_app();
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: uri.into(),
+            duration_ms,
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.local.position_ms = position_ms;
+        app.local.position_at = None;
+        app
+    }
+
+    fn pauses(app: &App) -> usize {
+        app.actions
+            .iter()
+            .filter(|action| matches!(action, Action::TogglePlay))
+            .count()
+    }
+
+    /// A timed sleep timer pauses once its minutes are up, through the
+    /// Pause button's action, and is spent; before then it only waits.
+    #[test]
+    fn the_sleep_timer_pauses_when_its_time_is_up() {
+        let mut app = sleepy_app("spotify:track:a", 0, 200_000);
+        let start = Instant::now();
+        app.set_sleep_timer(SleepChoice::Minutes(15), start);
+        assert_eq!(
+            app.sleep_timer,
+            Some(SleepTimer::At(start + Duration::from_secs(900)))
+        );
+
+        let wait = app.check_sleep_timer(start + Duration::from_secs(14 * 60));
+        assert_eq!(wait, Some(Duration::from_secs(60)));
+        assert_eq!(pauses(&app), 0);
+
+        assert_eq!(
+            app.check_sleep_timer(start + Duration::from_secs(900)),
+            None
+        );
+        assert_eq!(pauses(&app), 1);
+        assert_eq!(app.sleep_timer, None);
+        assert_eq!(
+            app.check_sleep_timer(start + Duration::from_secs(901)),
+            None
+        );
+        assert_eq!(pauses(&app), 1, "a spent timer pauses once");
+    }
+
+    /// Music already paused stays paused: the timer must not start it.
+    #[test]
+    fn the_sleep_timer_leaves_paused_music_paused() {
+        let mut app = sleepy_app("spotify:track:a", 0, 200_000);
+        app.local.playback = Playback::Paused;
+        let start = Instant::now();
+        app.set_sleep_timer(SleepChoice::Minutes(30), start);
+        app.check_sleep_timer(start + Duration::from_secs(30 * 60));
+        assert_eq!(pauses(&app), 0);
+        assert_eq!(app.sleep_timer, None);
+    }
+
+    /// Turning the timer off, or choosing another time, replaces it.
+    #[test]
+    fn the_sleep_timer_can_be_changed_and_turned_off() {
+        let mut app = sleepy_app("spotify:track:a", 0, 200_000);
+        let ctx = egui::Context::default();
+        app.actions
+            .push(Action::SetSleepTimer(SleepChoice::Minutes(60)));
+        app.apply_actions(&ctx);
+        assert!(matches!(app.sleep_timer, Some(SleepTimer::At(_))));
+        app.actions.push(Action::SetSleepTimer(SleepChoice::Off));
+        app.apply_actions(&ctx);
+        assert_eq!(app.sleep_timer, None);
+        let start = Instant::now();
+        app.set_sleep_timer(SleepChoice::Minutes(15), start);
+        app.set_sleep_timer(SleepChoice::Minutes(45), start);
+        assert_eq!(
+            app.sleep_timer,
+            Some(SleepTimer::At(start + Duration::from_secs(2700)))
+        );
+    }
+
+    /// End of song pauses just before the playing song ends, and a song
+    /// skipped by hand passes the timer to the next one instead.
+    #[test]
+    fn the_end_of_song_timer_pauses_as_the_song_ends() {
+        let mut app = sleepy_app("spotify:track:a", 10_000, 200_000);
+        let at = Instant::now();
+        app.set_sleep_timer(SleepChoice::EndOfSong, at);
+        assert_eq!(app.check_sleep_timer(at), Some(SLEEP_CHECK));
+        assert_eq!(pauses(&app), 0);
+
+        // #when the song is skipped by hand, the next one is waited for
+        app.local.track.as_mut().unwrap().uri = "spotify:track:b".into();
+        assert_eq!(app.check_sleep_timer(at), Some(SLEEP_CHECK));
+        assert_eq!(
+            app.sleep_timer,
+            Some(SleepTimer::EndOfSong {
+                uri: "spotify:track:b".into(),
+                ending: false
+            })
+        );
+
+        // #when it nears its end, the check comes in time to pause first
+        app.local.position_ms = 199_500;
+        assert_eq!(app.check_sleep_timer(at), Some(Duration::from_millis(250)));
+        assert_eq!(pauses(&app), 0);
+        app.local.position_ms = 199_800;
+        assert_eq!(app.check_sleep_timer(at), None);
+        assert_eq!(pauses(&app), 1);
+        assert_eq!(app.sleep_timer, None);
+    }
+
+    /// A song that plays out and hands over to the next before the check
+    /// sees its last moment still stops: the next song is paused.
+    #[test]
+    fn the_end_of_song_timer_stops_the_song_after_one_that_played_out() {
+        let mut app = sleepy_app("spotify:track:a", 197_000, 200_000);
+        let at = Instant::now();
+        app.set_sleep_timer(SleepChoice::EndOfSong, at);
+        app.check_sleep_timer(at);
+        assert_eq!(
+            app.sleep_timer,
+            Some(SleepTimer::EndOfSong {
+                uri: "spotify:track:a".into(),
+                ending: true
+            })
+        );
+        app.local.track.as_mut().unwrap().uri = "spotify:track:b".into();
+        app.local.position_ms = 300;
+        assert_eq!(app.check_sleep_timer(at), None);
+        assert_eq!(pauses(&app), 1);
     }
 
     /// The player bar's title and the queue's Playing from link open their
