@@ -13696,4 +13696,143 @@ mod tests {
         );
         app.backend.shutdown();
     }
+
+    /// The texts a frame draws, with where, and its screen-reader tree.
+    fn drawn_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, egui::Rect)>, egui::accesskit::TreeUpdate) {
+        fn texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push((
+                    text.galley.job.text.clone(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| texts(shape, out));
+                }
+                _ => {}
+            }
+        }
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        );
+        output.textures_delta.clear();
+        let mut drawn = Vec::new();
+        output
+            .shapes
+            .iter()
+            .filter(|shape| shape.clip_rect.is_positive())
+            .for_each(|shape| texts(&shape.shape, &mut drawn));
+        (
+            drawn,
+            output
+                .platform_output
+                .accesskit_update
+                .expect("screen-reader tree"),
+        )
+    }
+
+    /// Scrolled past its table's header, a playlist keeps a copy of the
+    /// header pinned at the top with its title and Play, in both themes and
+    /// at a narrow width, and the pinned headings still sort.
+    #[test]
+    fn a_scrolled_playlist_pins_its_table_header() {
+        for size in [egui::vec2(1280.0, 800.0), egui::vec2(760.0, 560.0)] {
+            for light in [false, true] {
+                let (ctx, mut app) = accessible_app("pinned-header");
+                if light {
+                    app.settings.theme = crate::settings::ThemeChoice::Light;
+                    app.actions.push(Action::SettingsChanged);
+                }
+                let page = Page::Playlist("pl1".into());
+                app.open(page.clone());
+                let name = app.playlist_pages["pl1"]
+                    .playlist
+                    .get()
+                    .unwrap()
+                    .name
+                    .clone();
+                let headings = |drawn: &[(String, egui::Rect)]| {
+                    drawn.iter().filter(|(text, _)| text == "TITLE").count()
+                };
+                let mut drawn = Vec::new();
+                for _ in 0..2 {
+                    drawn = drawn_frame(&ctx, &mut app, size, vec![]).0;
+                }
+                assert_eq!(headings(&drawn), 1, "nothing is pinned at the top");
+                app.restore_scroll = Some((page.encode(), 1500.0));
+                let mut tree = None;
+                for _ in 0..3 {
+                    let (frame, frame_tree) = drawn_frame(&ctx, &mut app, size, vec![]);
+                    drawn = frame;
+                    tree = Some(frame_tree);
+                }
+                let pinned: Vec<_> = drawn
+                    .iter()
+                    .filter(|(text, rect)| text == "TITLE" && rect.top() > 0.0)
+                    .collect();
+                assert!(
+                    !pinned.is_empty(),
+                    "{size:?} light={light}: the pinned headings are drawn"
+                );
+                let heading_top = pinned[0].1.top();
+                assert!(
+                    drawn
+                        .iter()
+                        .any(|(text, rect)| *text == name && rect.bottom() <= heading_top),
+                    "{size:?} light={light}: the title sits above the headings: {:?}",
+                    drawn
+                        .iter()
+                        .filter(|(_, rect)| rect.top() > 0.0 && rect.top() < heading_top + 4.0)
+                        .collect::<Vec<_>>()
+                );
+                let tree = tree.unwrap();
+                let play = tree.nodes.iter().any(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button
+                        && matches!(node.label(), Some("Play" | "Pause"))
+                        && node
+                            .bounds()
+                            .is_some_and(|bounds| bounds.y1 as f32 <= heading_top)
+                });
+                assert!(play, "{size:?} light={light}: a compact Play is pinned");
+                let sort = tree
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| node.label() == Some("Sort by TITLE"))
+                    .max_by(|a, b| {
+                        let top = |node: &egui::accesskit::Node| {
+                            node.bounds().map_or(f64::MIN, |bounds| bounds.y0)
+                        };
+                        top(&a.1).total_cmp(&top(&b.1))
+                    })
+                    .expect("a pinned heading")
+                    .0;
+                let _ = drawn_frame(
+                    &ctx,
+                    &mut app,
+                    size,
+                    vec![accessible_action(
+                        sort,
+                        egui::accesskit::Action::Click,
+                        None,
+                    )],
+                );
+                assert!(
+                    app.table_sorts
+                        .get(&page)
+                        .is_some_and(|sort| sort.column == crate::model::SortColumn::Title),
+                    "{size:?} light={light}: the pinned heading sorts"
+                );
+                app.backend.shutdown();
+            }
+        }
+    }
 }
