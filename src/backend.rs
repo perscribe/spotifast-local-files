@@ -273,6 +273,13 @@ pub enum ApiRequest {
         uris: Vec<String>,
         snapshot_id: Option<String>,
     },
+    /// Undo of a removal: each run of songs goes back at its position, one
+    /// run after another, as one change.
+    RestoreToPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+        runs: Vec<(u32, Vec<String>)>,
+    },
     ReorderPlaylist {
         playlist_id: String,
         range_start: u32,
@@ -1485,6 +1492,7 @@ impl Backend {
         if matches!(
             request,
             ApiRequest::AddToPlaylist { .. }
+                | ApiRequest::RestoreToPlaylist { .. }
                 | ApiRequest::CheckPlaylistDuplicates { .. }
                 | ApiRequest::UpdatePlaylist { .. }
         ) {
@@ -5558,6 +5566,7 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         }
         ApiRequest::AddToPlaylist { playlist_id, .. }
         | ApiRequest::RemoveFromPlaylist { playlist_id, .. }
+        | ApiRequest::RestoreToPlaylist { playlist_id, .. }
         | ApiRequest::ReorderPlaylist { playlist_id, .. } => {
             Operation::PlaylistMutation(api.playlist_access(playlist_id))
         }
@@ -5882,6 +5891,55 @@ async fn handle(
     background_session: &tokio::sync::Semaphore,
     request: ApiRequest,
 ) -> (ApiResponse, Vec<ApiSource>) {
+    if let ApiRequest::RestoreToPlaylist {
+        playlist_id,
+        playlist_name,
+        runs,
+    } = request
+    {
+        // A run's position counts the runs restored before it, so each one
+        // waits for the one before. Local files take the session's path
+        // like any other addition.
+        let mut answer = (
+            ApiResponse::PlaylistItemsChanged {
+                id: playlist_id.clone(),
+                message: String::new(),
+                result: Ok(None),
+            },
+            Vec::new(),
+        );
+        for (position, uris) in runs {
+            let (response, expired) = Box::pin(handle(
+                api,
+                made_for_you,
+                new_releases,
+                connect,
+                engine,
+                background_session,
+                ApiRequest::AddToPlaylist {
+                    playlist_id: playlist_id.clone(),
+                    playlist_name: playlist_name.clone(),
+                    uris,
+                    position: Some(position),
+                },
+            ))
+            .await;
+            answer.1.extend(expired);
+            let ApiResponse::PlaylistItemsChanged { result, .. } = response else {
+                return (response, answer.1);
+            };
+            let failed = result.is_err();
+            answer.0 = ApiResponse::PlaylistItemsChanged {
+                id: playlist_id.clone(),
+                message: String::new(),
+                result,
+            };
+            if failed {
+                break;
+            }
+        }
+        return answer;
+    }
     if let ApiRequest::MadeForYou { generation, force } = request {
         let shelves = match engine
             .filter(|engine| same_account(&engine.session().username(), api.account().as_ref()))
@@ -6242,6 +6300,12 @@ async fn handle(
             )),
             id: playlist_id,
             message: "Removed from playlist".to_string(),
+        },
+        // Answered at the top of `handle`, one addition at a time.
+        ApiRequest::RestoreToPlaylist { playlist_id, .. } => ApiResponse::PlaylistItemsChanged {
+            id: playlist_id,
+            message: String::new(),
+            result: Err(ApiError::Network("The songs could not be put back.".into())),
         },
         ApiRequest::ReorderPlaylist {
             playlist_id,

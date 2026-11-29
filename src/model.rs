@@ -890,6 +890,9 @@ pub struct PlaylistPage {
     /// When to read the metadata again while Spotify still reports the
     /// pre-write snapshot.
     pub snapshot_recheck_at: Option<Instant>,
+    /// The latest removal while no other change has followed it; Undo is
+    /// offered once Spotify has made it.
+    pub removal_undo: Option<RemovalUndo>,
 }
 
 /// A contiguous playlist prefix on disk, valid for exactly one snapshot.
@@ -1124,9 +1127,43 @@ pub enum ToastKind {
 
 #[derive(Clone, Debug)]
 pub struct Toast {
+    /// Names this toast for its button, which may outlive its index.
+    pub id: u64,
     pub message: String,
     pub kind: ToastKind,
     pub created: Instant,
+    /// A small button in the toast, such as Undo.
+    pub action: Option<ToastAction>,
+}
+
+impl Toast {
+    pub const LIFETIME: std::time::Duration = std::time::Duration::from_millis(3200);
+    /// A toast with a button stays long enough to reach for it.
+    pub const ACTION_LIFETIME: std::time::Duration = std::time::Duration::from_millis(8000);
+
+    pub fn lifetime(&self) -> std::time::Duration {
+        if self.action.is_some() {
+            Self::ACTION_LIFETIME
+        } else {
+            Self::LIFETIME
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToastAction {
+    pub label: String,
+    pub action: Action,
+}
+
+/// The rows the latest removal from a playlist took, so that Undo can put
+/// each one back where it was.
+#[derive(Clone, Debug)]
+pub struct RemovalUndo {
+    pub serial: u64,
+    /// Each removed row and its position before the removal, in ascending
+    /// order of position.
+    pub rows: Vec<(u32, PlayableItem)>,
 }
 
 /// Actions emitted while drawing and applied afterward to avoid borrow conflicts.
@@ -1260,6 +1297,14 @@ pub enum Action {
         /// holds more than once loses only the picked copies.
         positions: Vec<u32>,
     },
+    /// Puts back the rows of a playlist's latest removal, see
+    /// [`RemovalUndo`].
+    UndoPlaylistRemoval {
+        playlist_id: String,
+        serial: u64,
+    },
+    /// The button of a toast was pressed: its action runs and it closes.
+    ToastAction(u64),
     MoveInPlaylist {
         playlist_id: String,
         from: u32,
