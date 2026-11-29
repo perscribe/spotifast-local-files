@@ -53,6 +53,8 @@ struct Playing {
     files: LocalDecoder,
     soloist: Client,
     context: Option<Context>,
+    /// The context's name, for the other Spotify apps' "Playing from".
+    context_name: Option<String>,
     device: Device,
     shuffle: bool,
     playing: bool,
@@ -275,6 +277,7 @@ impl Controller {
                 uri: uri.clone(),
                 kind: "playlist".into(),
             }),
+            context_name: request.context_name.clone(),
             device,
             shuffle,
             playing: true,
@@ -551,12 +554,13 @@ impl Playing {
                 .await?;
             self.options_sent = Instant::now();
             let requested_at = Instant::now();
-            self.held = self.play_run(&uri).await;
-            if self.held.is_empty() {
+            let handed = self.play_run(&uri).await;
+            if handed.is_none() {
                 self.soloist
                     .control(json!({"command":"play", "uri":uri}))
                     .await?;
             }
+            self.held = handed.unwrap_or_default();
             // Seek only after the requested item has replaced the old one.
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -783,33 +787,31 @@ impl Playing {
 
     /// Plays `uri` on Soloist followed by the songs ahead, as one list over
     /// this account's playback session, and returns what Soloist now holds
-    /// after it. Without the session, or when Spotify refuses, nothing is
-    /// held and the caller plays the song alone.
-    async fn play_run(&self, uri: &str) -> Vec<String> {
+    /// after it. `None` when nothing was sent: without the session, when
+    /// Spotify refuses, or for a lone song from no listed context. The caller
+    /// then plays the song alone over Soloist's local commands.
+    ///
+    /// The list names the context the queue was started from, so the phone
+    /// shows "Playing from" the playlist instead of "Play queue". Soloist
+    /// still gets the explicit songs, never the whole context: it must not
+    /// carry on into a local file it cannot play. A lone song before a local
+    /// file goes the same way, as a one-song list, when there is a context.
+    async fn play_run(&self, uri: &str) -> Option<Vec<String>> {
         let after = self.run_ahead();
         let (Some(session), Some(device)) = (&self.session, self.device.id.as_deref()) else {
-            return Vec::new();
+            return None;
         };
-        if after.is_empty() {
-            return Vec::new();
-        }
-        let uris = std::iter::once(uri.to_owned())
-            .chain(after.iter().cloned())
-            .collect();
-        let Some(body) = crate::sonos::command_body(
-            RemoteAction::Play,
-            Some(&PlayRequest::tracks(uris)),
-            0,
-            false,
-            "",
-        ) else {
-            return Vec::new();
-        };
+        let body = run_command(
+            uri,
+            &after,
+            self.context.as_ref().map(|context| context.uri.as_str()),
+            self.context_name.as_deref(),
+        )?;
         match crate::sonos::command(session, device, &body).await {
-            Ok(()) => after,
+            Ok(()) => Some(after),
             Err(error) => {
                 log::debug!("Soloist could not take the songs ahead as a list: {error}");
-                Vec::new()
+                None
             }
         }
     }
@@ -1049,6 +1051,36 @@ fn upcoming_run<'a>(upcoming: impl Iterator<Item = &'a str>) -> Vec<String> {
         .take(RUN_AHEAD)
         .map(str::to_owned)
         .collect()
+}
+
+/// The Connect play that hands Soloist `uri` and the songs `after` it, or
+/// `None` when the song should be played alone. A listed context labels the
+/// list (see `crate::sonos::play_in_context`), even for a lone song; without
+/// one, a lone song is played alone and a list is anonymous, as before.
+fn run_command(
+    uri: &str,
+    after: &[String],
+    context: Option<&str>,
+    name: Option<&str>,
+) -> Option<serde_json::Value> {
+    let uris: Vec<String> = std::iter::once(uri.to_owned())
+        .chain(after.iter().cloned())
+        .collect();
+    if let Some(body) =
+        context.and_then(|context| crate::sonos::play_in_context(&uris, context, name))
+    {
+        return Some(body);
+    }
+    if after.is_empty() {
+        return None;
+    }
+    crate::sonos::command_body(
+        RemoteAction::Play,
+        Some(&PlayRequest::tracks(uris)),
+        0,
+        false,
+        "",
+    )
 }
 
 /// How many held songs Soloist passed to reach `uri`, less one, when the
@@ -1585,6 +1617,8 @@ mod tests {
         uri: String,
         shuffle: bool,
         repeat: &'static str,
+        /// The context Soloist reports playing from, if any.
+        context: Option<&'static str>,
     }
 
     async fn fake_soloist(
@@ -1608,6 +1642,7 @@ mod tests {
                         "get_state" => json!({"type":"playback_state", "is_active":true,
                             "status":"playing", "volume":50, "position":{"position_ms":0},
                             "options":{"shuffle":state.shuffle, "repeat":state.repeat},
+                            "context":{"uri":state.context.unwrap_or_default(), "entity_type":"playlist"},
                             "item":{"entity_type":"track", "uri":state.uri,
                                 "decorations":{"playback":{"duration_ms":180000}}}}),
                         "get_queue" => json!({"type":"queue_changed", "upcoming":[]}),
@@ -1784,6 +1819,156 @@ mod tests {
 
         controller.reserve();
         controller.stop().await;
+        server.abort();
+    }
+
+    /// The list handed to Soloist names the playlist, so the phone shows
+    /// "Playing from" it, yet holds only the songs before the next local file.
+    /// A lone song before a local file is a one-song list from the playlist;
+    /// with no listed context, the old anonymous list or lone play stands.
+    #[test]
+    fn the_list_handed_to_soloist_names_its_playlist_but_not_its_local_files() {
+        let after = upcoming_run(
+            [
+                "spotify:track:b",
+                "spotify:track:c",
+                "spotify:local:x",
+                "spotify:track:d",
+            ]
+            .into_iter(),
+        );
+        let body = run_command(
+            "spotify:track:a",
+            &after,
+            Some("spotify:playlist:mixed"),
+            Some("Mixed"),
+        )
+        .unwrap();
+        let context = &body["command"]["context"];
+        assert_eq!(context["uri"], "spotify:playlist:mixed");
+        assert_eq!(context["url"], "context://spotify:playlist:mixed");
+        assert_eq!(context["metadata"]["context_description"], "Mixed");
+        assert_eq!(
+            context["pages"][0]["tracks"],
+            json!([{"uri": "spotify:track:a"}, {"uri": "spotify:track:b"}, {"uri": "spotify:track:c"}])
+        );
+        assert_eq!(
+            body["command"]["options"]["skip_to"],
+            json!({"track_uri": "spotify:track:a"})
+        );
+
+        let lone =
+            run_command("spotify:track:a", &[], Some("spotify:playlist:mixed"), None).unwrap();
+        assert_eq!(lone["command"]["context"]["uri"], "spotify:playlist:mixed");
+        assert_eq!(
+            lone["command"]["context"]["pages"][0]["tracks"],
+            json!([{"uri": "spotify:track:a"}])
+        );
+
+        // No context, or one Spotify's apps cannot show: unchanged.
+        for context in [
+            None,
+            Some("spotify:local:x"),
+            Some("spotify:track:a"),
+            Some(crate::local_library::URI),
+        ] {
+            assert!(run_command("spotify:track:a", &[], context, None).is_none());
+            let list = run_command("spotify:track:a", &after, context, Some("Mixed")).unwrap();
+            assert_eq!(list["command"]["context"]["uri"], "");
+            assert_eq!(list["command"]["context"]["metadata"], json!({}));
+            assert_eq!(
+                list["command"]["context"]["pages"][0]["tracks"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+        }
+    }
+
+    /// Soloist now reports the playlist it was handed as its context. That is
+    /// still this mixed queue: it follows the songs, stays running, and its own
+    /// state keeps naming the playlist for the queue's "Playing from".
+    #[tokio::test]
+    async fn soloist_reporting_the_playlist_context_is_still_the_mixed_queue() {
+        let fake = Arc::new(std::sync::Mutex::new(FakeSoloist {
+            uri: "spotify:track:initial".into(),
+            repeat: "off",
+            context: Some("spotify:playlist:mixed"),
+            ..Default::default()
+        }));
+        let (port, server) = fake_soloist(Arc::clone(&fake)).await;
+        let soloist = Client::default();
+        soloist.listening(Some(port));
+        soloist.bind(Some(Device {
+            id: Some("test".into()),
+            ..Default::default()
+        }));
+        let config = crate::app::engine_config(
+            &crate::paths::AppDirs {
+                config: "test".into(),
+                state: "test".into(),
+                cache: "test".into(),
+            },
+            &crate::settings::Settings::default(),
+            crate::settings::ProxyConfig::Off,
+            crate::vis::AudioTap::new(),
+            crate::eq::shared(),
+        );
+        let controller = Controller::default();
+        let (_cancel, receiver) = watch::channel(0);
+        let songs = ["a", "b", "c"].map(|id| format!("spotify:track:{id}"));
+        let request = PlayRequest {
+            context_name: Some("Mixed".into()),
+            ..PlayRequest::context("spotify:playlist:mixed")
+        };
+        controller
+            .start(Start {
+                items: songs.iter().map(|uri| item_from_uri(uri)).collect(),
+                request: &request,
+                shuffle: false,
+                config: &config,
+                soloist: soloist.clone(),
+                cancelled: receiver.clone(),
+                notify: Arc::new(|_| {}),
+                ticket: controller.reserve(),
+                session: None,
+            })
+            .await
+            .unwrap();
+        {
+            let mut guard = controller.0.lock().await;
+            let playing = guard.as_mut().unwrap();
+            assert_eq!(playing.context_name.as_deref(), Some("Mixed"));
+            playing.held = playing.run_ahead();
+            playing.sync_hold().await.unwrap();
+        }
+        wait_until(&controller, |playing| playing.confirmed).await;
+        assert_eq!(
+            soloist.playback().await.unwrap().context.unwrap().uri,
+            "spotify:playlist:mixed"
+        );
+
+        // The phone skips ahead within the playlist Soloist reports.
+        fake.lock().unwrap().uri = songs[1].clone();
+        wait_until(&controller, |playing| {
+            playing.queue.current().uri() == songs[1]
+        })
+        .await;
+        let Some(ApiResponse::PlaybackState {
+            result: Ok(Some(state)),
+            ..
+        }) = controller
+            .dispatch(&ApiRequest::PlaybackState { seq: 1 })
+            .await
+        else {
+            panic!("the mixed queue stopped answering");
+        };
+        assert_eq!(state.context.unwrap().uri, "spotify:playlist:mixed");
+        assert_eq!(state.item.unwrap().uri(), songs[1]);
+
+        controller.reserve();
+        assert!(controller.stop().await, "the mixed queue was still running");
         server.abort();
     }
 

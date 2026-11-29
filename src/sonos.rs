@@ -256,6 +256,61 @@ fn play_command(request: &PlayRequest) -> Value {
     })
 }
 
+/// The canonical form of `uri` when it names a context Spotify's apps show
+/// as "Playing from": a playlist, album, artist or Liked Songs. A song, an
+/// episode, a local file or anything else is not one.
+pub fn listed_context(uri: &str) -> Option<String> {
+    let uri = crate::link::canonical_context_uri(uri);
+    let id = |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric());
+    let listed = match uri.split(':').collect::<Vec<_>>().as_slice() {
+        ["spotify", "playlist" | "album" | "artist", key] => id(key),
+        ["spotify", "collection"] => true,
+        ["spotify", "user", user, "collection"] => !user.is_empty(),
+        _ => false,
+    };
+    listed.then_some(uri)
+}
+
+/// Plays exactly `uris`, from the first, while naming the context they came
+/// from, as Spotify's own apps start a filtered or sorted playlist. The phone
+/// then shows "Playing from" that playlist rather than "Play queue".
+///
+/// The explicit page is the point: Soloist plays these songs and no others,
+/// so it never walks into a row it cannot play, such as a local file a mixed
+/// queue keeps for its own decoder. The context only labels them. `None` when
+/// `context_uri` is not a listed context (see `listed_context`) or there is
+/// no song.
+pub fn play_in_context(
+    uris: &[String],
+    context_uri: &str,
+    description: Option<&str>,
+) -> Option<Value> {
+    let first = uris.first()?;
+    let context_uri = listed_context(context_uri)?;
+    let tracks: Vec<Value> = uris.iter().map(|uri| json!({ "uri": uri })).collect();
+    let mut metadata = serde_json::Map::new();
+    if let Some(name) = description.map(str::trim).filter(|name| !name.is_empty()) {
+        metadata.insert("context_description".into(), json!(name));
+    }
+    Some(json!({
+        "command": {
+            "endpoint": "play",
+            "context": {
+                "uri": context_uri,
+                "url": format!("context://{context_uri}"),
+                "pages": [{ "tracks": tracks }],
+                "metadata": metadata,
+            },
+            "play_origin": { "feature_identifier": "spotifast" },
+            "options": {
+                "license": "on-demand",
+                "skip_to": { "track_uri": first },
+                "player_options_override": {},
+            },
+        }
+    }))
+}
+
 fn failure(error: impl std::fmt::Display) -> crate::api::client::ApiError {
     crate::api::client::ApiError::Network(error.to_string())
 }
@@ -577,6 +632,123 @@ mod tests {
         );
         assert_eq!(command["options"]["skip_to"]["track_index"], 2);
         assert_eq!(command["options"]["seek_to"], 12_345);
+    }
+
+    /// Sonos and remote control keep the exact payload for a whole playlist.
+    #[test]
+    fn a_playlist_context_payload_is_unchanged() {
+        let request =
+            PlayRequest::context("spotify:playlist:abc").starting_at_uri("spotify:track:b");
+        assert_eq!(
+            command_body(RemoteAction::Play, Some(&request), 0, false, "").unwrap(),
+            json!({"command": {
+                "endpoint": "play",
+                "context": {
+                    "uri": "spotify:playlist:abc",
+                    "url": "context://spotify:playlist:abc",
+                    "metadata": {},
+                },
+                "play_origin": {"feature_identifier": "spotifast"},
+                "options": {
+                    "license": "on-demand",
+                    "skip_to": {"track_uri": "spotify:track:b"},
+                    "player_options_override": {},
+                },
+            }})
+        );
+    }
+
+    /// An explicit list with no context keeps its anonymous page.
+    #[test]
+    fn an_explicit_list_without_a_context_is_unchanged() {
+        let request = PlayRequest::tracks(vec!["spotify:track:a".into(), "spotify:track:b".into()])
+            .starting_at_index(0);
+        assert_eq!(
+            command_body(RemoteAction::Play, Some(&request), 0, false, "").unwrap(),
+            json!({"command": {
+                "endpoint": "play",
+                "context": {
+                    "uri": "",
+                    "url": "",
+                    "pages": [{"tracks": [{"uri": "spotify:track:a"}, {"uri": "spotify:track:b"}]}],
+                    "metadata": {},
+                },
+                "play_origin": {"feature_identifier": "spotifast"},
+                "options": {
+                    "license": "on-demand",
+                    "skip_to": {"track_index": 0},
+                    "player_options_override": {},
+                },
+            }})
+        );
+    }
+
+    /// An explicit list from a playlist names it and its title, and still
+    /// carries the exact songs to play.
+    #[test]
+    fn an_explicit_list_names_the_context_it_came_from() {
+        let uris = vec![
+            "spotify:track:a".to_string(),
+            "spotify:track:b".to_string(),
+            "spotify:track:a".to_string(),
+        ];
+        assert_eq!(
+            play_in_context(&uris, "spotify:playlist:abc", Some("Road Trip")).unwrap(),
+            json!({"command": {
+                "endpoint": "play",
+                "context": {
+                    "uri": "spotify:playlist:abc",
+                    "url": "context://spotify:playlist:abc",
+                    "pages": [{"tracks": [
+                        {"uri": "spotify:track:a"}, {"uri": "spotify:track:b"}, {"uri": "spotify:track:a"}
+                    ]}],
+                    "metadata": {"context_description": "Road Trip"},
+                },
+                "play_origin": {"feature_identifier": "spotifast"},
+                "options": {
+                    "license": "on-demand",
+                    "skip_to": {"track_uri": "spotify:track:a"},
+                    "player_options_override": {},
+                },
+            }})
+        );
+        let unnamed = play_in_context(&uris[..1], "spotify:album:xyz", None).unwrap();
+        assert_eq!(unnamed["command"]["context"]["metadata"], json!({}));
+        assert_eq!(
+            unnamed["command"]["context"]["pages"][0]["tracks"],
+            json!([{"uri": "spotify:track:a"}])
+        );
+        assert!(play_in_context(&[], "spotify:playlist:abc", None).is_none());
+    }
+
+    #[test]
+    fn only_listed_contexts_label_a_list() {
+        for listed in [
+            "spotify:playlist:abc",
+            "spotify:album:abc",
+            "spotify:artist:abc",
+            "spotify:collection",
+            "spotify:user:me:collection",
+        ] {
+            assert_eq!(listed_context(listed).as_deref(), Some(listed));
+        }
+        assert_eq!(
+            listed_context("spotify:user:old:playlist:abc").as_deref(),
+            Some("spotify:playlist:abc")
+        );
+        for other in [
+            "spotify:track:abc",
+            "spotify:episode:abc",
+            "spotify:local:Artist:Album:Song:180",
+            "spotifast:local-files",
+            "spotify:station:playlist:abc",
+            "spotify:show:abc",
+            "spotify:playlist:",
+            "",
+        ] {
+            assert_eq!(listed_context(other), None, "{other}");
+            assert!(play_in_context(&["spotify:track:a".into()], other, None).is_none());
+        }
     }
 
     #[tokio::test]
