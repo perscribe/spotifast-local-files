@@ -10177,6 +10177,38 @@ impl App {
         self.evict_stale_pages();
     }
 
+    /// Opens `page` with the playing song's row picked and scrolled into
+    /// view, the way a song link opens its album: the list loads until the
+    /// song turns up, and lets go if it never does. A page without a song
+    /// list just opens.
+    fn open_at_playing_song(&mut self, page: Page) {
+        let uris = self.now_playing().filter(|now| !now.is_episode).map(|now| {
+            // A song Spotify relinked for this market is listed under the
+            // one the page asked for.
+            let listed = match self.now_playing_item() {
+                Some(PlayableItem::Track(track)) => track
+                    .linked_from
+                    .map(|original| original.uri)
+                    .filter(|uri| !uri.is_empty()),
+                _ => None,
+            };
+            let listed = listed.unwrap_or_else(|| now.uri.clone());
+            [now.uri, listed]
+        });
+        let lists_songs = matches!(
+            page,
+            Page::Album(_)
+                | Page::Playlist(_)
+                | Page::LikedSongs
+                | Page::LocalFiles
+                | Page::Radio(_)
+        );
+        self.open(page.clone());
+        if lists_songs && let Some(uris) = uris {
+            self.linked_song = Some((page, uris));
+        }
+    }
+
     /// Hands the app a Spotify link from outside, a canonical URI as
     /// [`crate::link::parse`] makes it: the window comes forward and the
     /// page opens once the account is signed in.
@@ -13143,6 +13175,7 @@ impl App {
         if matches!(
             &action,
             Action::Open(_)
+                | Action::OpenAtPlayingSong(_)
                 | Action::OpenSongRadio { .. }
                 | Action::OpenUri(_)
                 | Action::OpenLink(_)
@@ -13176,6 +13209,7 @@ impl App {
         }
         match action {
             Action::Open(page) => self.open(page),
+            Action::OpenAtPlayingSong(page) => self.open_at_playing_song(page),
             Action::OpenSongRadio { uri, track } => self.open_song_radio(&uri, &track),
             Action::PrepareTint(url) => {
                 if self.settings.accent_from_art {
@@ -36616,6 +36650,64 @@ mod tests {
                 .iter()
                 .any(|toast| toast.message.starts_with("Gone: "))
         );
+    }
+
+    /// The player bar's title and the queue's Playing from link open their
+    /// page on the playing song, under the URI the page lists it by; a page
+    /// with no song list only opens.
+    #[test]
+    fn opening_at_the_playing_song_links_its_row() {
+        use crate::api::models::{Album, LinkedTrack, Track};
+
+        // #given a song Spotify relinked for this market is playing
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let track = Track {
+            id: Some("relinked".into()),
+            uri: "spotify:track:relinked".into(),
+            album: Some(Album {
+                id: "al1".into(),
+                ..Album::default()
+            }),
+            linked_from: Some(LinkedTrack {
+                id: Some("listed".into()),
+                uri: "spotify:track:listed".into(),
+            }),
+            ..Track::default()
+        };
+        app.track_cache.insert("relinked".into(), track.clone());
+        let mut snapshot = soloist_snapshot(None, false);
+        snapshot.state.item = Some(PlayableItem::Track(track));
+        app.remote = Some(snapshot);
+        assert_eq!(
+            app.now_playing().map(|now| now.uri).as_deref(),
+            Some("spotify:track:relinked")
+        );
+
+        // #when its album is opened from the player bar
+        let album = Page::Album("al1".into());
+        app.actions.push(Action::OpenAtPlayingSong(album.clone()));
+        app.apply_actions(&ctx);
+
+        // #then the album waits to pick the song under either URI
+        assert_eq!(*app.page(), album);
+        assert_eq!(
+            app.linked_song(&album),
+            Some(&[
+                "spotify:track:relinked".to_string(),
+                "spotify:track:listed".to_string()
+            ])
+        );
+
+        // #when a page without a song list is opened the same way
+        let artist = Page::Artist("ar1".into());
+        app.actions.push(Action::OpenAtPlayingSong(artist.clone()));
+        app.apply_actions(&ctx);
+
+        // #then it opens, and no stale link is left behind
+        assert_eq!(*app.page(), artist);
+        assert!(app.linked_song(&artist).is_none());
+        assert!(app.linked_song(&album).is_none());
     }
 
     /// A link from outside waits for the account and then opens its page;

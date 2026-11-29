@@ -298,6 +298,8 @@ request fails, an error appears and the slider returns to the reported level.
 The seek slider previews on press and seeks on release.
 Click the song's length to the right of it to see the time left instead, as
 Spotify does; click again for the length. Spotifast remembers the choice.
+Clicking the playing song's title or cover opens its album with the song
+selected and scrolled into view.
 
 The default local output smooths volume and mute changes over 30 ms. Explicit
 track changes and play/pause/stop use nominal 50 ms fades. Stopping can shorten
