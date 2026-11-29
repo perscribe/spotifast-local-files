@@ -3,7 +3,7 @@
 use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, Vec2, pos2, vec2};
 
 use crate::app::{App, NowPlaying};
-use crate::i18n::gettext;
+use crate::i18n::{gettext, pgettext};
 use crate::model::{Action, DragTrack, Page};
 use crate::player::RepeatMode;
 use crate::theme::{self, Icon};
@@ -483,7 +483,8 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     let over_expand = offer_expand && ui.rect_contains_pointer(expand_rect);
     if cover_response.clicked() && !over_expand {
         if let Some(id) = &now.album_id {
-            app.actions.push(Action::Open(Page::Album(id.clone())));
+            app.actions
+                .push(Action::OpenAtPlayingSong(Page::Album(id.clone())));
         } else if let Some(id) = &now.show_id {
             app.actions.push(Action::Open(Page::Show(id.clone())));
         }
@@ -531,8 +532,10 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     let title_response = theme::link(&mut text_ui, &now.title, theme::medium(14.0), palette.text)
         .interact(drag_sense);
     if title_response.clicked() {
+        // The album opens on the song, picked and scrolled to.
         if let Some(id) = &now.album_id {
-            app.actions.push(Action::Open(Page::Album(id.clone())));
+            app.actions
+                .push(Action::OpenAtPlayingSong(Page::Album(id.clone())));
         } else if let Some(id) = &now.show_id {
             app.actions.push(Action::Open(Page::Show(id.clone())));
         }
@@ -702,6 +705,46 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     }
 }
 
+/// The keys `src/ui/keys.rs` binds to the bar's controls, named in their
+/// tooltips the way the sidebar's names Ctrl+B. Letters and arrows stay as
+/// the keyboard prints them.
+const SHUFFLE_KEY: &str = "S";
+const PREVIOUS_KEY: &str = super::keys::platform_shortcut("Ctrl+\u{2190}", "Cmd+\u{2190}");
+const NEXT_KEY: &str = super::keys::platform_shortcut("Ctrl+\u{2192}", "Cmd+\u{2192}");
+const REPEAT_KEY: &str = "R";
+const MUTE_KEY: &str = "M";
+const QUEUE_KEY: &str = "Q";
+const LYRICS_KEY: &str = "L";
+
+/// A control's tooltip followed by the key that does the same. The name is
+/// translated on its own, so existing translations keep working.
+fn with_key(label: &str, key: &str) -> String {
+    format!("{label} ({key})")
+}
+
+/// Screen readers keep hearing the control's plain name: the key is only
+/// for the tooltip.
+fn name_only(response: &egui::Response, label: &str) {
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
+    });
+}
+
+/// An icon button whose tooltip names its key.
+fn keyed_icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: f32,
+    color: Color32,
+    hover: Color32,
+    label: &str,
+    key: &str,
+) -> egui::Response {
+    let response = theme::icon_button(ui, icon, size, color, hover, &with_key(label, key));
+    name_only(&response, label);
+    response
+}
+
 /// The transport's button widths: icon buttons occupy icon size + 12; the
 /// disc is 36.
 const TRANSPORT_WIDTHS: [f32; 5] = [29.0, 30.0, 36.0, 30.0, 29.0];
@@ -762,7 +805,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         } else {
             palette.text
         },
-        &gettext(app.locale, "Shuffle"),
+        &with_key(&gettext(app.locale, "Shuffle"), SHUFFLE_KEY),
     );
     shuffle_button.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -777,13 +820,14 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     }
 
     let mut cell = centered(ui, slot(widths[1]));
-    if theme::icon_button(
+    if keyed_icon_button(
         &mut cell,
         Icon::SkipBackFilled,
         18.0,
         dim,
         palette.text,
         &gettext(app.locale, "Previous"),
+        PREVIOUS_KEY,
     )
     .clicked()
     {
@@ -812,33 +856,35 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
             palette.text
         };
         let mut cell = centered(ui, disc);
-        if theme::circle_button(
+        let label = if playing {
+            gettext(app.locale, "Pause")
+        } else {
+            gettext(app.locale, "Play")
+        };
+        let disc_button = theme::circle_button(
             &mut cell,
             icon,
             36.0,
             palette.text,
             hover,
             palette.window,
-            &if playing {
-                gettext(app.locale, "Pause")
-            } else {
-                gettext(app.locale, "Play")
-            },
-        )
-        .clicked()
-        {
+            &with_key(&label, &pgettext(app.locale, "key", "Space")),
+        );
+        name_only(&disc_button, &label);
+        if disc_button.clicked() {
             app.actions.push(Action::TogglePlay);
         }
     }
 
     let mut cell = centered(ui, slot(widths[3]));
-    if theme::icon_button(
+    if keyed_icon_button(
         &mut cell,
         Icon::SkipForwardFilled,
         18.0,
         dim,
         palette.text,
         &gettext(app.locale, "Next"),
+        NEXT_KEY,
     )
     .clicked()
     {
@@ -859,7 +905,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         ),
     };
     let mut cell = centered(ui, slot(widths[4]));
-    if theme::icon_button(
+    if keyed_icon_button(
         &mut cell,
         repeat_icon,
         17.0,
@@ -870,6 +916,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
             palette.accent_hover
         },
         &tooltip,
+        REPEAT_KEY,
     )
     .clicked()
     {
@@ -931,13 +978,45 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         }
         SliderEvent::None => {}
     }
-    ui.painter().text(
+    // The song's length, or what is left of it: a click switches between
+    // them, as Spotify's does, and the choice is remembered.
+    let remaining = app.settings.show_remaining_time && duration > 0;
+    let total_text = right_time(shown_position, duration, remaining);
+    let total_rect = ui.painter().text(
         pos2(slider_left + slider_width + 8.0, row_cy),
         egui::Align2::LEFT_CENTER,
-        util::format_duration_ms(duration),
+        &total_text,
         theme::regular(11.5),
         time_color,
     );
+    if now.is_some() && duration > 0 {
+        let toggle = ui
+            .interact(
+                total_rect.expand2(vec2(4.0, 2.0)),
+                egui::Id::new("player-bar-total-time"),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        toggle.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, toggle.enabled(), &total_text)
+        });
+        if toggle.clicked() {
+            app.actions.push(Action::ToggleRemainingTime);
+        }
+    }
+}
+
+/// The time right of the seek bar: the song's length, or with `remaining`
+/// what is left after `position`, with a minus sign.
+fn right_time(position: u32, duration: u32, remaining: bool) -> String {
+    if remaining {
+        format!(
+            "-{}",
+            util::format_duration_ms(duration.saturating_sub(position))
+        )
+    } else {
+        util::format_duration_ms(duration)
+    }
 }
 
 /// What the right of the bar always holds, in points: the volume slider and
@@ -1006,7 +1085,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
             34..=66 => Icon::Volume1,
             _ => Icon::Volume2,
         };
-        if theme::icon_button(
+        if keyed_icon_button(
             ui,
             volume_icon,
             18.0,
@@ -1017,6 +1096,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
             } else {
                 gettext(app.locale, "Mute")
             },
+            MUTE_KEY,
         )
         .clicked()
         {
@@ -1060,7 +1140,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         app.actions.push(Action::ToggleDevicesPopup);
     }
     let queue_open = app.show_queue_panel || matches!(app.page(), Page::Queue);
-    let queue_button = theme::icon_button(
+    let queue_button = keyed_icon_button(
         ui,
         Icon::ListVideo,
         18.0,
@@ -1071,6 +1151,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         },
         palette.text,
         &gettext(app.locale, "Queue"),
+        QUEUE_KEY,
     );
     if queue_button.clicked() {
         app.actions.push(Action::ToggleQueuePanel);
@@ -1086,7 +1167,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
                 .collect(),
         });
     }
-    if theme::icon_button(
+    if keyed_icon_button(
         ui,
         Icon::Mic,
         18.0,
@@ -1097,15 +1178,21 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         },
         palette.text,
         &gettext(app.locale, "Lyrics"),
+        LYRICS_KEY,
     )
     .clicked()
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
-    // The Listening activity button is the first to go in a narrow window,
-    // so it never crowds the transport.
-    let left = ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
-    if left - transport_right >= TRANSPORT_GAP
+    // The Listening activity and sleep timer buttons are the first to go in
+    // a narrow window, the sleep timer first, so they never crowd the
+    // transport.
+    let fits = |ui: &egui::Ui| {
+        let left =
+            ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
+        left - transport_right >= TRANSPORT_GAP
+    };
+    if fits(ui)
         && theme::icon_button(
             ui,
             Icon::Users,
@@ -1122,6 +1209,88 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     {
         app.actions.push(Action::ToggleFriendsPanel);
     }
+    if fits(ui) {
+        sleep_timer(app, ui);
+    }
+}
+
+/// The sleep timer's button, lit while a timer runs, with its menu of
+/// times. Its tooltip says how long is left.
+fn sleep_timer(app: &mut App, ui: &mut egui::Ui) {
+    use crate::app::SleepTimer;
+    use crate::model::SleepChoice;
+    let palette = app.palette;
+    let locale = app.locale;
+    let running = app.sleep_timer.is_some();
+    let tooltip = match &app.sleep_timer {
+        None => gettext(locale, "Sleep timer").into_owned(),
+        Some(SleepTimer::At(deadline)) => {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            // Translators: {time} is how long until the music pauses, as 12:34.
+            gettext(locale, "Sleep timer: {time} left").replace(
+                "{time}",
+                &util::format_duration_ms(
+                    u32::try_from(left.as_millis().div_ceil(1000) * 1000).unwrap_or(u32::MAX),
+                ),
+            )
+        }
+        Some(SleepTimer::EndOfSong { .. }) => {
+            gettext(locale, "Sleep timer: end of song").into_owned()
+        }
+    };
+    let button = theme::icon_button(
+        ui,
+        Icon::Moon,
+        18.0,
+        if running {
+            palette.accent
+        } else {
+            palette.secondary
+        },
+        if running {
+            palette.accent_hover
+        } else {
+            palette.text
+        },
+        &tooltip,
+    );
+    // The countdown in the tooltip keeps moving while it is read.
+    if running && button.hovered() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    let playing = app.now_playing().is_some();
+    egui::Popup::menu(&button)
+        .frame(super::widgets::menu_frame(&palette))
+        .show(|ui| {
+            ui.set_min_width(180.0);
+            for minutes in SleepChoice::MINUTES {
+                let label =
+                    crate::i18n::ngettext(locale, "{count} minute", "{count} minutes", minutes)
+                        .replace("{count}", &minutes.to_string());
+                if super::widgets::menu_item(ui, &palette, None, &label) {
+                    app.actions
+                        .push(Action::SetSleepTimer(SleepChoice::Minutes(minutes)));
+                }
+            }
+            if super::widgets::menu_item_enabled(
+                ui,
+                &palette,
+                None,
+                &gettext(locale, "End of song"),
+                playing,
+            ) {
+                app.actions
+                    .push(Action::SetSleepTimer(SleepChoice::EndOfSong));
+            }
+            if running {
+                super::widgets::menu_separator(ui, &palette);
+                if super::widgets::menu_item(ui, &palette, None, &gettext(locale, "Turn off timer"))
+                {
+                    app.actions.push(Action::SetSleepTimer(SleepChoice::Off));
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -1304,6 +1473,30 @@ mod player_bar_tint_tests {
 
         let accent = Color32::from_rgb(30, 215, 96);
         assert_eq!(vis_colours(None, accent, true).len(), 2);
+    }
+
+    /// The transport's tooltips name the keys `keys.rs` binds, with the
+    /// platform's own modifier.
+    #[test]
+    fn tooltips_name_their_shortcuts() {
+        assert_eq!(with_key("Shuffle", SHUFFLE_KEY), "Shuffle (S)");
+        assert_eq!(with_key("Lyrics", LYRICS_KEY), "Lyrics (L)");
+        let modifier = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        assert_eq!(PREVIOUS_KEY, format!("{modifier}+\u{2190}"));
+        assert_eq!(NEXT_KEY, format!("{modifier}+\u{2192}"));
+    }
+
+    /// The right time is the song's length, or what is left with a minus.
+    #[test]
+    fn the_right_time_shows_the_length_or_what_is_left() {
+        assert_eq!(right_time(61_000, 210_000, false), "3:30");
+        assert_eq!(right_time(61_000, 210_000, true), "-2:29");
+        assert_eq!(right_time(0, 210_000, true), "-3:30");
+        assert_eq!(right_time(300_000, 210_000, true), "-0:00");
     }
 
     /// A window too narrow for it loses the button, not the volume.

@@ -12,8 +12,9 @@ album is playing. Your songs always play first.
 Above both, **Playing from** names where the playing song came from: the
 playlist, album, artist, or podcast, which opens when clicked, Liked
 Songs, or a radio named after the song, playlist, album, or artist it is
-based on, which opens the radio's page. The line shows only while a song is
-playing from somewhere Spotify reports.
+based on, which opens the radio's page. A page that lists songs opens with
+the playing song selected and scrolled into view. The line shows only while
+a song is playing from somewhere Spotify reports.
 
 These are the rules the app follows. The queue tests in `src/app.rs`
 check every one of them.

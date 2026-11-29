@@ -325,6 +325,18 @@ pub struct Actions<'a> {
     /// Play the songs on screen even with Shuffle on: some of the context's
     /// songs are hidden (#779).
     pub plays_shown_rows: bool,
+    /// The song table's sort menu, beside the filter.
+    pub sort: Option<SortMenu>,
+}
+
+/// A song table's sort menu. It chooses the same sort as the column
+/// headings, which a narrow window hides, and offers the artist, which no
+/// heading has.
+pub struct SortMenu {
+    pub page: Page,
+    /// Whether the table has an album and a date added column to sort by.
+    pub album: bool,
+    pub added: bool,
 }
 
 /// The big play button and its neighbours; returns the filter text if a
@@ -527,10 +539,140 @@ pub fn actions_row(
                 if std::mem::take(&mut app.filter_focus_requested) {
                     field.request_focus();
                 }
+                if let Some(menu) = &actions.sort {
+                    sort_menu(app, ui, menu);
+                }
+            });
+        } else if let Some(menu) = &actions.sort {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                sort_menu(app, ui, menu);
             });
         }
     });
     ui.add_space(14.0);
+}
+
+/// The sort a sort menu choice makes from `sort`: a column keeps the
+/// direction already chosen, and custom order is the list's own order.
+fn sort_with_column(sort: Option<TableSort>, column: Option<SortColumn>) -> Option<TableSort> {
+    let ascending = sort
+        .filter(|sort| sort.column != SortColumn::Index)
+        .is_none_or(|sort| sort.ascending);
+    column.map(|column| TableSort { column, ascending })
+}
+
+/// The sort a direction choice makes from `sort`. Custom order descending
+/// is the list's own order reversed, as the # heading makes it.
+fn sort_with_direction(sort: Option<TableSort>, ascending: bool) -> Option<TableSort> {
+    match sort {
+        None
+        | Some(TableSort {
+            column: SortColumn::Index,
+            ..
+        }) => (!ascending).then_some(TableSort {
+            column: SortColumn::Index,
+            ascending: false,
+        }),
+        Some(sort) => Some(TableSort { ascending, ..sort }),
+    }
+}
+
+/// Sets a table's sort as the column headings do: a sort covers the whole
+/// list, so the rest of it loads.
+fn choose_table_sort(app: &mut App, page: &Page, sort: Option<TableSort>) {
+    match sort {
+        Some(sort) => {
+            app.table_sorts.insert(page.clone(), sort);
+            app.note_session_change();
+            app.actions.push(Action::LoadMore(page.clone()));
+        }
+        None => {
+            app.table_sorts.remove(page);
+            app.note_session_change();
+        }
+    }
+}
+
+/// The sort menu beside a song table's filter: what the list is ordered
+/// by, and in which direction.
+fn sort_menu(app: &mut App, ui: &mut egui::Ui, menu: &SortMenu) {
+    let locale = app.locale;
+    let palette = app.palette;
+    let sort = app.table_sorts.get(&menu.page).copied();
+    let mut columns = vec![
+        (None, gettext(locale, "Custom order")),
+        (Some(SortColumn::Title), gettext(locale, "Title")),
+        (Some(SortColumn::Artist), gettext(locale, "Artist")),
+    ];
+    if menu.album {
+        columns.push((Some(SortColumn::Album), gettext(locale, "Album")));
+    }
+    if menu.added {
+        columns.push((Some(SortColumn::Added), gettext(locale, "Date added")));
+    }
+    columns.push((Some(SortColumn::Duration), gettext(locale, "Duration")));
+    // The list's own order reversed is still custom order.
+    let column = sort
+        .map(|sort| sort.column)
+        .filter(|column| *column != SortColumn::Index);
+    let label = match column {
+        Some(SortColumn::Plays) => gettext(locale, "Plays"),
+        Some(SortColumn::AddedBy) => gettext(locale, "Added by"),
+        _ => columns
+            .iter()
+            .find(|(choice, _)| *choice == column)
+            .map_or_else(
+                || gettext(locale, "Custom order"),
+                |(_, label)| label.clone(),
+            ),
+    };
+    let ascending = sort.is_none_or(|sort| sort.ascending);
+    let response = ui
+        .add(
+            egui::Button::image_and_text(
+                Icon::ChevronDown.image(palette.text, 15.0),
+                egui::RichText::new(label.as_ref()).font(theme::medium(13.0)),
+            )
+            .fill(palette.surface)
+            .corner_radius(12)
+            .min_size(vec2(0.0, 28.0)),
+        )
+        .on_hover_text(gettext(locale, "Sort"));
+    egui::Popup::menu(&response)
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| {
+            ui.set_min_width(180.0);
+            let mut chosen = None;
+            for (choice, label) in &columns {
+                if widgets::menu_item(
+                    ui,
+                    &palette,
+                    (*choice == column).then_some(Icon::Check),
+                    label,
+                ) {
+                    chosen = Some(sort_with_column(sort, *choice));
+                }
+            }
+            widgets::menu_separator(ui, &palette);
+            for (direction, label) in [
+                (true, gettext(locale, "Ascending")),
+                (false, gettext(locale, "Descending")),
+            ] {
+                if widgets::menu_item(
+                    ui,
+                    &palette,
+                    (direction == ascending).then_some(Icon::Check),
+                    &label,
+                ) {
+                    chosen = Some(sort_with_direction(sort, direction));
+                }
+            }
+            if let Some(next) = chosen
+                && next != sort
+            {
+                choose_table_sort(app, &menu.page, next);
+            }
+        });
 }
 
 /// A page's **Refresh** menu item, which reloads it from Spotify. It reads
@@ -1632,6 +1774,20 @@ fn absolute_row_index(row_offset: u32, local_index: usize) -> usize {
     (row_offset as usize).saturating_add(local_index)
 }
 
+/// The name an artist sort orders a row by: a song's first artist, an
+/// episode's podcast.
+fn first_artist(item: &PlayableItem) -> &str {
+    match item {
+        PlayableItem::Track(track) => track
+            .artists
+            .first()
+            .map_or("", |artist| artist.name.as_str()),
+        PlayableItem::Episode(episode) => {
+            episode.show.as_ref().map_or("", |show| show.name.as_str())
+        }
+    }
+}
+
 fn sort_by_text_key(visible: &mut [usize], ascending: bool, key: impl Fn(usize) -> String) {
     if ascending {
         visible.sort_by_cached_key(|&index| key(index));
@@ -1816,6 +1972,9 @@ fn view_indices_in(
                 items[index].0.name().to_lowercase()
             }),
             SortColumn::Album => sort_by_album(&mut visible, sort.ascending, items),
+            SortColumn::Artist => sort_by_text_key(&mut visible, sort.ascending, |index| {
+                first_artist(&items[index].0).to_lowercase()
+            }),
             SortColumn::AddedBy => sort_by_text_key(&mut visible, sort.ascending, |index| {
                 items[index].2.as_deref().unwrap_or_default().to_lowercase()
             }),
@@ -2225,6 +2384,15 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
             let mut actions =
                 playlist_actions(app.locale, playlist, owned, saved, view_play, reload_action);
             actions.plays_shown_rows = hides;
+            actions.sort = Some(SortMenu {
+                page: Page::Playlist(id.to_string()),
+                album: true,
+                added: items.iter().any(|(_, added_at, _)| {
+                    added_at
+                        .as_deref()
+                        .is_some_and(|a| !a.starts_with("1970-01-01"))
+                }),
+            });
             if !app.network_reachable {
                 disabled_actions_row(app, ui, actions, Some(&mut page.filter));
             } else {
@@ -2402,7 +2570,12 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                 page.tracks.revision,
             );
             let album_view = table_view.view_uris.as_ref().map(Arc::clone);
-            let actions = album_actions(app.locale, album, saved, album_view);
+            let mut actions = album_actions(app.locale, album, saved, album_view);
+            actions.sort = Some(SortMenu {
+                page: Page::Album(id.to_string()),
+                album: false,
+                added: false,
+            });
             if !app.network_reachable {
                 disabled_actions_row(app, ui, actions, None);
             } else {
@@ -2632,6 +2805,7 @@ fn playlist_actions<'a>(
         name: &playlist.name,
         save_radio: None,
         plays_shown_rows: false,
+        sort: None,
     }
 }
 
@@ -2655,6 +2829,7 @@ fn album_actions<'a>(
         name: &album.name,
         save_radio: None,
         plays_shown_rows: false,
+        sort: None,
     }
 }
 
@@ -2821,6 +2996,11 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
             name: &title,
             save_radio: None,
             plays_shown_rows: true,
+            sort: Some(SortMenu {
+                page: Page::LocalFiles,
+                album: true,
+                added: false,
+            }),
         },
         Some(&mut filter),
     );
@@ -2967,6 +3147,11 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         name: &liked_title,
         save_radio: None,
         plays_shown_rows: false,
+        sort: Some(SortMenu {
+            page: Page::LikedSongs,
+            album: true,
+            added: true,
+        }),
     };
     if !app.network_reachable {
         disabled_actions_row(app, ui, actions, Some(&mut filter));
@@ -4229,6 +4414,189 @@ mod tests {
         }
     }
 
+    /// The artist sort orders by each song's first artist, ignoring case
+    /// and the artists after it, and keeps tied rows in list order.
+    #[test]
+    fn artist_sort_orders_by_the_first_artist_and_keeps_ties() {
+        let mut items = make_test_tracks();
+        for (item, names) in
+            items
+                .iter_mut()
+                .zip([&["beta"][..], &["Alpha", "Zed"], &["alpha", "Able"], &[]])
+        {
+            let PlayableItem::Track(track) = &mut item.0 else {
+                panic!("test rows are tracks");
+            };
+            track.artists = names
+                .iter()
+                .map(|name| ArtistRef {
+                    name: (*name).into(),
+                    ..ArtistRef::default()
+                })
+                .collect();
+        }
+        let sorted = |ascending| {
+            view_indices(
+                &items,
+                &HashMap::new(),
+                "",
+                Some(TableSort {
+                    column: SortColumn::Artist,
+                    ascending,
+                }),
+            )
+        };
+        assert_eq!(sorted(true), vec![3, 1, 2, 0]);
+        assert_eq!(sorted(false), vec![0, 1, 2, 3]);
+    }
+
+    /// The sort menu's choices: a column keeps the chosen direction, custom
+    /// order is no sort, and custom order descending is the # heading's
+    /// reversed list.
+    #[test]
+    fn sort_menu_choices_make_the_headings_sorts() {
+        let by = |column, ascending| Some(TableSort { column, ascending });
+        assert_eq!(
+            sort_with_column(None, Some(SortColumn::Artist)),
+            by(SortColumn::Artist, true)
+        );
+        assert_eq!(
+            sort_with_column(by(SortColumn::Title, false), Some(SortColumn::Duration)),
+            by(SortColumn::Duration, false)
+        );
+        assert_eq!(
+            sort_with_column(by(SortColumn::Index, false), Some(SortColumn::Title)),
+            by(SortColumn::Title, true)
+        );
+        assert_eq!(sort_with_column(by(SortColumn::Title, true), None), None);
+
+        assert_eq!(
+            sort_with_direction(by(SortColumn::Album, true), false),
+            by(SortColumn::Album, false)
+        );
+        assert_eq!(
+            sort_with_direction(None, false),
+            by(SortColumn::Index, false)
+        );
+        assert_eq!(
+            sort_with_direction(by(SortColumn::Index, false), true),
+            None
+        );
+        assert_eq!(sort_with_direction(None, true), None);
+        // A heading click from the menu's artist sort moves on as usual.
+        assert_eq!(
+            next_sort(by(SortColumn::Artist, true), SortColumn::Title),
+            by(SortColumn::Title, true)
+        );
+    }
+
+    /// The sort menu shows and changes the very sort the headings use, so
+    /// the two never disagree.
+    #[test]
+    fn the_sort_menu_and_the_headings_share_one_sort() {
+        use egui::accesskit::{Action as AccessibleAction, ActionRequest, Role, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        let mut app = test_app();
+        let page = Page::LikedSongs;
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut filter = String::new();
+                    actions_row(
+                        app,
+                        ui,
+                        Actions {
+                            play_uri: None,
+                            view: None,
+                            saved: None,
+                            saved_icons: (Icon::Heart, Icon::HeartFilled),
+                            saved_tooltips: Default::default(),
+                            owned_playlist: None,
+                            reload: None,
+                            name: "Liked Songs",
+                            save_radio: None,
+                            plays_shown_rows: false,
+                            sort: Some(SortMenu {
+                                page: Page::LikedSongs,
+                                album: true,
+                                added: true,
+                            }),
+                        },
+                        Some(&mut filter),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .platform_output
+                .accesskit_update
+                .expect("screen-reader tree")
+        };
+        let find = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) && node.role() == Role::Button)
+                .map(|(id, _)| *id)
+        };
+        let click = |id| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                action: AccessibleAction::Click,
+                data: None,
+            })
+        };
+
+        // #given the list in its own order, the menu says so
+        frame(&mut app, vec![]);
+        let tree = frame(&mut app, vec![]);
+        let button = find(&tree, "Custom order").expect("the sort menu");
+
+        // #when the artist is chosen from it
+        frame(&mut app, vec![click(button)]);
+        let tree = frame(&mut app, vec![]);
+        let artist = find(&tree, "Artist").expect("the menu's artist choice");
+        frame(&mut app, vec![click(artist)]);
+
+        // #then the table's sort is by artist, and the rest is loading
+        assert_eq!(
+            app.table_sorts.get(&page),
+            Some(&TableSort {
+                column: SortColumn::Artist,
+                ascending: true,
+            })
+        );
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadMore(p) if *p == page))
+        );
+
+        // #when a heading sorts by title, descending
+        app.table_sorts.insert(
+            page.clone(),
+            TableSort {
+                column: SortColumn::Title,
+                ascending: false,
+            },
+        );
+
+        // #then the menu shows the heading's choice
+        let tree = frame(&mut app, vec![]);
+        assert!(find(&tree, "Title").is_some(), "the menu names the sort");
+        assert!(find(&tree, "Custom order").is_none());
+    }
+
     #[test]
     fn album_sort_keeps_each_album_in_track_order() {
         // Added in this order: Vida 3, Mutter 2, Vida 1, Mutter 1 (disc 2),
@@ -5376,6 +5744,7 @@ mod tests {
                             name: "Seed Radio",
                             save_radio: Some("spotify:track:seed".into()),
                             plays_shown_rows: false,
+                            sort: None,
                         },
                         None,
                     )
@@ -5461,6 +5830,7 @@ mod tests {
                                     name: "Test",
                                     save_radio: None,
                                     plays_shown_rows: false,
+                                    sort: None,
                                 },
                                 Some(&mut filter),
                             )
@@ -5586,6 +5956,7 @@ mod tests {
                         name: "Test",
                         save_radio: None,
                         plays_shown_rows: false,
+                        sort: None,
                     },
                     None,
                 );
@@ -5650,6 +6021,7 @@ mod tests {
                             name: "Test",
                             save_radio: None,
                             plays_shown_rows: false,
+                            sort: None,
                         },
                         None,
                     );
@@ -5709,6 +6081,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    sort: None,
                 },
                 None,
             );
@@ -5757,6 +6130,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    sort: None,
                 },
                 None,
             );
@@ -5809,6 +6183,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    sort: None,
                 },
                 None,
             );
@@ -5857,6 +6232,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    sort: None,
                 },
                 None,
             );
@@ -5910,6 +6286,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    sort: None,
                 },
                 Some(&mut filter),
             );
@@ -5958,6 +6335,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    sort: None,
                 },
                 Some(&mut filter),
             );

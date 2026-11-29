@@ -166,6 +166,14 @@ songs after those already queued. See [The Queue's Rules](/queue/).
 The **Shuffle** button beside **Play** selects the playback order without
 starting the playlist. Select Shuffle first, then press **Play**.
 
+Sort a playlist, album, Liked Songs or Local files by clicking a column
+heading, or from the sort menu beside the filter, which also works in a
+window too narrow for the headings: **Custom order**, **Title**, **Artist**
+(the first artist, ignoring case), **Album**, **Date added** or
+**Duration**, then **Ascending** or **Descending**. Custom order descending
+is the list's own order reversed. The menu and the headings change the same
+sort, which Spotifast remembers.
+
 When you start a song from a sorted playlist or Liked Songs, it appears in
 the player bar straight away while playback connects. Sorting changes the
 order you hear without rearranging the playlist saved on Spotify.
@@ -296,6 +304,16 @@ Sonos among them, report the old level for a few seconds after a change, so
 for six seconds the slider keeps your level over such a report. If the volume
 request fails, an error appears and the slider returns to the reported level.
 The seek slider previews on press and seeks on release.
+Click the song's length to the right of it to see the time left instead, as
+Spotify does; click again for the length. Spotifast remembers the choice.
+Clicking the playing song's title or cover opens its album with the song
+selected and scrolled into view.
+
+The moon button in the player bar is a sleep timer: choose 15, 30, 45 or 60
+minutes, or **End of song**, and the music pauses then, whichever player is
+playing. While a timer runs the button is lit and its tooltip shows the time
+left; **Turn off timer** cancels it. The timer is forgotten when Spotifast
+quits. In a narrow window the button gives way before any other.
 
 The default local output smooths volume and mute changes over 30 ms. Explicit
 track changes and play/pause/stop use nominal 50 ms fades. Stopping can shorten

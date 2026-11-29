@@ -2857,6 +2857,44 @@ mod tests {
         }
     }
 
+    /// A click on the song's length shows what is left of it, with a minus
+    /// sign, and another click shows the length again; the choice is a
+    /// setting, so it outlives the session.
+    #[test]
+    fn clicking_the_song_length_switches_to_the_time_left_and_back() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("remaining-time");
+        accessible_frame(&ctx, &mut app, vec![]);
+        let length = crate::util::format_duration_ms(app.now_playing().unwrap().duration_ms);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let time = accessible_node(&tree, &length, Role::Button);
+        let label = |tree: &egui::accesskit::TreeUpdate| {
+            tree.nodes
+                .iter()
+                .find(|(id, _)| *id == time)
+                .and_then(|(_, node)| node.label().map(str::to_string))
+                .expect("the time stays one control")
+        };
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(time, AccessibleAction::Click, None)],
+        );
+        assert!(app.settings.show_remaining_time);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let left = label(&tree);
+        assert!(left.starts_with('-'), "{left:?}");
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(time, AccessibleAction::Click, None)],
+        );
+        assert!(!app.settings.show_remaining_time);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        assert_eq!(label(&tree), length);
+        app.backend.shutdown();
+    }
+
     #[test]
     fn translated_player_bar_labels_follow_control_state_and_empty_playback() {
         use crate::i18n::{Locale, gettext};

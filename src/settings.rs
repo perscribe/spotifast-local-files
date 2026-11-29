@@ -317,6 +317,11 @@ pub struct Settings {
     pub player_bar_vis: PlayerBarVis,
     /// Allow clicks on the player bar background to cycle visualizer modes.
     pub player_bar_vis_click: bool,
+    /// The player bar's right time shows what is left of the song rather
+    /// than its length. Clicking the time switches it; files without it
+    /// show the length, as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_remaining_time: bool,
     /// How many frames a second the player bar's visualizer and the mini
     /// player's analyser draw; 0 is uncapped. MilkDrop has its own.
     pub visualizer_fps: u32,
@@ -519,6 +524,7 @@ impl Default for Settings {
             accent_from_art: true,
             player_bar_vis: PlayerBarVis::Off,
             player_bar_vis_click: true,
+            show_remaining_time: false,
             visualizer_fps: crate::milkdrop::DEFAULT_FPS,
             volume: (u16::MAX as u32 * 70 / 100) as u16,
             sidebar_visible: true,
@@ -1519,6 +1525,56 @@ mod tests {
             let restored: Settings = serde_json::from_value(json).unwrap();
             assert_eq!(restored.tray_icon, choice);
         }
+    }
+
+    /// A table sorted by artist is restored with the session, and sessions
+    /// saved before that sort existed read as they always did.
+    #[test]
+    fn an_artist_sort_round_trips_with_the_session() {
+        use crate::model::{SortColumn, TableSort};
+        let old: crate::settings::SessionState =
+            serde_json::from_str(r#"{"sorts":[["liked",{"column":"Title","ascending":false}]]}"#)
+                .unwrap();
+        assert_eq!(
+            old.sorts,
+            vec![(
+                "liked".to_string(),
+                TableSort {
+                    column: SortColumn::Title,
+                    ascending: false,
+                }
+            )]
+        );
+        let session = crate::settings::SessionState {
+            sorts: vec![(
+                "playlist:p".into(),
+                TableSort {
+                    column: SortColumn::Artist,
+                    ascending: true,
+                },
+            )],
+            ..crate::settings::SessionState::default()
+        };
+        let restored: crate::settings::SessionState =
+            serde_json::from_str(&session.encode().unwrap()).unwrap();
+        assert_eq!(restored.sorts, session.sorts);
+    }
+
+    /// Older files show the song's length; the remaining time, once chosen,
+    /// survives a restart, and the length is not written at all.
+    #[test]
+    fn the_remaining_time_choice_defaults_off_and_round_trips() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.show_remaining_time);
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert!(json.get("show_remaining_time").is_none());
+        let remaining = Settings {
+            show_remaining_time: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&remaining).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert!(restored.show_remaining_time);
     }
 
     #[test]
