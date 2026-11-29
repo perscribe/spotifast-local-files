@@ -3,7 +3,7 @@
 use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, Vec2, pos2, vec2};
 
 use crate::app::{App, NowPlaying};
-use crate::i18n::gettext;
+use crate::i18n::{gettext, pgettext};
 use crate::model::{Action, DragTrack, Page};
 use crate::player::RepeatMode;
 use crate::theme::{self, Icon};
@@ -679,6 +679,46 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     }
 }
 
+/// The keys `src/ui/keys.rs` binds to the bar's controls, named in their
+/// tooltips the way the sidebar's names Ctrl+B. Letters and arrows stay as
+/// the keyboard prints them.
+const SHUFFLE_KEY: &str = "S";
+const PREVIOUS_KEY: &str = super::keys::platform_shortcut("Ctrl+\u{2190}", "Cmd+\u{2190}");
+const NEXT_KEY: &str = super::keys::platform_shortcut("Ctrl+\u{2192}", "Cmd+\u{2192}");
+const REPEAT_KEY: &str = "R";
+const MUTE_KEY: &str = "M";
+const QUEUE_KEY: &str = "Q";
+const LYRICS_KEY: &str = "L";
+
+/// A control's tooltip followed by the key that does the same. The name is
+/// translated on its own, so existing translations keep working.
+fn with_key(label: &str, key: &str) -> String {
+    format!("{label} ({key})")
+}
+
+/// Screen readers keep hearing the control's plain name: the key is only
+/// for the tooltip.
+fn name_only(response: &egui::Response, label: &str) {
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
+    });
+}
+
+/// An icon button whose tooltip names its key.
+fn keyed_icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: f32,
+    color: Color32,
+    hover: Color32,
+    label: &str,
+    key: &str,
+) -> egui::Response {
+    let response = theme::icon_button(ui, icon, size, color, hover, &with_key(label, key));
+    name_only(&response, label);
+    response
+}
+
 /// The transport's button widths: icon buttons occupy icon size + 12; the
 /// disc is 36.
 const TRANSPORT_WIDTHS: [f32; 5] = [29.0, 30.0, 36.0, 30.0, 29.0];
@@ -739,7 +779,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         } else {
             palette.text
         },
-        &gettext(app.locale, "Shuffle"),
+        &with_key(&gettext(app.locale, "Shuffle"), SHUFFLE_KEY),
     );
     shuffle_button.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -754,13 +794,14 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     }
 
     let mut cell = centered(ui, slot(widths[1]));
-    if theme::icon_button(
+    if keyed_icon_button(
         &mut cell,
         Icon::SkipBackFilled,
         18.0,
         dim,
         palette.text,
         &gettext(app.locale, "Previous"),
+        PREVIOUS_KEY,
     )
     .clicked()
     {
@@ -789,33 +830,35 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
             palette.text
         };
         let mut cell = centered(ui, disc);
-        if theme::circle_button(
+        let label = if playing {
+            gettext(app.locale, "Pause")
+        } else {
+            gettext(app.locale, "Play")
+        };
+        let disc_button = theme::circle_button(
             &mut cell,
             icon,
             36.0,
             palette.text,
             hover,
             palette.window,
-            &if playing {
-                gettext(app.locale, "Pause")
-            } else {
-                gettext(app.locale, "Play")
-            },
-        )
-        .clicked()
-        {
+            &with_key(&label, &pgettext(app.locale, "key", "Space")),
+        );
+        name_only(&disc_button, &label);
+        if disc_button.clicked() {
             app.actions.push(Action::TogglePlay);
         }
     }
 
     let mut cell = centered(ui, slot(widths[3]));
-    if theme::icon_button(
+    if keyed_icon_button(
         &mut cell,
         Icon::SkipForwardFilled,
         18.0,
         dim,
         palette.text,
         &gettext(app.locale, "Next"),
+        NEXT_KEY,
     )
     .clicked()
     {
@@ -836,7 +879,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         ),
     };
     let mut cell = centered(ui, slot(widths[4]));
-    if theme::icon_button(
+    if keyed_icon_button(
         &mut cell,
         repeat_icon,
         17.0,
@@ -847,6 +890,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
             palette.accent_hover
         },
         &tooltip,
+        REPEAT_KEY,
     )
     .clicked()
     {
@@ -983,7 +1027,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
             34..=66 => Icon::Volume1,
             _ => Icon::Volume2,
         };
-        if theme::icon_button(
+        if keyed_icon_button(
             ui,
             volume_icon,
             18.0,
@@ -994,6 +1038,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
             } else {
                 gettext(app.locale, "Mute")
             },
+            MUTE_KEY,
         )
         .clicked()
         {
@@ -1037,7 +1082,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         app.actions.push(Action::ToggleDevicesPopup);
     }
     let queue_open = app.show_queue_panel || matches!(app.page(), Page::Queue);
-    let queue_button = theme::icon_button(
+    let queue_button = keyed_icon_button(
         ui,
         Icon::ListVideo,
         18.0,
@@ -1048,6 +1093,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         },
         palette.text,
         &gettext(app.locale, "Queue"),
+        QUEUE_KEY,
     );
     if queue_button.clicked() {
         app.actions.push(Action::ToggleQueuePanel);
@@ -1063,7 +1109,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
                 .collect(),
         });
     }
-    if theme::icon_button(
+    if keyed_icon_button(
         ui,
         Icon::Mic,
         18.0,
@@ -1074,6 +1120,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         },
         palette.text,
         &gettext(app.locale, "Lyrics"),
+        LYRICS_KEY,
     )
     .clicked()
     {
@@ -1281,6 +1328,21 @@ mod player_bar_tint_tests {
 
         let accent = Color32::from_rgb(30, 215, 96);
         assert_eq!(vis_colours(None, accent, true).len(), 2);
+    }
+
+    /// The transport's tooltips name the keys `keys.rs` binds, with the
+    /// platform's own modifier.
+    #[test]
+    fn tooltips_name_their_shortcuts() {
+        assert_eq!(with_key("Shuffle", SHUFFLE_KEY), "Shuffle (S)");
+        assert_eq!(with_key("Lyrics", LYRICS_KEY), "Lyrics (L)");
+        let modifier = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        assert_eq!(PREVIOUS_KEY, format!("{modifier}+\u{2190}"));
+        assert_eq!(NEXT_KEY, format!("{modifier}+\u{2192}"));
     }
 
     /// A window too narrow for it loses the button, not the volume.
