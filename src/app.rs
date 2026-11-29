@@ -11132,11 +11132,12 @@ impl App {
                 // whatever shuffle Spotify last remembered for the account.
                 // Unless it already reports shuffle off, say so with the play.
                 let soloist_shuffled = !shuffle
-                    && self.soloist_device_id.as_deref() == Some(device_id.as_str())
+                    && self.soloist_device_id.is_some()
+                    && self.soloist_device_id == device_id
                     && self.remote.as_ref().is_none_or(|remote| {
                         remote.state.shuffle_state
                             || remote.state.device.as_ref().and_then(|d| d.id.as_deref())
-                                != Some(device_id.as_str())
+                                != device_id.as_deref()
                     });
                 if shuffle || soloist_shuffled {
                     self.backend.api(ApiRequest::ShufflePlay {
