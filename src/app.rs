@@ -9153,6 +9153,14 @@ impl App {
                         page.snapshot_recheck_at = Some(Instant::now() + PLAYLIST_SNAPSHOT_RECHECK);
                     } else {
                         // Still lagging: keep the rows the write shows.
+                        let reported = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|playlist| playlist.snapshot_id.clone());
+                        log::warn!(
+                            "playlist {id} still reports snapshot {reported:?} after an edit that wrote {:?}",
+                            page.optimistic_snapshot
+                        );
                         page.refresh_after_write = false;
                         page.items.loading = false;
                     }
@@ -9588,6 +9596,9 @@ impl App {
                                 playlist.snapshot_id = snapshot.clone();
                             }
                             if snapshot.is_some() {
+                                log::info!(
+                                    "playlist {id} edited; the write reports snapshot {snapshot:?}"
+                                );
                                 page.optimistic_snapshot = snapshot.clone();
                                 page.snapshot_rechecks = 0;
                                 page.snapshot_recheck_at = None;

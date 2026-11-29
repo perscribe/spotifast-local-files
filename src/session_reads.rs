@@ -1825,7 +1825,58 @@ async fn metadata_tolerating(
         return Ok(HashMap::new());
     }
     let response = session.spclient().get_extended_metadata(request).await?;
-    answers_tolerating(&asked, tolerated, response)
+    let market = Market::of(session);
+    answers_tolerating(&asked, tolerated, response, Some(&market))
+}
+
+/// Where and on which plan this account listens, which decides whether a
+/// song's restrictions let it play here.
+struct Market {
+    country: String,
+    catalogue: String,
+}
+
+impl Market {
+    fn of(session: &Session) -> Self {
+        Self {
+            country: session.country(),
+            catalogue: session
+                .user_data()
+                .attributes
+                .get("catalogue")
+                .cloned()
+                .unwrap_or_else(|| "premium".into()),
+        }
+    }
+
+    /// `false` when Spotify's own details rule the song out here, as the
+    /// player would refuse it: not released yet, or restricted for this
+    /// country and plan with no stand-in recording. `None` otherwise, since
+    /// the session says nothing more and a playable song must not be hidden
+    /// on a guess.
+    fn allows(&self, track: &SessionTrack) -> Option<bool> {
+        let now = librespot_core::date::Date::now_utc();
+        let embargoed = now < track.earliest_live_timestamp
+            || (!track.availability.is_empty()
+                && !track.availability.iter().any(|window| now >= window.start));
+        let restricted = track
+            .restrictions
+            .iter()
+            .find(|restriction| {
+                restriction.catalogue_strs.contains(&self.catalogue)
+                    && (restriction.countries_allowed.is_some()
+                        || restriction.countries_forbidden.is_some())
+            })
+            .is_some_and(|restriction| match &restriction.countries_allowed {
+                Some(allowed) => !allowed.contains(&self.country),
+                None => restriction
+                    .countries_forbidden
+                    .iter()
+                    .flatten()
+                    .any(|country| *country == self.country),
+            });
+        ((embargoed || restricted) && track.alternatives.is_empty()).then_some(false)
+    }
 }
 
 /// Every song of `albums`, album by album in the order given and each in its
@@ -1953,6 +2004,7 @@ fn answers_tolerating(
     asked: &BTreeSet<String>,
     tolerated: &BTreeSet<String>,
     response: BatchedExtensionResponse,
+    market: Option<&Market>,
 ) -> Result<HashMap<String, PlayableItem>, Failure> {
     let retry = |reason: String| Failure::Retry(anyhow::anyhow!(reason));
     let mut unanswered: BTreeSet<&str> = asked.iter().map(String::as_str).collect();
@@ -1980,7 +2032,7 @@ fn answers_tolerating(
             let Some(item) = data
                 .extension_data
                 .as_ref()
-                .and_then(|any| playable(kind, &any.value))
+                .and_then(|any| playable(kind, &any.value, market))
             else {
                 if optional {
                     continue;
@@ -1996,13 +2048,15 @@ fn answers_tolerating(
     Ok(playables)
 }
 
-fn playable(kind: ExtensionKind, bytes: &[u8]) -> Option<PlayableItem> {
+fn playable(kind: ExtensionKind, bytes: &[u8], market: Option<&Market>) -> Option<PlayableItem> {
     match kind {
         ExtensionKind::TRACK_V4 => {
             let message = librespot_protocol::metadata::Track::parse_from_bytes(bytes).ok()?;
-            Some(PlayableItem::Track(track(
-                SessionTrack::try_from(&message).ok()?,
-            )))
+            let session_track = SessionTrack::try_from(&message).ok()?;
+            let allowed = market.and_then(|market| market.allows(&session_track));
+            let mut track = track(session_track);
+            track.is_playable = allowed;
+            Some(PlayableItem::Track(track))
         }
         ExtensionKind::EPISODE_V4 => {
             let message = librespot_protocol::metadata::Episode::parse_from_bytes(bytes).ok()?;
@@ -3050,6 +3104,63 @@ mod tests {
         track.write_to_bytes().unwrap()
     }
 
+    #[test]
+    fn a_song_restricted_in_this_country_reads_as_unavailable() {
+        let market = Market {
+            country: "US".into(),
+            catalogue: "premium".into(),
+        };
+        let restricted = |allowed: Option<&str>, forbidden: Option<&str>, alternative: bool| {
+            let mut track = librespot_protocol::metadata::Track::new();
+            track.set_gid(GID.to_vec());
+            track.album.mut_or_insert_default().set_gid(vec![0x03; 16]);
+            let mut restriction = librespot_protocol::metadata::Restriction::new();
+            restriction.catalogue_str.push("premium".into());
+            if let Some(allowed) = allowed {
+                restriction.set_countries_allowed(allowed.into());
+            }
+            if let Some(forbidden) = forbidden {
+                restriction.set_countries_forbidden(forbidden.into());
+            }
+            track.restriction.push(restriction);
+            if alternative {
+                let mut other = librespot_protocol::metadata::Track::new();
+                other.set_gid(vec![0x09; 16]);
+                track.alternative.push(other);
+            }
+            let bytes = track.write_to_bytes().unwrap();
+            match playable(ExtensionKind::TRACK_V4, &bytes, Some(&market)) {
+                Some(PlayableItem::Track(track)) => track.is_playable,
+                _ => panic!("a song"),
+            }
+        };
+        assert_eq!(
+            restricted(Some("DEFR"), None, false),
+            Some(false),
+            "not allowed here"
+        );
+        assert_eq!(
+            restricted(None, Some("CAUS"), false),
+            Some(false),
+            "forbidden here"
+        );
+        assert_eq!(
+            restricted(Some("DEUSFR"), None, false),
+            None,
+            "allowed here"
+        );
+        assert_eq!(
+            restricted(None, Some("DE"), false),
+            None,
+            "forbidden elsewhere"
+        );
+        assert_eq!(restricted(Some("DE"), None, true), None, "a stand-in plays");
+        assert!(matches!(
+            playable(ExtensionKind::TRACK_V4, &track_bytes(), Some(&market)),
+            Some(PlayableItem::Track(track)) if track.is_playable.is_none()
+        ));
+    }
+
     fn episode_bytes() -> Vec<u8> {
         let mut episode = librespot_protocol::metadata::Episode::new();
         episode.set_gid(vec![0x05; 16]);
@@ -3115,7 +3226,7 @@ mod tests {
         asked: &BTreeSet<String>,
         response: BatchedExtensionResponse,
     ) -> Result<HashMap<String, PlayableItem>, Failure> {
-        answers_tolerating(asked, &BTreeSet::new(), response)
+        answers_tolerating(asked, &BTreeSet::new(), response, None)
     }
 
     /// Spotify's answer is read by URI and kind, whether it marks the batch
@@ -3247,8 +3358,8 @@ mod tests {
     /// Bytes that are not the kind asked for read as nothing.
     #[test]
     fn bytes_of_the_wrong_kind_read_as_nothing() {
-        assert!(playable(ExtensionKind::TRACK_V4, b"not a track").is_none());
-        assert!(playable(ExtensionKind::ALBUM_V4, &track_bytes()).is_none());
+        assert!(playable(ExtensionKind::TRACK_V4, b"not a track", None).is_none());
+        assert!(playable(ExtensionKind::ALBUM_V4, &track_bytes(), None).is_none());
     }
 
     #[test]
@@ -3490,6 +3601,7 @@ mod tests {
                 &asked,
                 &tolerated,
                 response([seed_answer, other(), third()]),
+                None,
             )
             .expect("the usable station songs remain");
             assert_eq!(
@@ -3500,7 +3612,8 @@ mod tests {
         }
 
         // An unanswered seed is tolerated the same way.
-        let found = answers_tolerating(&asked, &tolerated, response([other(), third()])).unwrap();
+        let found =
+            answers_tolerating(&asked, &tolerated, response([other(), third()]), None).unwrap();
         assert_eq!(found.len(), 2);
     }
 
@@ -3526,12 +3639,13 @@ mod tests {
                     &asked,
                     &tolerated,
                     response([seed_answer.clone(), other_answer]),
+                    None,
                 )
                 .is_err()
             );
         }
         assert!(
-            answers_tolerating(&asked, &tolerated, response([seed_answer])).is_err(),
+            answers_tolerating(&asked, &tolerated, response([seed_answer]), None).is_err(),
             "an unanswered other song"
         );
 
@@ -3546,7 +3660,7 @@ mod tests {
             .mut_or_insert_default()
             .provider_error_status = 500;
         assert!(
-            answers_tolerating(&asked, &tolerated, response([failed_batch])).is_err(),
+            answers_tolerating(&asked, &tolerated, response([failed_batch]), None).is_err(),
             "a provider error over the batch"
         );
     }
