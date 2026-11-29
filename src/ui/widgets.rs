@@ -972,6 +972,8 @@ fn item_menu_at(
     ui.set_max_width(300.0);
     let uri = item.uri().to_string();
     let label = item.name().to_string();
+    // A file on this computer: Spotify has no link, radio or like for it.
+    let is_local = uri.starts_with("spotify:local:");
     // A local file queues only on this computer's player (#1002).
     let queueable = app.can_queue(&uri);
     if menu_item_enabled(
@@ -1013,7 +1015,9 @@ fn item_menu_at(
             rows: vec![(index, uri.clone())],
         });
     }
-    if item.is_track() {
+    if item.is_track() && is_local {
+        add_to_playlist_menu(ui, app, std::slice::from_ref(item));
+    } else if item.is_track() {
         let saved = app.is_saved(&uri).unwrap_or(false);
         let (icon, text) = if saved {
             (
@@ -1118,12 +1122,14 @@ fn item_menu_at(
     menu_separator(ui, &palette);
     match item {
         PlayableItem::Track(track) => {
-            if menu_item(
-                ui,
-                &palette,
-                Some(Icon::Radio),
-                &gettext(locale, "Go to song radio"),
-            ) {
+            if !is_local
+                && menu_item(
+                    ui,
+                    &palette,
+                    Some(Icon::Radio),
+                    &gettext(locale, "Go to song radio"),
+                )
+            {
                 app.actions.push(Action::OpenSongRadio {
                     uri: uri.clone(),
                     track: Box::new(track.clone()),
@@ -1185,12 +1191,14 @@ fn item_menu_at(
         }
     }
     menu_separator(ui, &palette);
-    if menu_item(
-        ui,
-        &palette,
-        Some(Icon::Copy),
-        &gettext(locale, "Copy link"),
-    ) {
+    if !is_local
+        && menu_item(
+            ui,
+            &palette,
+            Some(Icon::Copy),
+            &gettext(locale, "Copy link"),
+        )
+    {
         app.actions.push(Action::CopyLink(uri.clone()));
     }
     if let PlayableItem::Track(track) = item {
@@ -1228,12 +1236,14 @@ fn item_menu_at(
             );
         }
     }
-    if menu_item(
-        ui,
-        &palette,
-        Some(Icon::ExternalLink),
-        &gettext(locale, "Open in Spotify"),
-    ) {
+    if !is_local
+        && menu_item(
+            ui,
+            &palette,
+            Some(Icon::ExternalLink),
+            &gettext(locale, "Open in Spotify"),
+        )
+    {
         app.actions.push(Action::OpenInSpotify(uri));
     }
 }
@@ -1251,15 +1261,14 @@ pub fn context_menu_items(
     ui.set_min_width(200.0);
     ui.set_max_width(300.0);
     if uri == crate::local_library::URI {
+        // Spotify knows nothing of this list: only Play applies. Its page
+        // and the sidebar add Refresh after this.
         if menu_item(ui, &palette, Some(Icon::Play), &gettext(locale, "Play")) {
             app.actions.push(Action::PlayContext {
                 uri: uri.into(),
                 offset_uri: None,
                 offset_index: None,
             });
-        }
-        if menu_item(ui, &palette, None, &gettext(locale, "Refresh")) {
-            app.actions.push(Action::Reload(Page::LocalFiles));
         }
         return;
     }
@@ -2114,9 +2123,12 @@ fn track_row_contents(
     // Row interactions.
     let mut pick = None;
     let accessible_click = response.clicked() && response.interact_pointer_pos().is_none();
-    if ui.is_enabled() && response.triple_clicked() && !unavailable {
-        // The double click before it held its play for this: a third click
-        // queues the song instead of playing it.
+    // A third click queues the song instead of playing it, where it can be
+    // queued. The queue's own rows are already queued: there a double
+    // click plays at once.
+    let triple_queues = !matches!(row.context, RowContext::Queue) && app.can_queue(row.item.uri());
+    if triple_queues && ui.is_enabled() && response.triple_clicked() && !unavailable {
+        // The double click before it held its play for this.
         app.cancel_row_play(row.item.uri());
         app.actions.push(Action::AddToQueue {
             uri: row.item.uri().to_string(),
@@ -2128,7 +2140,7 @@ fn track_row_contents(
             uri: row.item.uri().to_string(),
             index: row.index as u32,
         };
-        if accessible_click {
+        if accessible_click || !triple_queues {
             app.actions.push(play);
         } else {
             // Wait out the window a third click could still land in.
