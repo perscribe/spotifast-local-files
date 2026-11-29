@@ -12,10 +12,10 @@ use crate::theme::{self, Icon, Palette};
 
 /// The gap the bar keeps between everything it lays out.
 const ITEM_SPACING: f32 = 8.0;
-/// The playlist search beside the main one: this wide at most, and shown
-/// only while each field keeps at least the minimum.
-const PLAYLIST_SEARCH_WIDTH: f32 = 260.0;
-const PLAYLIST_SEARCH_MIN: f32 = 150.0;
+/// The page's songs filter beside the main search: this wide at most, and
+/// shown only where the bar has this much room left over.
+const PAGE_FILTER_WIDTH: f32 = 260.0;
+const PAGE_FILTER_MIN: f32 = 150.0;
 /// The account avatar, and the icon in each of the three buttons beside it.
 const AVATAR_SIZE: f32 = 36.0;
 const ICON_BUTTON_ICON: f32 = 19.0;
@@ -97,6 +97,18 @@ fn topbar_fit(room: f32, controls: f32, labelled: f32, icons: f32) -> TopbarFit 
     TopbarFit {
         search: (room - controls - badges).clamp(SEARCH_MIN, ideal),
         labels,
+    }
+}
+
+/// The width of the page filter beside a `search` wide main field, from
+/// the room the bar has after its `right` end: none when what is left over
+/// is too narrow for it.
+fn page_filter_width(room: f32, right: f32, search: f32) -> f32 {
+    let spare = room - right - search - ITEM_SPACING;
+    if spare >= PAGE_FILTER_MIN {
+        spare.min(PAGE_FILTER_WIDTH)
+    } else {
+        0.0
     }
 }
 
@@ -355,23 +367,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let lead = width - ui.available_width() + window_controls.topbar_width;
             ui.ctx().data_mut(|data| data.insert_temp(lead_id(), lead));
             let fit = topbar_fit(search_room, controls, badges(true), badges(false));
-            // On a playlist, a second field searches its songs, so a song far
-            // down a long list is found without scrolling back to the header.
-            let playlist = match app.page() {
-                Page::Playlist(id) if app.playlist_pages.contains_key(id) => Some(id.clone()),
-                _ => None,
-            };
-            let playlist_width = if playlist.is_some() && fit.search >= 2.0 * PLAYLIST_SEARCH_MIN {
-                (fit.search * 0.45).min(PLAYLIST_SEARCH_WIDTH)
+            // On a page with a songs filter, a second field edits it, so a
+            // song far down a long list is found without scrolling back to
+            // the header. It takes only room the bar leaves over, so the
+            // main field keeps its width from page to page.
+            let filter_width = if app.page_filter().is_some() {
+                page_filter_width(search_room, controls + badges(fit.labels), fit.search)
             } else {
                 0.0
             };
-            let search_width = fit.search
-                - if playlist_width > 0.0 {
-                    playlist_width + ITEM_SPACING
-                } else {
-                    0.0
-                };
+            let search_width = fit.search;
             let id = egui::Id::new("global-search");
             let before = app.search.query.clone();
             let selected = egui::TextEdit::load_state(ui.ctx(), id)
@@ -414,21 +419,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 response.surrender_focus();
             }
-            if playlist_width > 0.0
-                && let Some(page) = playlist
-                    .as_deref()
-                    .and_then(|id| app.playlist_pages.get_mut(id))
+            if filter_width > 0.0
+                && let Some(text) = app.page_filter_mut()
             {
-                // The same filter as the field beside the playlist's Play button.
+                // The same filter as the field beside the page's Play button.
                 let filter = super::widgets::search_field(
                     ui,
                     &palette,
                     locale,
-                    egui::Id::new("topbar-playlist-search"),
-                    &mut page.filter,
+                    egui::Id::new("topbar-page-filter"),
+                    text,
                     &gettext(locale, "Search in playlist"),
-                    playlist_width,
+                    filter_width,
                 );
+                if std::mem::take(&mut app.filter_focus_requested) {
+                    filter.request_focus();
+                }
                 if filter.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                     filter.surrender_focus();
                 }
@@ -779,6 +785,31 @@ mod topbar_fit_tests {
         assert!(!fit.labels);
         assert_eq!(fit.search, SEARCH_MIN);
         assert!(controls + CHIP * 2.0 + fit.search <= room);
+    }
+
+    /// The page filter only takes room the bar leaves over, so moving to
+    /// or from a playlist never changes the main field's width, and it
+    /// never pushes the right end over.
+    #[test]
+    fn the_page_filter_leaves_the_main_field_and_right_end_alone() {
+        let mut room = NARROWEST_BAR;
+        let mut shown = false;
+        while room <= 2400.0 {
+            let fit = topbar_fit(room, RIGHT_CONTROLS_WIDTH, DEVICE, CHIP);
+            let right = RIGHT_CONTROLS_WIDTH + if fit.labels { DEVICE } else { CHIP };
+            let filter = page_filter_width(room, right, fit.search);
+            if filter > 0.0 {
+                shown = true;
+                assert!((PAGE_FILTER_MIN..=PAGE_FILTER_WIDTH).contains(&filter));
+                assert!(fit.search + ITEM_SPACING + filter + right <= room);
+            }
+            room += 1.0;
+        }
+        assert!(shown, "a wide bar has room for the filter");
+        assert_eq!(
+            page_filter_width(NARROWEST_BAR, RIGHT_CONTROLS_WIDTH, SEARCH_MIN),
+            0.0
+        );
     }
 
     #[test]

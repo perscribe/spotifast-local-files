@@ -68,6 +68,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         let mut picked = None;
         let mut close = false;
         let mut save = false;
+        let mut shuffle = false;
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| {
@@ -93,6 +94,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .clicked();
                 save = save_button(ui, &palette, offer_save, app.locale);
+                shuffle = shuffle_queue_button(app, ui);
             },
         );
         if let Some(tab) = picked {
@@ -103,6 +105,9 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         }
         if save {
             app.actions.push(Action::SaveQueueAsPlaylist);
+        }
+        if shuffle {
+            app.actions.push(Action::ShuffleQueue);
         }
         ui.add_space(8.0);
         // Lazy load recents when tab becomes visible.
@@ -132,8 +137,6 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                 QueueTab::Recents => recents_contents(app, ui),
             },
         );
-        let area = ui.max_rect();
-        shuffle_queue_button(app, ui, area);
     });
     let width = response.response.rect.width();
     // Adopt the drawn width only from the person's own drag. The panel
@@ -219,6 +222,7 @@ pub fn fullscreen_column(app: &mut App, ui: &mut egui::Ui) {
     let mut picked = None;
     let mut close = false;
     let mut save = false;
+    let mut shuffle = false;
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
@@ -244,6 +248,7 @@ pub fn fullscreen_column(app: &mut App, ui: &mut egui::Ui) {
             )
             .clicked();
             save = save_button(ui, &palette, offer_save, app.locale);
+            shuffle = shuffle_queue_button(app, ui);
         },
     );
     if let Some(tab) = picked {
@@ -254,6 +259,9 @@ pub fn fullscreen_column(app: &mut App, ui: &mut egui::Ui) {
     }
     if save {
         app.actions.push(Action::SaveQueueAsPlaylist);
+    }
+    if shuffle {
+        app.actions.push(Action::ShuffleQueue);
     }
     ui.add_space(8.0);
     // Lazy load recents when tab becomes visible.
@@ -283,8 +291,6 @@ pub fn fullscreen_column(app: &mut App, ui: &mut egui::Ui) {
             QueueTab::Recents => recents_contents(app, ui),
         },
     );
-    let area = ui.max_rect();
-    shuffle_queue_button(app, ui, area);
 }
 
 /// Saves the current and upcoming queue as a playlist.
@@ -306,33 +312,20 @@ fn save_button(
         .clicked()
 }
 
-/// A round button over the bottom right of the queue that plays the queue
-/// on in a fresh random order. Drawn after the rows, so it sits on top.
-fn shuffle_queue_button(app: &mut App, ui: &mut egui::Ui, area: Rect) {
-    const DIAMETER: f32 = 40.0;
-    if app.queue_tab != QueueTab::Queue || !app.can_shuffle_queue() {
-        return;
-    }
-    let palette = app.palette;
-    // Clear of the scroll bar on the right.
-    let rect = Rect::from_min_size(
-        area.right_bottom() - egui::vec2(DIAMETER + 16.0, DIAMETER + 4.0),
-        egui::Vec2::splat(DIAMETER),
-    );
-    let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
-    if theme::circle_button(
-        &mut child,
-        Icon::Shuffle,
-        DIAMETER,
-        palette.accent,
-        palette.accent_hover,
-        palette.on_accent,
-        &gettext(app.locale, "Shuffle queue"),
-    )
-    .clicked()
-    {
-        app.actions.push(Action::ShuffleQueue);
-    }
+/// Deals what comes next a fresh random order, beside Save as a playlist.
+/// It leaves Shuffle on, which the tooltip says.
+fn shuffle_queue_button(app: &App, ui: &mut egui::Ui) -> bool {
+    app.queue_tab == QueueTab::Queue
+        && app.can_shuffle_queue()
+        && theme::icon_button(
+            ui,
+            Icon::Shuffle,
+            18.0,
+            app.palette.secondary,
+            app.palette.text,
+            &gettext(app.locale, "Shuffle queue (also turns Shuffle on)"),
+        )
+        .clicked()
 }
 
 /// Clears manual rows from the active local queue.

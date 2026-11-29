@@ -825,6 +825,16 @@ pub struct App {
     mixed_context: Option<String>,
     pub local_file_rows: Arc<Vec<TableItem>>,
     pub local_files_revision: u64,
+    /// A read of the local files folder is under way.
+    pub local_files_scanning: bool,
+    /// The songs filter of the Local files page, which the top bar's field
+    /// also edits.
+    pub local_files_filter: String,
+    /// The songs filter of Liked Songs, which the top bar's field also edits.
+    pub liked_filter: String,
+    /// Ctrl+F asked for the current page's songs filter; the first field
+    /// that draws it takes the focus.
+    pub filter_focus_requested: bool,
     /// Requested shuffle mode, applied to every context until changed.
     shuffle_wanted: bool,
     /// The repeat mode saved by the last run, which the first local load
@@ -1521,6 +1531,10 @@ impl App {
             local_files: None,
             local_file_rows: Arc::new(Vec::new()),
             local_files_revision: 0,
+            local_files_scanning: false,
+            local_files_filter: String::new(),
+            liked_filter: String::new(),
+            filter_focus_requested: false,
             mixed_playback: false,
             mixed_context: None,
             shuffle_wanted: session.shuffle_on,
@@ -1603,6 +1617,7 @@ impl App {
         };
         app.local.volume = app.settings.volume;
         if let Some(folder) = app.settings.local_files_folder() {
+            app.local_files_scanning = true;
             app.backend.send(Command::ScanLocalFiles(folder));
         }
         // What was played here is on disk and needs nothing from the
@@ -3024,6 +3039,7 @@ impl App {
                         self.local_file_rows = Arc::new(crate::local_library::rows(uris.keys()));
                         self.local_files_revision = self.local_files_revision.wrapping_add(1);
                         self.local_files = Some((folder, uris));
+                        self.local_files_scanning = false;
                     }
                 }
                 Event::PlaylistCoverChosen {
@@ -7314,6 +7330,7 @@ impl App {
     fn reload(&mut self, page: Page) {
         if page == Page::LocalFiles {
             if let Some(folder) = self.settings.local_files_folder() {
+                self.local_files_scanning = true;
                 self.backend.send(Command::ScanLocalFiles(folder));
             }
             return;
@@ -11077,7 +11094,10 @@ impl App {
             && !self.targets_own_soloist()
             && !(self.soloist_recovering() && matches!(self.target(), Target::Remote(None)))
         {
-            self.toast("Select this computer to play local files");
+            self.toast(gettext(
+                self.locale,
+                "Select this computer to play local files",
+            ));
             return;
         }
         if request.context_uri.as_deref() == Some(crate::local_library::URI)
@@ -11089,7 +11109,10 @@ impl App {
                 .map(|(item, _, _)| item.uri().to_string())
                 .collect();
             if request.uris.is_empty() {
-                self.toast("Choose a folder with playable local files in Settings");
+                self.toast(gettext(
+                    self.locale,
+                    "Choose a folder with playable local files in Settings",
+                ));
                 return;
             }
         }
@@ -12685,6 +12708,27 @@ impl App {
         Some(request)
     }
 
+    /// The songs filter of the page on screen, for a page that has one:
+    /// a playlist, Liked Songs or Local files.
+    pub fn page_filter(&self) -> Option<&String> {
+        match self.page() {
+            Page::Playlist(id) => self.playlist_pages.get(id).map(|page| &page.filter),
+            Page::LikedSongs => Some(&self.liked_filter),
+            Page::LocalFiles => Some(&self.local_files_filter),
+            _ => None,
+        }
+    }
+
+    /// [`App::page_filter`], to edit.
+    pub fn page_filter_mut(&mut self) -> Option<&mut String> {
+        match &self.history[self.history_index] {
+            Page::Playlist(id) => self.playlist_pages.get_mut(id).map(|page| &mut page.filter),
+            Page::LikedSongs => Some(&mut self.liked_filter),
+            Page::LocalFiles => Some(&mut self.local_files_filter),
+            _ => None,
+        }
+    }
+
     /// Whether the queue panel offers to shuffle what comes next.
     pub fn can_shuffle_queue(&self) -> bool {
         self.now_playing().is_some() && self.queue.get().is_some_and(|queue| queue.queue.len() > 1)
@@ -13192,6 +13236,7 @@ impl App {
         self.local_files = None;
         self.local_file_rows = Arc::new(Vec::new());
         self.local_files_revision = self.local_files_revision.wrapping_add(1);
+        self.local_files_scanning = folder.is_some();
         if let Some(folder) = folder {
             self.backend.send(Command::ScanLocalFiles(folder));
         }
@@ -13704,6 +13749,7 @@ impl App {
                 | Action::OpenUri(_)
                 | Action::OpenLink(_)
                 | Action::FocusSearch
+                | Action::FocusFilter
                 | Action::Back
                 | Action::Forward
                 | Action::SignOut
@@ -14512,6 +14558,16 @@ impl App {
                 self.search.focus_requested = true;
                 if !matches!(self.page(), Page::Search) {
                     self.open(Page::Search);
+                }
+            }
+            Action::FocusFilter => {
+                if self.page_filter().is_some() {
+                    self.filter_focus_requested = true;
+                } else {
+                    self.search.focus_requested = true;
+                    if !matches!(self.page(), Page::Search) {
+                        self.open(Page::Search);
+                    }
                 }
             }
             Action::LoadMore(page) => self.load_more(page),
@@ -36250,9 +36306,7 @@ mod tests {
                     app.library.liked.next_offset = None;
                     app.library.liked.revision += 1;
                     if let Some(filter) = filter {
-                        ctx.data_mut(|data| {
-                            data.insert_temp(egui::Id::new("liked-filter"), filter.to_string())
-                        });
+                        app.liked_filter = filter.to_string();
                     }
                 } else {
                     let list = app.playlist_pages.get_mut("pl1").unwrap();
