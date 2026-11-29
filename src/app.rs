@@ -7405,13 +7405,7 @@ impl App {
                 if let Some(playlist) = self.playlist_pages.get_mut(id) {
                     playlist.items.loading = true;
                     playlist.items.error = None;
-                    // Once the rechecks gave up, a refresh asked for by hand
-                    // reads the list as Spotify has it rather than waiting
-                    // again for a version that may never come back.
-                    let confirmation_gave_up = playlist.snapshot_rechecks > 3;
-                    if playlist.pending_writes > 0
-                        || (playlist.optimistic_snapshot.is_some() && !confirmation_gave_up)
-                    {
+                    if playlist.pending_writes > 0 || playlist.optimistic_snapshot.is_some() {
                         // A refresh must not turn pre-write rows into a new,
                         // apparently current generation. Wait for the write's
                         // metadata confirmation before asking for rows.
@@ -33367,27 +33361,6 @@ mod tests {
         let page = &app.playlist_pages["best"];
         assert_eq!(page.optimistic_snapshot, None, "the write is in there");
         assert_eq!(page.snapshot_recheck_at, None);
-    }
-
-    #[test]
-    fn refreshing_after_the_rechecks_gave_up_reads_the_list_again() {
-        let mut app = headless_app();
-        let id = "lagging";
-        let page = app.playlist_pages.entry(id.to_string()).or_default();
-        page.optimistic_snapshot = Some("written".into());
-        page.snapshot_rechecks = 4;
-        app.load_more(Page::Playlist(id.into()));
-        assert!(app.playlist_pages[id].items.error.is_some());
-
-        app.retry_window(Page::Playlist(id.into()));
-        let page = &app.playlist_pages[id];
-        assert_eq!(page.optimistic_snapshot, None);
-        assert!(page.items.error.is_none());
-        assert_eq!(
-            app.backend.take_playlist_item_requests().len(),
-            1,
-            "the rows are asked for again"
-        );
     }
 
     #[test]
