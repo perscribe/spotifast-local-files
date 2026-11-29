@@ -1335,6 +1335,9 @@ pub enum Action {
     SetSearchFilter(SearchFilter),
     SetTopPeriod(TopPeriod),
     FocusSearch,
+    /// Ctrl+F: the current page's songs filter, or the search field on a
+    /// page without one.
+    FocusFilter,
     LoadMore(Page),
     LoadWindow {
         page: Page,

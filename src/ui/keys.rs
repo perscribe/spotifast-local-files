@@ -73,7 +73,17 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
                 Action::ToggleQueuePanel,
             );
         }
-        key(Modifiers::COMMAND, Key::F, Action::FocusSearch);
+        // Ctrl+F finds a song on a page that lists them behind a filter;
+        // elsewhere, like / and Ctrl+K, it searches Spotify.
+        key(
+            Modifiers::COMMAND,
+            Key::F,
+            if app.page_filter().is_some() {
+                Action::FocusFilter
+            } else {
+                Action::FocusSearch
+            },
+        );
         key(Modifiers::COMMAND, Key::B, Action::ToggleSidebar);
         key(Modifiers::COMMAND, Key::Comma, Action::Open(Page::Settings));
         key(Modifiers::COMMAND, Key::Q, Action::Quit);
@@ -109,6 +119,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             Key::K,
             Action::ToggleWinampMilkdrop,
         );
+        // After Ctrl+Shift+K, which it would otherwise take.
+        key(Modifiers::COMMAND, Key::K, Action::FocusSearch);
         key(
             Modifiers::COMMAND,
             Key::Slash,
@@ -329,6 +341,11 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
         ),
         (keys("Delete"), gettext(locale, "Remove from this playlist")),
         (
+            // Translators: Translate "Triple-click". It is a mouse gesture, not a key.
+            gettext(locale, "Triple-click"),
+            gettext(locale, "Song list: add the song to the queue"),
+        ),
+        (
             keys(platform_shortcut("Ctrl+A", "Cmd+A")),
             gettext(locale, "Song list: select all"),
         ),
@@ -347,12 +364,16 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
         (
             if cfg!(target_os = "macos") {
                 // Translators: Keep the key names. Only the word "or" is translated.
-                gettext(locale, "Cmd+F  or  /")
+                gettext(locale, "Cmd+K  or  /")
             } else {
                 // Translators: Keep the key names. Only the word "or" is translated.
-                gettext(locale, "Ctrl+F  or  /")
+                gettext(locale, "Ctrl+K  or  /")
             },
             gettext(locale, "Search"),
+        ),
+        (
+            keys(platform_shortcut("Ctrl+F", "Cmd+F")),
+            gettext(locale, "Search in playlist, or search on other pages"),
         ),
         (
             keys(SIDEBAR_SHORTCUT),
@@ -827,6 +848,33 @@ mod tests {
             format!("{:?}", [Action::FocusSearch]),
             "the search shortcut is not taken by plain F"
         );
+        assert_eq!(
+            press(&mut app, Key::K, command),
+            format!("{:?}", [Action::FocusSearch]),
+            "Ctrl+K searches Spotify"
+        );
+        assert_eq!(
+            press(&mut app, Key::K, command | Modifiers::SHIFT),
+            format!("{:?}", [Action::ToggleWinampMilkdrop]),
+            "Ctrl+K does not take MilkDrop's Ctrl+Shift+K"
+        );
+        app.open(Page::LikedSongs);
+        assert_eq!(
+            press(&mut app, Key::F, command),
+            format!("{:?}", [Action::FocusFilter]),
+            "on a page with a songs filter, Ctrl+F goes to the filter"
+        );
+        assert_eq!(
+            press(&mut app, Key::K, command),
+            format!("{:?}", [Action::FocusSearch]),
+            "Ctrl+K still searches Spotify there"
+        );
+        assert_eq!(
+            press(&mut app, Key::Slash, Modifiers::NONE),
+            format!("{:?}", [Action::FocusSearch]),
+            "/ still searches Spotify there"
+        );
+        app.open(Page::Home);
         assert_eq!(
             press(&mut app, Key::F, Modifiers::NONE),
             format!("{:?}", [Action::SetLyricsFullscreen(true)]),

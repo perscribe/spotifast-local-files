@@ -507,15 +507,20 @@ pub fn actions_row(
         }
         if let Some(filter) = filter {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::search_field(
+                let field = widgets::search_field(
                     ui,
                     &palette,
                     locale,
                     egui::Id::new(("collection-filter", actions.name)),
                     filter,
-                    &gettext(locale, "Filter"),
+                    // The same words as the top bar's field for this filter.
+                    &gettext(locale, "Search in playlist"),
                     220.0,
                 );
+                // Ctrl+F, when the top bar had no room for its own field.
+                if std::mem::take(&mut app.filter_focus_requested) {
+                    field.request_focus();
+                }
             });
         }
     });
@@ -2514,7 +2519,12 @@ fn extend_liked_rows(app: &mut App, revision: u64, names: u64) -> Option<Arc<Vec
 pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
     let items = Arc::clone(&app.local_file_rows);
     let locale = app.locale;
+    let palette = app.palette;
     let title = gettext(locale, "Local files");
+    let has_folder = app.settings.local_files_folder().is_some();
+    // The first read of a folder has no rows to show yet; a refresh keeps
+    // the ones it has until the new list arrives.
+    let scanning = has_folder && (app.local_files_scanning || app.local_files.is_none());
     hero(
         app,
         ui,
@@ -2524,7 +2534,11 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
             kind: gettext(locale, "Playlist"),
             title: &title,
             description: Some(
-                "Songs on this computer. Right-click a song to add it to another playlist.".into(),
+                gettext(
+                    locale,
+                    "Songs on this computer. Right-click a song to add it to another playlist.",
+                )
+                .into_owned(),
             ),
             byline: vec![(
                 songs_and_duration(locale, items.len() as u32, total_duration(&items)),
@@ -2535,10 +2549,7 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
             round: false,
         },
     );
-    let filter_id = egui::Id::new("local-files-filter");
-    let mut filter = ui
-        .data(|data| data.get_temp::<String>(filter_id))
-        .unwrap_or_default();
+    let mut filter = std::mem::take(&mut app.local_files_filter);
     let needle = filter.trim().to_lowercase();
     let sort = app.table_sorts.get(&Page::LocalFiles).copied();
     let view = prepare_table_view(
@@ -2563,31 +2574,43 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
             saved_icons: (Icon::Heart, Icon::HeartFilled),
             saved_tooltips: Default::default(),
             owned_playlist: None,
-            reload: None,
+            reload: has_folder.then_some((Page::LocalFiles, scanning)),
             name: &title,
             save_radio: None,
             plays_shown_rows: true,
         },
         Some(&mut filter),
     );
-    ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
-    ui.horizontal(|ui| {
-        if ui.button(gettext(locale, "Choose folder")).clicked() {
+    app.local_files_filter.clone_from(&filter);
+    if items.is_empty() && !scanning {
+        let (title, body) = if has_folder {
+            (
+                gettext(locale, "No songs in this folder"),
+                gettext(
+                    locale,
+                    "Add songs to the folder and refresh, or choose another folder.",
+                ),
+            )
+        } else {
+            (
+                gettext(locale, "No folder chosen"),
+                gettext(locale, "Choose a folder to see the songs on this computer."),
+            )
+        };
+        widgets::empty_state(ui, &palette, Icon::Monitor, &title, &body);
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            if theme::pill_button(ui, &palette, &gettext(locale, "Choose folder"), true).clicked() {
+                app.actions.push(Action::ChooseLocalFilesFolder);
+            }
+        });
+        return;
+    }
+    if !items.is_empty() {
+        if theme::pill_button(ui, &palette, &gettext(locale, "Choose folder"), false).clicked() {
             app.actions.push(Action::ChooseLocalFilesFolder);
         }
-        if ui.button(gettext(locale, "Refresh")).clicked() {
-            app.actions.push(Action::Reload(Page::LocalFiles));
-        }
-    });
-    if items.is_empty() {
-        let text = if app.settings.local_files_folder().is_none() {
-            "Choose a folder to see your local songs here."
-        } else if app.local_files.is_none() {
-            "Scanning local files…"
-        } else {
-            "No supported songs found. Choose another folder or refresh after adding files."
-        };
-        ui.label(text);
+        ui.add_space(12.0);
     }
     table(
         app,
@@ -2606,7 +2629,7 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
             show_added_by: false,
             show_plays: false,
             page: Page::LocalFiles,
-            loading: false,
+            loading: scanning,
             error: None,
             can_load_more: false,
             filter: &filter,
@@ -2674,10 +2697,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         .user
         .as_ref()
         .map(|user| format!("spotify:user:{}:collection", user.id));
-    let filter_id = egui::Id::new("liked-filter");
-    let mut filter = ui
-        .data(|data| data.get_temp::<String>(filter_id))
-        .unwrap_or_default();
+    let mut filter = std::mem::take(&mut app.liked_filter);
     let needle = filter.trim().to_lowercase();
     let sort = app.table_sorts.get(&Page::LikedSongs).copied();
     let table_view = prepare_table_view(
@@ -2710,7 +2730,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
     } else {
         actions_row(app, ui, actions, Some(&mut filter));
     }
-    ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+    app.liked_filter.clone_from(&filter);
     let uris: Arc<[String]> = items
         .iter()
         .map(|(item, _, _)| item.uri().to_string())
