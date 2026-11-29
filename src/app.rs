@@ -3629,6 +3629,8 @@ impl App {
                 }
             }
             Page::Search => {}
+            // Shows only what Home already holds.
+            Page::HomeShelf(_) => {}
             Page::LikedSongs => {
                 if !self.liked_songs.cache_checked {
                     self.ensure_liked_songs();
@@ -6456,6 +6458,8 @@ impl App {
                 }
             }
             Page::Search => {}
+            // Shows only what Home already holds.
+            Page::HomeShelf(_) => {}
             Page::LikedSongs => self.ensure_liked_songs(),
             Page::LocalFiles => {}
             Page::Albums => {

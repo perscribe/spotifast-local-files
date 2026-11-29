@@ -13835,4 +13835,81 @@ mod tests {
             }
         }
     }
+
+    /// A Home shelf with more cards than fit offers Show all, which opens
+    /// every card it already holds as a grid; Back returns to Home.
+    #[test]
+    fn show_all_opens_a_home_shelf_as_a_grid() {
+        let (ctx, mut app) = accessible_app("show-all");
+        app.open(Page::Home);
+        let size = egui::vec2(1280.0, 800.0);
+        let mut tree = None;
+        for _ in 0..2 {
+            tree = Some(drawn_frame(&ctx, &mut app, size, vec![]).1);
+        }
+        let tree = tree.unwrap();
+        let links: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Show all"))
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(!links.is_empty(), "an overflowing shelf offers Show all");
+        let _ = drawn_frame(
+            &ctx,
+            &mut app,
+            size,
+            vec![accessible_action(
+                links[0],
+                egui::accesskit::Action::Click,
+                None,
+            )],
+        );
+        let _ = drawn_frame(&ctx, &mut app, size, vec![]);
+        let Page::HomeShelf(shelf) = app.page().clone() else {
+            panic!("Show all opens the shelf, not {:?}", app.page());
+        };
+        use crate::model::HomeShelf;
+        let names: Vec<String> = match shelf {
+            HomeShelf::MadeForYou | HomeShelf::TopMixes => {
+                let playlists = if shelf == HomeShelf::MadeForYou {
+                    &app.home.made_for_you
+                } else {
+                    &app.home.top_mixes
+                };
+                playlists
+                    .get()
+                    .unwrap()
+                    .iter()
+                    .map(|playlist| playlist.name.clone())
+                    .collect()
+            }
+            HomeShelf::TopArtists => app
+                .home
+                .top_artists
+                .get()
+                .unwrap()
+                .iter()
+                .map(|artist| artist.name.clone())
+                .collect(),
+            HomeShelf::RecentlyPlayed | HomeShelf::Podcasts => Vec::new(),
+        };
+        assert!(
+            !names.is_empty() || shelf == HomeShelf::Podcasts || shelf == HomeShelf::RecentlyPlayed
+        );
+        let (drawn, _) = drawn_frame(&ctx, &mut app, egui::vec2(1280.0, 2400.0), vec![]);
+        for name in &names {
+            assert!(
+                drawn.iter().any(|(text, _)| text == name),
+                "the grid shows {name}"
+            );
+        }
+        app.apply(Action::Back, &ctx);
+        assert_eq!(app.page(), &Page::Home);
+        assert_eq!(
+            Page::decode(&Page::HomeShelf(shelf).encode()),
+            Some(Page::HomeShelf(shelf))
+        );
+        app.backend.shutdown();
+    }
 }

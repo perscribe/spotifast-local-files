@@ -126,8 +126,52 @@ pub enum Page {
     /// Spotify's radio seeded by a song, playlist, album, or artist, by the
     /// seed's URI.
     Radio(String),
+    /// Every card of one Home shelf, as a grid.
+    HomeShelf(HomeShelf),
     Queue,
     Settings,
+}
+
+/// A Home shelf whose cards can open as a page of their own. The page
+/// shows the cards Home already holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HomeShelf {
+    MadeForYou,
+    TopMixes,
+    RecentlyPlayed,
+    Podcasts,
+    TopArtists,
+}
+
+impl HomeShelf {
+    pub const ALL: [HomeShelf; 5] = [
+        Self::MadeForYou,
+        Self::TopMixes,
+        Self::RecentlyPlayed,
+        Self::Podcasts,
+        Self::TopArtists,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MadeForYou => "made-for-you",
+            Self::TopMixes => "top-mixes",
+            Self::RecentlyPlayed => "recent",
+            Self::Podcasts => "podcasts",
+            Self::TopArtists => "top-artists",
+        }
+    }
+
+    pub fn title(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
+        use crate::i18n::gettext;
+        match self {
+            Self::MadeForYou => gettext(locale, "Made for you"),
+            Self::TopMixes => gettext(locale, "Your top mixes"),
+            Self::RecentlyPlayed => gettext(locale, "Recently played"),
+            Self::Podcasts => gettext(locale, "Your podcasts"),
+            Self::TopArtists => gettext(locale, "Your top artists"),
+        }
+    }
 }
 
 impl Page {
@@ -148,6 +192,7 @@ impl Page {
             Page::Artist(id) => format!("artist:{id}"),
             Page::Show(id) => format!("show:{id}"),
             Page::Radio(seed) => format!("radio:{seed}"),
+            Page::HomeShelf(shelf) => format!("home-shelf:{}", shelf.key()),
             Page::Queue => "queue".into(),
             Page::Settings => "settings".into(),
         }
@@ -175,6 +220,9 @@ impl Page {
                     "artist" => Page::Artist(id.into()),
                     "show" => Page::Show(id.into()),
                     "radio" if crate::util::station_uri(id).is_some() => Page::Radio(id.into()),
+                    "home-shelf" => {
+                        Page::HomeShelf(HomeShelf::ALL.into_iter().find(|shelf| shelf.key() == id)?)
+                    }
                     _ => return None,
                 }
             }
