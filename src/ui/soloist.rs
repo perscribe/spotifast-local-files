@@ -473,7 +473,7 @@ fn starting(app: &mut App, ui: &mut egui::Ui) {
             ),
         );
         ui.add_space(12.0);
-        if theme::pill_button(ui, &palette, &gettext(locale, "Try again"), false).clicked() {
+        if theme::pill_button(ui, &palette, &gettext(locale, "Retry"), false).clicked() {
             app.actions.push(Action::RetrySoloist);
         }
     }

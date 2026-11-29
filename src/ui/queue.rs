@@ -389,7 +389,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     match &app.queue {
         Loadable::Loaded(_) => {}
         Loadable::Loading | Loadable::NotLoaded => {
-            widgets::loading_row(ui, &palette, app.locale);
+            widgets::skeleton_rows(ui, &palette, app.locale, 6);
             return;
         }
         Loadable::Failed(error) => {
@@ -453,14 +453,14 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                 number: Some(1),
                 item: current,
                 context: &context,
-                show_cover: true,
+                show_cover: queue_cover(app, compact),
                 show_album: !compact,
                 added_at: None,
                 added_by: None,
                 show_added_by: false,
                 show_plays: false,
                 compact,
-                thin: false,
+                thin: app.settings.tracklist_compact,
                 shift: 0.0,
                 picked: false,
                 picked_songs: &[],
@@ -488,7 +488,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
         );
         return;
     }
-    let row_height = if compact {
+    let row_height = if app.settings.tracklist_compact {
+        theme::THIN_ROW_HEIGHT
+    } else if compact {
         theme::COMPACT_ROW_HEIGHT
     } else {
         theme::ROW_HEIGHT
@@ -643,7 +645,7 @@ fn recents_contents(app: &mut App, ui: &mut egui::Ui) {
 
     if items.is_empty() {
         if loading {
-            widgets::loading_row(ui, &palette, app.locale);
+            widgets::skeleton_rows(ui, &palette, app.locale, 6);
             return;
         }
         if let Some(err) = error {
@@ -674,7 +676,7 @@ fn recents_contents(app: &mut App, ui: &mut egui::Ui) {
                 &gettext(app.locale, "Played songs appear here."),
             );
         } else {
-            widgets::loading_row(ui, &palette, app.locale);
+            widgets::skeleton_rows(ui, &palette, app.locale, 6);
         }
         return;
     }
@@ -699,7 +701,12 @@ fn recents_contents(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(6.0);
     }
 
-    let row_height = theme::COMPACT_ROW_HEIGHT;
+    let thin = app.settings.tracklist_compact;
+    let row_height = if thin {
+        theme::THIN_ROW_HEIGHT
+    } else {
+        theme::COMPACT_ROW_HEIGHT
+    };
     // Build PlayableItems on the fly; virtual_rows needs stable index.
     widgets::virtual_rows(ui, items.len(), row_height, |ui, index| {
         let entry = &items[index];
@@ -714,6 +721,7 @@ fn recents_contents(app: &mut App, ui: &mut egui::Ui) {
                 number: None,
                 item: &item,
                 context: &context,
+                // The narrow row's cover carries its play control.
                 show_cover: true,
                 show_album: false,
                 added_at: entry.played_at.as_deref(),
@@ -721,7 +729,7 @@ fn recents_contents(app: &mut App, ui: &mut egui::Ui) {
                 show_added_by: false,
                 show_plays: false,
                 compact: true,
-                thin: false,
+                thin,
                 shift: 0.0,
                 picked: false,
                 picked_songs: &[],
@@ -759,6 +767,13 @@ fn recents_contents(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Whether a queue row shows its cover. The compact track list leaves
+/// covers out, except in the narrow panel, where the cover carries the
+/// row's play control.
+fn queue_cover(app: &App, compact: bool) -> bool {
+    compact || !app.settings.tracklist_compact
+}
+
 /// One row of the queue, numbered and indexed by its place in the whole
 /// queue, whichever section it sits in. `shift` parts rows around the slot
 /// a dragged row would land in, in the "Playing next" section only.
@@ -779,14 +794,14 @@ fn queue_row(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool, shif
             number: Some(index + 1),
             item: &item,
             context: &RowContext::Queue,
-            show_cover: true,
+            show_cover: queue_cover(app, compact),
             show_album: !compact,
             added_at: None,
             added_by: None,
             show_added_by: false,
             show_plays: false,
             compact,
-            thin: false,
+            thin: app.settings.tracklist_compact,
             shift,
             picked: false,
             picked_songs: &[],

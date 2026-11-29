@@ -36,7 +36,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         widgets::loading_row(ui, &palette, app.locale);
     }
     if let Some(error) = app.search.error.clone() {
-        widgets::error_row(ui, app, &error, None);
+        widgets::error_row(ui, app, &error, Some(Page::Search));
     }
     let results = match &app.search.results {
         Loadable::Loaded(results) => results.clone(),
@@ -49,7 +49,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         Loadable::Failed(error) => {
             let error = error.clone();
             if app.search.error.is_none() {
-                widgets::error_row(ui, app, &error, None);
+                widgets::error_row(ui, app, &error, Some(Page::Search));
             }
             return;
         }
@@ -210,7 +210,7 @@ fn all(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
                     Some(album.uri.clone()),
                     Page::Album(album.id.clone()),
                     |ui, app| {
-                        widgets::context_menu_items(ui, app, &album.uri, &album.name, None);
+                        widgets::album_menu_items(ui, app, album);
                     },
                 );
             } else if let Some(playlist) = results
@@ -461,14 +461,16 @@ fn songs(app: &mut App, ui: &mut egui::Ui, results: &SearchResults, limit: usize
                 number: None,
                 item,
                 context: &context,
-                show_cover: true,
+                // The All tab's few songs keep their heart and menu like
+                // every other song list; only the queue panel is narrow.
+                show_cover: !app.settings.tracklist_compact,
                 show_album: limit == usize::MAX,
                 added_at: None,
                 added_by: None,
                 show_added_by: false,
                 show_plays: false,
-                compact: limit != usize::MAX,
-                thin: false,
+                compact: false,
+                thin: app.settings.tracklist_compact,
                 shift: 0.0,
                 picked: false,
                 picked_songs: &[],
@@ -578,7 +580,7 @@ fn album_card(app: &mut App, ui: &mut egui::Ui, album: &crate::api::models::Albu
         .id(ui.make_persistent_id(("search-album-menu", &album.uri)))
         .frame(widgets::menu_frame(&app.palette))
         .show(|ui| {
-            widgets::context_menu_items(ui, app, &album.uri, &album.name, None);
+            widgets::album_menu_items(ui, app, album);
         });
 }
 
@@ -686,6 +688,8 @@ fn playlists_grid(app: &mut App, ui: &mut egui::Ui, results: &SearchResults) {
 }
 
 fn show_card(app: &mut App, ui: &mut egui::Ui, show: &crate::api::models::Show) {
+    let context_here = app.playing_context_uri().as_deref() == Some(show.uri.as_str());
+    let playing_here = context_here && app.believed_playing();
     let card_art = app.art_px(widgets::CARD_ART);
     let card = widgets::card(
         ui,
@@ -693,8 +697,19 @@ fn show_card(app: &mut App, ui: &mut egui::Ui, show: &crate::api::models::Show) 
         pick_image(&show.images, card_art),
         &show.name,
         &show.publisher,
-        widgets::CardCover::default(),
+        widgets::CardCover::square(playing_here),
     );
+    if card.play {
+        if context_here {
+            app.actions.push(Action::TogglePlay);
+        } else {
+            app.actions.push(Action::PlayContext {
+                uri: show.uri.clone(),
+                offset_uri: None,
+                offset_index: None,
+            });
+        }
+    }
     if card.clicked {
         app.actions.push(Action::Open(Page::Show(show.id.clone())));
     }

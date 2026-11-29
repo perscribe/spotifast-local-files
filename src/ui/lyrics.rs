@@ -177,8 +177,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(8.0);
             theme::text(ui, message, theme::regular(13.0), palette.secondary);
             ui.add_space(8.0);
-            if theme::pill_button(ui, &palette, &gettext(app.locale, "Try again"), false).clicked()
-            {
+            if theme::pill_button(ui, &palette, &gettext(app.locale, "Retry"), false).clicked() {
                 app.request_lyrics();
             }
             return;
@@ -492,7 +491,7 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
                     .max_rect(retry)
                     .layout(Layout::top_down(Align::Center)),
             );
-            let label = gettext(app.locale, "Try again");
+            let label = gettext(app.locale, "Retry");
             if theme::pill_button(&mut retry_ui, &theme::Palette::dark(), &label, false).clicked() {
                 app.actions.push(Action::RetryLyrics);
             }
@@ -828,8 +827,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(8.0);
             theme::text(ui, message, theme::regular(13.0), palette.text);
             ui.add_space(8.0);
-            if theme::pill_button(ui, &palette, &gettext(app.locale, "Try again"), false).clicked()
-            {
+            if theme::pill_button(ui, &palette, &gettext(app.locale, "Retry"), false).clicked() {
                 app.actions.push(Action::RetryLyrics);
             }
             return;

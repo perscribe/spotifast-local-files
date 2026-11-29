@@ -108,9 +108,11 @@ You can rename it in Settings.
   and **Delete**. Opening a menu does not start playback.
   In **Add to playlist**, type a playlist name to find it, or choose
   **New playlist**. Typing chooses the first match, so `Enter` adds to it;
-  the up and down arrows choose another. You can add one song or a selection.
-  If the playlist already contains the song, Spotifast asks before adding
-  another copy.
+  the up and down arrows choose another. You can add one song, a selection,
+  or a whole album or playlist from its own menu, which also offers **Add to
+  queue**; an album's menu goes to its artist too. If the playlist already
+  contains the song, Spotifast asks before adding another copy. Anything in
+  Your Library has **Pin to top** in its menu wherever it appears.
 - **The heart likes, then adds to a playlist.** In the player bar, the heart
   saves the playing song to Liked Songs. Once it is liked, the heart opens
   **Add to playlist** instead, as in Spotify, with **Remove from Liked Songs**

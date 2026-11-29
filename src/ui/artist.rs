@@ -108,7 +108,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                 }
                 Loadable::Failed(error) => {
                     let error = error.clone();
-                    widgets::error_row(ui, app, &error, None);
+                    widgets::error_row(ui, app, &error, Some(Page::Artist(id.to_string())));
                 }
             }
             ui.add_space(20.0);
@@ -195,22 +195,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                                 egui::Popup::context_menu(&card.response)
                                     .id(ui.make_persistent_id(("discography-menu", &album.uri)))
                                     .frame(widgets::menu_frame(&palette))
-                                    .show(|ui| {
-                                        widgets::context_menu_items(
-                                            ui,
-                                            app,
-                                            &album.uri,
-                                            &album.name,
-                                            None,
-                                        )
-                                    });
+                                    .show(|ui| widgets::album_menu_items(ui, app, album));
+                            }
+                            // More of the discography on its way takes the
+                            // shape of the cards it will become.
+                            if list.loading {
+                                widgets::skeleton_cards(ui, &palette, app.locale, 6, false);
                             }
                         });
                         if list.loading {
-                            widgets::loading_row(ui, &palette, app.locale);
+                            // The placeholders above stand for what is coming.
                         } else if let Some(error) = &list.error {
                             let error = error.clone();
-                            widgets::error_row(ui, app, &error, None);
+                            widgets::error_row(ui, app, &error, Some(Page::Artist(id.to_string())));
                         } else if list.items.is_empty() {
                             theme::subtle(
                                 ui,

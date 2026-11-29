@@ -1240,6 +1240,22 @@ pub enum Action {
         playlist_name: String,
         items: Vec<PlayableItem>,
     },
+    /// Add every song of an album or playlist, named by `uri`, to a
+    /// playlist, reading the songs first when they are not all loaded.
+    AddContextToPlaylist {
+        uri: String,
+        label: String,
+        playlist_id: String,
+        playlist_name: String,
+    },
+    /// Open the new playlist dialog, then fill the playlist it creates with
+    /// the songs of the album or playlist `uri`.
+    NewPlaylistFromContext {
+        uri: String,
+        label: String,
+    },
+    /// Read the library's playlists again after a failed load.
+    ReloadPlaylists,
     /// Copy dragged songs into an open playlist at an absolute position.
     InsertInPlaylist {
         playlist_id: String,

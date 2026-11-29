@@ -447,7 +447,7 @@ fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
         .id(ui.make_persistent_id(("home-new-releases-menu", &album.uri)))
         .frame(widgets::menu_frame(&palette))
         .show(|ui| {
-            widgets::context_menu_items(ui, app, &album.uri, &album.name, None);
+            widgets::album_menu_items(ui, app, album);
         });
 }
 
@@ -553,8 +553,11 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
         "recent",
         &gettext(app.locale, "Recently played"),
         |ui| {
+            let current = app.current_track_uri();
+            let playing = app.believed_playing();
             for entry in &tracks {
                 let track = &entry.track;
+                let song_here = current.as_deref() == Some(track.uri.as_str());
                 let card_art = app.art_px(widgets::CARD_ART);
                 let card = widgets::card(
                     ui,
@@ -562,13 +565,17 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
                     track.image(card_art),
                     &track.name,
                     &track.artist_names(),
-                    widgets::CardCover::square(false),
+                    widgets::CardCover::square(song_here && playing),
                 );
                 if card.play {
-                    app.actions.push(Action::PlayUris {
-                        uris: vec![track.uri.clone()],
-                        index: 0,
-                    });
+                    if song_here {
+                        app.actions.push(Action::TogglePlay);
+                    } else {
+                        app.actions.push(Action::PlayUris {
+                            uris: vec![track.uri.clone()],
+                            index: 0,
+                        });
+                    }
                 }
                 if card.clicked
                     && let Some(album) = &track.album
@@ -690,7 +697,10 @@ fn podcasts(app: &mut App, ui: &mut egui::Ui) {
         "podcasts",
         &gettext(app.locale, "Your podcasts"),
         |ui| {
+            let current = app.current_track_uri();
+            let playing = app.believed_playing();
             for (show, episode, reason) in &episodes {
+                let episode_here = current.as_deref() == Some(episode.uri.as_str());
                 let subtitle = match reason {
                     EpisodeReason::Continue { left_ms } => {
                         // Translators: {time} is the time left in an episode, such as 12 min; {show} is the podcast's name.
@@ -714,13 +724,17 @@ fn podcasts(app: &mut App, ui: &mut egui::Ui) {
                         .or_else(|| pick_image(&show.images, card_art)),
                     &episode.name,
                     &subtitle,
-                    widgets::CardCover::square(false),
+                    widgets::CardCover::square(episode_here && playing),
                 );
                 if card.play {
-                    app.actions.push(Action::PlayEpisode {
-                        uri: episode.uri.clone(),
-                        resume_ms: episode.resume_ms(),
-                    });
+                    if episode_here {
+                        app.actions.push(Action::TogglePlay);
+                    } else {
+                        app.actions.push(Action::PlayEpisode {
+                            uri: episode.uri.clone(),
+                            resume_ms: episode.resume_ms(),
+                        });
+                    }
                 }
                 if card.clicked && !show.id.is_empty() {
                     app.actions.push(Action::Open(Page::Show(show.id.clone())));
@@ -927,7 +941,7 @@ fn top_tracks(app: &mut App, ui: &mut egui::Ui) {
     let tracks = match tracks {
         Loadable::Loaded(tracks) => tracks,
         Loadable::Loading | Loadable::NotLoaded => {
-            widgets::loading_row(ui, &palette, app.locale);
+            widgets::skeleton_rows(ui, &palette, app.locale, 5);
             ui.add_space(12.0);
             return;
         }
