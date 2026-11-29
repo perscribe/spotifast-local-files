@@ -718,11 +718,11 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
 /// reflecting the visible rows. Text search stays flat so matches in
 /// collapsed folders remain reachable. Liked Songs belongs to the account.
 fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<Entry>) {
-    if app.settings.local_files_folder().is_some()
-        && (needle.is_empty() || "local files".contains(needle))
-    {
+    let query = crate::text_match::Query::new(needle);
+    let local_files = gettext(app.locale, "Local files");
+    if app.settings.local_files_folder().is_some() && query.matches(&local_files) {
         let mut local = liked_entry(app);
-        local.name = gettext(app.locale, "Local files").into_owned();
+        local.name = local_files.into_owned();
         local.subtitle = app.locale.song_count(app.local_file_rows.len() as u32);
         local.grid_subtitle = local.subtitle.clone();
         local.page = Page::LocalFiles;
@@ -731,7 +731,7 @@ fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<E
         entries.push(local);
     }
     let liked = liked_entry(app);
-    if needle.is_empty() || liked.name.to_lowercase().contains(needle) {
+    if query.matches(&liked.name) {
         entries.push(liked);
     }
     let user_id = app.user_id().filter(|id| !id.is_empty());
@@ -745,14 +745,14 @@ fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<E
             .any(|row| matches!(row, crate::player::RootlistEntry::FolderStart { .. })),
         _ => false,
     };
-    if folders && needle.is_empty() {
+    if folders && query.is_empty() {
         folder_rows(app, user_id.unwrap_or(""), entries);
     } else if let Some(playlists) = app.library.playlists.get() {
         for (index, playlist) in playlists.iter().enumerate() {
             if app.settings.library_by_you && !user_id.is_some_and(|id| playlist.owned_by(id)) {
                 continue;
             }
-            if !needle.is_empty() && !playlist.name.to_lowercase().contains(needle) {
+            if !query.matches(&playlist.name) {
                 continue;
             }
             entries.push(playlist_entry(
@@ -1266,7 +1266,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
         }
     }
 
-    let needle = app.library.filter.trim().to_lowercase();
+    let query = crate::text_match::Query::new(&app.library.filter);
+    let needle = query.as_str();
     let mut entries: Vec<Entry> = Vec::new();
     let art = EntryArt::of(app);
     let mut loading = false;
@@ -1274,7 +1275,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     let mut more_page: Option<Page> = None;
     match filter {
         Filter::Playlists => {
-            playlist_rows(app, sort, &needle, &mut entries);
+            playlist_rows(app, sort, needle, &mut entries);
             match &app.library.playlists {
                 Loadable::Loaded(_) => {}
                 Loadable::Loading | Loadable::NotLoaded => loading = true,
@@ -1284,13 +1285,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
         Filter::Albums => {
             for saved in &app.library.albums.items {
                 let album = &saved.album;
-                if !needle.is_empty()
-                    && !album.name.to_lowercase().contains(&needle)
-                    && !album
-                        .artists
-                        .iter()
-                        .any(|a| a.name.to_lowercase().contains(&needle))
-                {
+                if !query.matches_fields(
+                    std::iter::once(album.name.as_str())
+                        .chain(album.artists.iter().map(|a| a.name.as_str())),
+                ) {
                     continue;
                 }
                 let artists = crate::api::models::join_names(
@@ -1322,7 +1320,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
         }
         Filter::Artists => {
             for artist in &app.library.artists.items {
-                if !needle.is_empty() && !artist.name.to_lowercase().contains(&needle) {
+                if !query.matches(&artist.name) {
                     continue;
                 }
                 entries.push(Entry {
@@ -1356,7 +1354,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 if app.audiobook_shows.contains(&show.uri) {
                     continue;
                 }
-                if !needle.is_empty() && !show.name.to_lowercase().contains(&needle) {
+                if !query.matches(&show.name) {
                     continue;
                 }
                 entries.push(Entry {
@@ -2421,6 +2419,28 @@ mod ordering_tests {
             &mut entries,
         );
         entries
+    }
+
+    #[test]
+    fn library_search_ignores_accents_and_word_order_and_finds_local_files_by_shown_name() {
+        let mut app = app("folded-search");
+        app.library.playlists.get_mut().unwrap()[0].name = "Beyonc\u{e9} Hits".into();
+        assert_eq!(ids(&projected(&app, "beyonce")), ["a"]);
+        assert_eq!(ids(&projected(&app, "hits BEYONCE\u{301}")), ["a"]);
+        assert_eq!(ids(&projected(&app, "ＡＬＰＨＡ")), ["b", "c"]);
+
+        let local = |entries: &[Entry]| {
+            entries
+                .iter()
+                .any(|entry| entry.uri == crate::local_library::URI)
+        };
+        app.settings.local_files_folder = Some("music".into());
+        assert!(local(&projected(&app, "")));
+        assert!(local(&projected(&app, "files local")));
+        assert!(!local(&projected(&app, "zebra")));
+        app.locale = Locale::Spanish;
+        assert!(local(&projected(&app, "archivos")));
+        assert!(!local(&projected(&app, "local files")));
     }
 
     /// Verify that ownership filtering composes with search and pins while

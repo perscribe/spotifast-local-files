@@ -61,6 +61,7 @@ pub mod soloist;
 pub mod sonos;
 mod storage;
 pub mod system_fonts;
+pub mod text_match;
 pub mod theme;
 pub mod thumbbar;
 pub mod ui;

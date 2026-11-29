@@ -721,7 +721,24 @@ pub fn prepare_table_view(
     if let Some(entry) = cached.filter(|_| is_valid) {
         entry
     } else {
-        let visible = view_indices(items, &app.play_counts, needle, sort);
+        let folded_id = egui::Id::new("table-folded-rows").with(page);
+        let haystacks = if needle.is_empty() {
+            // Nothing to match: let the folded rows go until the next filter.
+            ui.data_mut(|d| d.remove::<Arc<FoldedRows>>(folded_id));
+            None
+        } else {
+            let cached = ui.data(|d| d.get_temp::<Arc<FoldedRows>>(folded_id));
+            let rows = folded_rows(cached, items, items_revision);
+            ui.data_mut(|d| d.insert_temp(folded_id, Arc::clone(&rows)));
+            Some(rows)
+        };
+        let visible = view_indices_in(
+            items,
+            haystacks.as_ref().map(|rows| &rows.rows[..]),
+            &app.play_counts,
+            needle,
+            sort,
+        );
         let mut view_positions = Vec::new();
         let view_uris = (sort.is_some() || !needle.is_empty() || plays_shown_rows).then(|| {
             let mut uris = Vec::new();
@@ -806,7 +823,7 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
 fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
     let palette = app.palette;
     let locale = app.locale;
-    let needle = table.filter.trim().to_lowercase();
+    let needle = crate::text_match::fold(table.filter);
     let sort = app.table_sorts.get(&table.page).copied();
     let entry = prepare_table_view(
         ui,
@@ -1526,39 +1543,82 @@ fn next_sort(sort: Option<TableSort>, column: SortColumn) -> Option<TableSort> {
     }
 }
 
+/// Every row's filter text, folded once for as long as the rows stay the
+/// same, so each keystroke in a filter refolds only the needle.
+struct FoldedRows {
+    items_revision: u64,
+    /// The rows' address and length, telling one row list from another.
+    items: (usize, usize),
+    rows: Vec<String>,
+}
+
+fn folded_rows(
+    cached: Option<Arc<FoldedRows>>,
+    items: &[TableItem],
+    items_revision: u64,
+) -> Arc<FoldedRows> {
+    let source = (items.as_ptr() as usize, items.len());
+    cached
+        .filter(|rows| rows.items_revision == items_revision && rows.items == source)
+        .unwrap_or_else(|| {
+            Arc::new(FoldedRows {
+                items_revision,
+                items: source,
+                rows: items.iter().map(|(item, _, _)| folded_row(item)).collect(),
+            })
+        })
+}
+
+/// What a filter finds a row by: a song's title, artists and album, an
+/// episode's title.
+fn folded_row(item: &PlayableItem) -> String {
+    match item {
+        PlayableItem::Track(track) => {
+            let artists = track.artist_names();
+            let album = track.album.as_ref().map_or("", |album| album.name.as_str());
+            crate::text_match::fold_fields([track.name.as_str(), &artists, album])
+        }
+        PlayableItem::Episode(episode) => crate::text_match::fold(&episode.name),
+    }
+}
+
 /// The indices of `items` as a view presents them: filtered by `needle`
-/// (already lowercased), then ordered by `sort`. Sorting by plays reads
+/// (see `crate::text_match`), then ordered by `sort`. Sorting by plays reads
 /// `play_counts`; a song without a count sorts after every counted one.
+#[cfg(test)]
 fn view_indices(
     items: &[TableItem],
     play_counts: &HashMap<String, u64>,
     needle: &str,
     sort: Option<TableSort>,
 ) -> Vec<usize> {
+    view_indices_in(items, None, play_counts, needle, sort)
+}
+
+/// `view_indices` with each row's folded filter text from `haystacks`
+/// when the caller keeps it, folding rows as it goes otherwise.
+fn view_indices_in(
+    items: &[TableItem],
+    haystacks: Option<&[String]>,
+    play_counts: &HashMap<String, u64>,
+    needle: &str,
+    sort: Option<TableSort>,
+) -> Vec<usize> {
+    let query = crate::text_match::Query::new(needle);
     let mut visible: Vec<usize> = items
         .iter()
         .enumerate()
-        .filter(|(_, (item, _, _))| {
+        .filter(|(index, (item, _, _))| {
             if item.uri().is_empty() {
                 return false;
             }
-            if needle.is_empty() {
+            if query.is_empty() {
                 return true;
             }
-            let haystack = match item {
-                PlayableItem::Track(track) => format!(
-                    "{} {} {}",
-                    track.name,
-                    track.artist_names(),
-                    track
-                        .album
-                        .as_ref()
-                        .map(|album| album.name.as_str())
-                        .unwrap_or("")
-                ),
-                PlayableItem::Episode(episode) => episode.name.clone(),
-            };
-            haystack.to_lowercase().contains(needle)
+            match haystacks.and_then(|rows| rows.get(*index)) {
+                Some(haystack) => query.matches_folded(haystack),
+                None => query.matches_folded(&folded_row(item)),
+            }
         })
         .map(|(index, _)| index)
         .collect();
@@ -1951,7 +2011,7 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
             playlist_hero(app, ui, playlist, images, byline, collaborative);
             let owned = playlist.owned_by(&user_id);
             let saved = app.is_saved(&playlist.uri).unwrap_or(false);
-            let needle = page.filter.trim().to_lowercase();
+            let needle = crate::text_match::fold(&page.filter);
             let sort = app
                 .table_sorts
                 .get(&Page::Playlist(id.to_string()))
@@ -2539,7 +2599,7 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
     let mut filter = ui
         .data(|data| data.get_temp::<String>(filter_id))
         .unwrap_or_default();
-    let needle = filter.trim().to_lowercase();
+    let needle = crate::text_match::fold(&filter);
     let sort = app.table_sorts.get(&Page::LocalFiles).copied();
     let view = prepare_table_view(
         ui,
@@ -2678,7 +2738,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
     let mut filter = ui
         .data(|data| data.get_temp::<String>(filter_id))
         .unwrap_or_default();
-    let needle = filter.trim().to_lowercase();
+    let needle = crate::text_match::fold(&filter);
     let sort = app.table_sorts.get(&Page::LikedSongs).copied();
     let table_view = prepare_table_view(
         ui,
@@ -3829,6 +3889,49 @@ mod tests {
         });
         let visible = view_indices(&items, &HashMap::new(), "", sort);
         assert_eq!(visible, vec![3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn table_filter_ignores_accents_width_and_word_order() {
+        let mut items = make_test_tracks();
+        if let PlayableItem::Track(track) = &mut items[2].0 {
+            // A local file's tag, decomposed: "Señorita" as e + combining tilde.
+            track.name = "Sen\u{303}orita".into();
+        }
+        let filter = |raw: &str| {
+            let needle = crate::text_match::fold(raw);
+            view_indices(&items, &HashMap::new(), &needle, None)
+        };
+        assert_eq!(filter("queen bohemian"), vec![0]);
+        assert_eq!(filter("OPERA  queen"), vec![0]);
+        assert_eq!(filter("Señorita"), vec![2]);
+        assert_eq!(filter("senorita fonsi"), vec![2]);
+        assert_eq!(filter("ＭＵＴＴＥＲ"), vec![3]);
+        assert_eq!(filter("  "), vec![0, 1, 2, 3]);
+        assert!(filter("queen soda").is_empty());
+    }
+
+    #[test]
+    fn folded_rows_are_kept_until_the_rows_change() {
+        let items = make_test_tracks();
+        let first = folded_rows(None, &items, 1);
+        assert_eq!(
+            first.rows[0],
+            "bohemian rhapsody queen feat artist 0 a night at the opera"
+        );
+        let again = folded_rows(Some(Arc::clone(&first)), &items, 1);
+        assert!(Arc::ptr_eq(&first, &again), "same rows reuse their folding");
+        let revised = folded_rows(Some(Arc::clone(&first)), &items, 2);
+        assert!(!Arc::ptr_eq(&first, &revised), "a new revision refolds");
+        let other = make_test_tracks();
+        let moved = folded_rows(Some(Arc::clone(&first)), &other, 1);
+        assert!(!Arc::ptr_eq(&first, &moved), "another row list refolds");
+
+        let needle = crate::text_match::fold("rammstein");
+        assert_eq!(
+            view_indices_in(&items, Some(&first.rows), &HashMap::new(), &needle, None),
+            view_indices(&items, &HashMap::new(), &needle, None),
+        );
     }
 
     #[test]
