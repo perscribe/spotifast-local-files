@@ -117,6 +117,16 @@ Local files row resolves the folder's songs from one lookup instead of
 searching every loaded collection for each file. Stepping back with Previous
 and then changing Shuffle no longer lines the interrupted song up twice.
 
+The list handed to Soloist names the playlist, album, artist or Liked Songs
+the mixed queue was started from, with the playlist's title when it is known,
+as Spotify's own apps start a sorted or filtered playlist. The phone then shows
+"Playing from" that playlist instead of "Play queue". The list still holds only
+the Spotify songs before the next local file, so Soloist never plays into a
+local row. A lone Spotify song before a local file is handed over the same way
+as a one-song list. Songs from no such context keep the previous anonymous
+list. Playback coming back to Soloist that names the mixed playlist still
+carries the mixed queue on; this needs confirmation on a real phone.
+
 Shuffle or Repeat changed on the phone while a mixed queue plays on Soloist
 is taken up by the mixed queue: Shuffle reshuffles Next up, and Repeat
 becomes the listener's choice. Soloist's own shuffle stays off, since it
@@ -126,8 +136,9 @@ shows repeat-one while Soloist holds a song.
 Any row of a mixed queue, in Playing next or Next up, can be removed with
 **Remove from queue**.
 
-Spotify never holds a mixed queue's playlist, so playback taken to the phone
-and back, or a restarted Soloist, reports one song alone. Spotifast remembers
+Spotify never holds a mixed queue's whole playlist, so playback taken to the
+phone and back, or a restarted Soloist, reports one song alone or only the
+songs it was handed. Spotifast remembers
 the mixed playlist: when playback comes back to Soloist on one of its songs,
 the playlist carries on from that song and place, and after a restart the
 remembered song and queue stand until **Play** resumes them. The phone itself

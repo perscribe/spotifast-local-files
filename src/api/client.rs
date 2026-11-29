@@ -238,6 +238,10 @@ pub struct PlayRequest {
     /// Songs to put first after the chosen one in a shuffled mixed queue: the
     /// Next up remembered from the last run. Never sent to Spotify.
     pub upcoming: Option<Arc<Vec<String>>>,
+    /// The context's name (a playlist's title) when the app knows it. A mixed
+    /// queue hands it to Soloist with the context, for the "Playing from"
+    /// line of Spotify's other apps. Never sent to the Web API.
+    pub context_name: Option<String>,
 }
 
 impl PlayRequest {

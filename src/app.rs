@@ -4069,6 +4069,18 @@ impl App {
     /// playlist, album, artist, or podcast with its page, Liked Songs, or
     /// a song radio as plain text because a station has no page. A context
     /// whose name has not loaded is still named by kind so it can open.
+    /// A playlist's title, from the library or its loaded page.
+    fn playlist_name(&self, id: &str) -> Option<String> {
+        self.library_entry(id)
+            .map(|playlist| playlist.name.clone())
+            .or_else(|| {
+                self.playlist_pages
+                    .get(id)
+                    .and_then(|page| page.playlist.get())
+                    .map(|playlist| playlist.name.clone())
+            })
+    }
+
     pub fn playing_from(&self) -> Option<PlayingFrom> {
         let context = self.playing_context_uri()?;
         if context == crate::local_library::URI {
@@ -4095,15 +4107,7 @@ impl App {
         let id = util::uri_id(&context)?.to_string();
         let (name, page) = match kind {
             "playlist" => {
-                let name = self
-                    .library_entry(&id)
-                    .map(|playlist| playlist.name.clone())
-                    .or_else(|| {
-                        self.playlist_pages
-                            .get(&id)
-                            .and_then(|page| page.playlist.get())
-                            .map(|playlist| playlist.name.clone())
-                    });
+                let name = self.playlist_name(&id);
                 (
                     name.unwrap_or_else(|| gettext(self.locale, "Playlist").into_owned()),
                     Page::Playlist(id),
@@ -10875,6 +10879,14 @@ impl App {
         if self.targets_own_soloist() {
             self.prepare_local_playback(&mut request);
             request.repeat = Some(self.repeat_wanted.api_name().to_string());
+            // A mixed queue names its playlist to Soloist, for the phone.
+            request.context_name = request.context_name.take().or_else(|| {
+                request
+                    .context_uri
+                    .as_deref()
+                    .and_then(|uri| uri.strip_prefix("spotify:playlist:"))
+                    .and_then(|id| self.playlist_name(id))
+            });
         }
         if request.context_uri.as_deref() == Some(crate::local_library::URI)
             && matches!(self.target(), Target::Remote(_))
@@ -12154,12 +12166,15 @@ impl App {
         let context = self.mixed_context.as_deref()?;
         let remote = self.remote_fresh()?;
         let device = remote.state.device.as_ref()?.id.as_deref()?;
+        // Soloist is handed the mixed playlist as the context of its songs,
+        // so playback coming back can name that playlist: still this one.
+        // Any other context was chosen elsewhere and is left alone.
         if Some(device) != self.soloist_device_id.as_deref()
-            || remote
-                .state
-                .context
-                .as_ref()
-                .is_some_and(|context| !context.uri.is_empty())
+            || remote.state.context.as_ref().is_some_and(|playing| {
+                !playing.uri.is_empty()
+                    && crate::link::canonical_context_uri(&playing.uri)
+                        != crate::link::canonical_context_uri(context)
+            })
         {
             return None;
         }
@@ -17589,6 +17604,101 @@ mod tests {
         assert_eq!(play.context_uri.as_deref(), Some("spotify:playlist:mixed"));
         assert_eq!(play.offset_uri.as_deref(), Some("spotify:track:song"));
         assert_eq!(play.position_ms, 5_000);
+        app.backend.shutdown();
+    }
+
+    /// Soloist is handed the mixed playlist as its songs' context, so the
+    /// phone shows "Playing from" it. Playback coming back that names the
+    /// playlist is still the mixed one and carries on; another context was
+    /// chosen elsewhere and is left playing.
+    #[test]
+    fn mixed_playback_back_naming_its_playlist_still_continues_it() {
+        for (context, recovered) in [
+            ("spotify:playlist:mixed", true),
+            ("spotify:user:me:playlist:mixed", true),
+            ("spotify:album:other", false),
+        ] {
+            let mut app = headless_app();
+            app.settings.soloist_enabled = true;
+            app.soloist_status = crate::soloist::Status::Ready {
+                name: "owned".into(),
+                version: "test".into(),
+                expires: u64::MAX,
+            };
+            app.soloist_device_id = Some("own".into());
+            app.mixed_context = Some("spotify:playlist:mixed".into());
+            let named = |device: &str| {
+                let mut snapshot = soloist_snapshot(Some("spotify:track:song"), false);
+                snapshot.state.device.as_mut().unwrap().id = Some(device.into());
+                snapshot.state.is_playing = true;
+                snapshot.state.context = Some(crate::api::models::Context {
+                    uri: context.into(),
+                    kind: "playlist".into(),
+                });
+                snapshot.state
+            };
+            let seq = app.remote_poll_seq;
+            app.handle_api(ApiResponse::PlaybackState {
+                seq,
+                result: Ok(Some(named("phone"))),
+            });
+            assert!(app.backend.take_remote_play_requests().is_empty());
+            app.handle_api(ApiResponse::PlaybackState {
+                seq,
+                result: Ok(Some(named("own"))),
+            });
+            let requests = app.backend.take_remote_play_requests();
+            if recovered {
+                let play = match &requests[..] {
+                    [
+                        ApiRequest::Remote {
+                            play: Some(play), ..
+                        },
+                    ]
+                    | [ApiRequest::ShufflePlay { play, .. }] => play,
+                    other => panic!("{context}: unexpected playback requests: {other:?}"),
+                };
+                assert_eq!(play.context_uri.as_deref(), Some("spotify:playlist:mixed"));
+                assert_eq!(play.offset_uri.as_deref(), Some("spotify:track:song"));
+            } else {
+                assert!(requests.is_empty(), "{context}: {requests:?}");
+            }
+            app.backend.shutdown();
+        }
+    }
+
+    /// While the mixed queue plays, Soloist's playlist context keeps the
+    /// queue's "Playing from" on that playlist and its page, and is what the
+    /// app remembers for playback that comes back.
+    #[test]
+    fn mixed_playback_naming_its_playlist_keeps_playing_from() {
+        let mut app = headless_app();
+        app.library.playlists = Loadable::Loaded(vec![crate::api::models::Playlist {
+            id: "mixed".into(),
+            uri: "spotify:playlist:mixed".into(),
+            name: "Mixed Tape".into(),
+            ..Default::default()
+        }]);
+        app.soloist_device_id = Some("own".into());
+        app.mixed_playback = true;
+        let mut snapshot = soloist_snapshot(Some("spotify:track:song"), false);
+        snapshot.state.is_playing = true;
+        snapshot.state.context = Some(crate::api::models::Context {
+            uri: "spotify:playlist:mixed".into(),
+            kind: "playlist".into(),
+        });
+        let seq = app.remote_poll_seq;
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: Ok(Some(snapshot.state)),
+        });
+        assert!(app.backend.take_remote_play_requests().is_empty());
+        assert!(app.mixed_playback);
+        assert_eq!(app.mixed_context.as_deref(), Some("spotify:playlist:mixed"));
+        let from = app.playing_from().expect("the playlist is playing");
+        assert_eq!(from.name, "Mixed Tape");
+        assert_eq!(from.page, Some(Page::Playlist("mixed".into())));
+        assert_eq!(app.playlist_name("mixed").as_deref(), Some("Mixed Tape"));
         app.backend.shutdown();
     }
 
