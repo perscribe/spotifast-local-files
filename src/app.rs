@@ -94,6 +94,8 @@ const REMOTE_RECHECK: Duration = Duration::from_millis(1200);
 const REMOTE_PUSH_SPACING: Duration = Duration::from_secs(1);
 /// Delay before checking the queue after a local change.
 const QUEUE_RECHECK: Duration = Duration::from_millis(700);
+/// The most songs Add to queue takes from one playlist.
+const PLAYLIST_QUEUE_LIMIT: usize = 100;
 /// The queue read after Shuffle queue: a mixed queue has its new order at
 /// once, and a stale answer from Spotify is asked again anyway.
 const RESHUFFLE_RECHECK: Duration = Duration::from_millis(250);
@@ -9851,7 +9853,8 @@ impl App {
                             // song was saved.
                             self.toast_with_action(
                                 message,
-                                gettext(self.locale, "Undo"),
+                                // Not "Undo": the songs come back at the top, not where they were.
+                                gettext(self.locale, "Save again"),
                                 Action::SetSavedMany {
                                     uris: current_uris.clone(),
                                     saved: true,
@@ -12619,12 +12622,19 @@ impl App {
     fn queue_playlist_items(&mut self, items: Vec<PlayableItem>, label: String) {
         let pending_start = self.pending_queue_adds.len();
         let mut uris = Vec::new();
+        let mut cut_short = false;
         for item in items {
             let uri = item.uri().to_string();
             let unavailable =
                 matches!(&item, PlayableItem::Track(track) if track.is_playable == Some(false));
             if unavailable || !engine_queues(&uri) || !self.can_queue(&uri) {
                 continue;
+            }
+            // Spotify queues one request per song: a huge playlist would
+            // flood its rate limit for minutes. Play the playlist instead.
+            if uris.len() == PLAYLIST_QUEUE_LIMIT {
+                cut_short = true;
+                break;
             }
             if let PlayableItem::Track(track) = &item
                 && !uri.starts_with(LOCAL_URI_PREFIX)
@@ -12644,7 +12654,14 @@ impl App {
             return;
         }
         let count = uris.len();
-        self.toast(
+        let message = if cut_short {
+            // Translators: {count} is a number of songs and {name} is a playlist name.
+            gettext(
+                self.locale,
+                "The first {count} songs from {name} added to queue",
+            )
+            .to_string()
+        } else {
             ngettext(
                 self.locale,
                 // Translators: {count} is a number of songs and {name} is an album name.
@@ -12652,8 +12669,12 @@ impl App {
                 "{count} songs from {name} added to queue",
                 count as u32,
             )
-            .replace("{count}", &count.to_string())
-            .replace("{name}", &label),
+            .to_string()
+        };
+        self.toast(
+            message
+                .replace("{count}", &count.to_string())
+                .replace("{name}", &label),
         );
         if self.queue_locally_reorderable() {
             for uri in uris {
@@ -16516,6 +16537,10 @@ impl App {
         } else {
             crate::ui::show(self, ui);
         }
+        // Ctrl+F asks the filter drawn next for focus. A request this frame
+        // drew no field for (the page had none on show) must not fire later
+        // on another page.
+        self.filter_focus_requested = false;
         self.apply_actions(ctx);
         let autoscroll = self.autoscroll.finish(
             ctx,
@@ -23449,6 +23474,38 @@ mod tests {
             item: Some(PlayableItem::Track(item)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_huge_playlist_queues_only_its_first_songs() {
+        let mut app = test_app("playlist-queue-limit");
+        app.queue = loaded_queue("spotify:track:current", &[]);
+        app.add_to_queue("spotify:playlist:huge".into(), "Huge".into());
+        let request = app.album_queue_serial;
+        app.backend.take_queue_requests();
+        let total = PLAYLIST_QUEUE_LIMIT + 50;
+        let items: Vec<_> = (0..total)
+            .map(|index| playlist_queue_row(album_queue_track(&format!("t{index}"))))
+            .collect();
+        app.handle_api(ApiResponse::PlaylistQueueItems {
+            request,
+            offset: 0,
+            result: Ok(crate::api::models::Page {
+                items,
+                offset: 0,
+                limit: total as u32,
+                total: total as u32,
+                next: None,
+            }),
+        });
+        let queued = queue_uris(&app).1;
+        assert_eq!(queued.len(), PLAYLIST_QUEUE_LIMIT);
+        assert_eq!(queued[0], "spotify:track:t0");
+        assert_eq!(
+            queued.last().map(String::as_str),
+            Some(format!("spotify:track:t{}", PLAYLIST_QUEUE_LIMIT - 1).as_str())
+        );
+        app.backend.shutdown();
     }
 
     #[test]

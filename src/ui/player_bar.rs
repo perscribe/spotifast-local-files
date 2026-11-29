@@ -1209,7 +1209,9 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     {
         app.actions.push(Action::ToggleFriendsPanel);
     }
-    if fits(ui) {
+    // A running timer keeps its button, so it can always be seen and
+    // turned off, however narrow the window.
+    if fits(ui) || app.sleep_timer.is_some() {
         sleep_timer(app, ui);
     }
 }

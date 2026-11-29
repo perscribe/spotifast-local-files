@@ -10071,6 +10071,12 @@ mod tests {
         frame_at(&mut app, 760.0, vec![egui::Event::Text("Night".into())]);
         frame_at(&mut app, 760.0, vec![]);
         assert_eq!(app.liked_filter, "Night");
+
+        // A request no field took, on a page with none, never fires later.
+        app.open(Page::Home);
+        app.filter_focus_requested = true;
+        frame_at(&mut app, 1700.0, vec![]);
+        assert!(!app.filter_focus_requested);
         app.backend.shutdown();
     }
 

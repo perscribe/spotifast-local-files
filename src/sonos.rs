@@ -297,7 +297,10 @@ pub fn play_in_context(
             "endpoint": "play",
             "context": {
                 "uri": context_uri,
-                "url": format!("context://{context_uri}"),
+                // No url: with one, Spotify could load the rest of the
+                // playlist itself and play past the run, into or around a
+                // local file it cannot play. The uri alone names the list.
+                "url": "",
                 "pages": [{ "tracks": tracks }],
                 "metadata": metadata,
             },
@@ -698,7 +701,7 @@ mod tests {
                 "endpoint": "play",
                 "context": {
                     "uri": "spotify:playlist:abc",
-                    "url": "context://spotify:playlist:abc",
+                    "url": "",
                     "pages": [{"tracks": [
                         {"uri": "spotify:track:a"}, {"uri": "spotify:track:b"}, {"uri": "spotify:track:a"}
                     ]}],

@@ -1846,7 +1846,7 @@ mod tests {
         .unwrap();
         let context = &body["command"]["context"];
         assert_eq!(context["uri"], "spotify:playlist:mixed");
-        assert_eq!(context["url"], "context://spotify:playlist:mixed");
+        assert_eq!(context["url"], "");
         assert_eq!(context["metadata"]["context_description"], "Mixed");
         assert_eq!(
             context["pages"][0]["tracks"],
