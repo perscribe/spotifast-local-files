@@ -952,13 +952,45 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         }
         SliderEvent::None => {}
     }
-    ui.painter().text(
+    // The song's length, or what is left of it: a click switches between
+    // them, as Spotify's does, and the choice is remembered.
+    let remaining = app.settings.show_remaining_time && duration > 0;
+    let total_text = right_time(shown_position, duration, remaining);
+    let total_rect = ui.painter().text(
         pos2(slider_left + slider_width + 8.0, row_cy),
         egui::Align2::LEFT_CENTER,
-        util::format_duration_ms(duration),
+        &total_text,
         theme::regular(11.5),
         time_color,
     );
+    if now.is_some() && duration > 0 {
+        let toggle = ui
+            .interact(
+                total_rect.expand2(vec2(4.0, 2.0)),
+                egui::Id::new("player-bar-total-time"),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        toggle.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, toggle.enabled(), &total_text)
+        });
+        if toggle.clicked() {
+            app.actions.push(Action::ToggleRemainingTime);
+        }
+    }
+}
+
+/// The time right of the seek bar: the song's length, or with `remaining`
+/// what is left after `position`, with a minus sign.
+fn right_time(position: u32, duration: u32, remaining: bool) -> String {
+    if remaining {
+        format!(
+            "-{}",
+            util::format_duration_ms(duration.saturating_sub(position))
+        )
+    } else {
+        util::format_duration_ms(duration)
+    }
 }
 
 /// What the right of the bar always holds, in points: the volume slider and
@@ -1343,6 +1375,15 @@ mod player_bar_tint_tests {
         };
         assert_eq!(PREVIOUS_KEY, format!("{modifier}+\u{2190}"));
         assert_eq!(NEXT_KEY, format!("{modifier}+\u{2192}"));
+    }
+
+    /// The right time is the song's length, or what is left with a minus.
+    #[test]
+    fn the_right_time_shows_the_length_or_what_is_left() {
+        assert_eq!(right_time(61_000, 210_000, false), "3:30");
+        assert_eq!(right_time(61_000, 210_000, true), "-2:29");
+        assert_eq!(right_time(0, 210_000, true), "-3:30");
+        assert_eq!(right_time(300_000, 210_000, true), "-0:00");
     }
 
     /// A window too narrow for it loses the button, not the volume.

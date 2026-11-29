@@ -14663,6 +14663,10 @@ impl App {
                 self.settings.player_bar_vis = self.settings.player_bar_vis.next();
                 self.settings_dirty = true;
             }
+            Action::ToggleRemainingTime => {
+                self.settings.show_remaining_time = !self.settings.show_remaining_time;
+                self.settings_dirty = true;
+            }
             Action::CycleVisualiser => {
                 self.settings.vis = self.settings.vis.next();
                 self.settings_dirty = true;

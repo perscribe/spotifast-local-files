@@ -1452,6 +1452,9 @@ pub enum Action {
     CycleVisualiser,
     /// A click on the player bar's empty space: spectrum, waveform, off.
     CyclePlayerBarVis,
+    /// A click on the player bar's right time: the song's length or what is
+    /// left of it.
+    ToggleRemainingTime,
     /// Set the visualizer mode directly.
     SetVisualiser(crate::settings::VisMode),
     /// Open or close the playlist window under the mini player.
