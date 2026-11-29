@@ -317,11 +317,6 @@ pub struct Settings {
     pub player_bar_vis: PlayerBarVis,
     /// Allow clicks on the player bar background to cycle visualizer modes.
     pub player_bar_vis_click: bool,
-    /// The player bar's right time shows what is left of the song rather
-    /// than its length. Clicking the time switches it; files without it
-    /// show the length, as before.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub show_remaining_time: bool,
     /// How many frames a second the player bar's visualizer and the mini
     /// player's analyser draw; 0 is uncapped. MilkDrop has its own.
     pub visualizer_fps: u32,
@@ -524,7 +519,6 @@ impl Default for Settings {
             accent_from_art: true,
             player_bar_vis: PlayerBarVis::Off,
             player_bar_vis_click: true,
-            show_remaining_time: false,
             visualizer_fps: crate::milkdrop::DEFAULT_FPS,
             volume: (u16::MAX as u32 * 70 / 100) as u16,
             sidebar_visible: true,
@@ -1560,20 +1554,20 @@ mod tests {
         assert_eq!(restored.sorts, session.sorts);
     }
 
-    /// Older files show the song's length; the remaining time, once chosen,
-    /// survives a restart, and the length is not written at all.
+    /// Older sessions show the song's length; the remaining time, once
+    /// chosen, survives a restart, and the length is not written at all.
     #[test]
     fn the_remaining_time_choice_defaults_off_and_round_trips() {
-        let settings: Settings = serde_json::from_str("{}").unwrap();
-        assert!(!settings.show_remaining_time);
-        let json = serde_json::to_value(Settings::default()).unwrap();
+        let session: crate::settings::SessionState = serde_json::from_str("{}").unwrap();
+        assert!(!session.show_remaining_time);
+        let json = serde_json::to_value(crate::settings::SessionState::default()).unwrap();
         assert!(json.get("show_remaining_time").is_none());
-        let remaining = Settings {
+        let remaining = crate::settings::SessionState {
             show_remaining_time: true,
-            ..Settings::default()
+            ..crate::settings::SessionState::default()
         };
         let json = serde_json::to_string(&remaining).unwrap();
-        let restored: Settings = serde_json::from_str(&json).unwrap();
+        let restored: crate::settings::SessionState = serde_json::from_str(&json).unwrap();
         assert!(restored.show_remaining_time);
     }
 
@@ -1955,6 +1949,11 @@ pub struct SessionState {
     pub repeat: String,
     /// Each table's chosen sort, by encoded page, restored at start.
     pub sorts: Vec<(String, crate::model::TableSort)>,
+    /// The player bar's right time shows what is left of the song rather
+    /// than its length. Clicking the time switches it; sessions without it
+    /// show the length, as before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_remaining_time: bool,
     /// Last window inner size, to restore on next launch. Logical pixels
     /// (points at zoom 1) since fastframe-shell's `Geometry`; earlier
     /// versions saved points at the interface zoom, the same at zoom 1.
@@ -2111,7 +2110,7 @@ mod session_tests {
     fn the_repeat_mode_round_trips() {
         let state = SessionState {
             repeat: crate::player::RepeatMode::Track.api_name().into(),
-            ..SessionState::default()
+            ..crate::settings::SessionState::default()
         };
         let json = serde_json::to_string(&state).unwrap();
         let read = serde_json::from_str::<SessionState>(&json).unwrap();
@@ -2135,7 +2134,7 @@ mod session_tests {
                     RootlistEntry::FolderEnd,
                 ],
             }),
-            ..SessionState::default()
+            ..crate::settings::SessionState::default()
         };
 
         let json = serde_json::to_string(&state).unwrap();
@@ -2152,7 +2151,7 @@ mod session_tests {
         let path = root.join("session.json");
         let state = |page: &str| SessionState {
             last_page: Some(page.into()),
-            ..SessionState::default()
+            ..crate::settings::SessionState::default()
         };
 
         state("home").save(&path);

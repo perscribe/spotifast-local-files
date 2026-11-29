@@ -907,6 +907,8 @@ pub struct App {
     /// rows were picked, and the rows.
     pub selection: Option<(Page, String, RowSelection)>,
     pub table_sorts: HashMap<Page, TableSort>,
+    /// The player bar's right time shows what is left of the song.
+    pub show_remaining_time: bool,
     /// User ids resolved to display names; `None` while unknown, so an id
     /// is asked about only once per run.
     pub user_names: HashMap<String, Option<String>>,
@@ -1589,6 +1591,7 @@ impl App {
                 .iter()
                 .filter_map(|(page, sort)| Some((Page::decode(page)?, *sort)))
                 .collect(),
+            show_remaining_time: session.show_remaining_time,
             user_names: HashMap::new(),
             play_counts: HashMap::new(),
             play_count_reads: HashMap::new(),
@@ -15666,8 +15669,8 @@ impl App {
                 self.settings_dirty = true;
             }
             Action::ToggleRemainingTime => {
-                self.settings.show_remaining_time = !self.settings.show_remaining_time;
-                self.settings_dirty = true;
+                self.show_remaining_time = !self.show_remaining_time;
+                self.session_dirty = true;
             }
             Action::SetSleepTimer(choice) => self.set_sleep_timer(choice, Instant::now()),
             Action::CycleVisualiser => {
@@ -16700,6 +16703,7 @@ impl App {
                     .iter()
                     .map(|(page, sort)| (page.encode(), *sort))
                     .collect(),
+                show_remaining_time: self.show_remaining_time,
                 window_size: self.window_geometry.size,
                 window_pos: self.window_geometry.position,
                 window_maximized: self.window_geometry.maximized,

@@ -980,7 +980,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     }
     // The song's length, or what is left of it: a click switches between
     // them, as Spotify's does, and the choice is remembered.
-    let remaining = app.settings.show_remaining_time && duration > 0;
+    let remaining = app.show_remaining_time && duration > 0;
     let total_text = right_time(shown_position, duration, remaining);
     let total_rect = ui.painter().text(
         pos2(slider_left + slider_width + 8.0, row_cy),

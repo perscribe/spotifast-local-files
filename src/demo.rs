@@ -2880,7 +2880,7 @@ mod tests {
             &mut app,
             vec![accessible_action(time, AccessibleAction::Click, None)],
         );
-        assert!(app.settings.show_remaining_time);
+        assert!(app.show_remaining_time);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
         let left = label(&tree);
         assert!(left.starts_with('-'), "{left:?}");
@@ -2889,7 +2889,7 @@ mod tests {
             &mut app,
             vec![accessible_action(time, AccessibleAction::Click, None)],
         );
-        assert!(!app.settings.show_remaining_time);
+        assert!(!app.show_remaining_time);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
         assert_eq!(label(&tree), length);
         app.backend.shutdown();
