@@ -911,10 +911,10 @@ pub(crate) fn playlist_picker(
     let highlight_id = ui.make_persistent_id("playlist-highlight");
     let playlists = app.editable_playlists();
     let matching = |query: &str| {
-        let needle = query.trim().to_lowercase();
+        let query = crate::text_match::Query::new(query);
         playlists
             .iter()
-            .filter(move |(_, name)| name.to_lowercase().contains(&needle))
+            .filter(move |(_, name)| query.matches(name))
             .count()
     };
     // The keyboard's choice among the matches, for the filter it was made
@@ -979,10 +979,10 @@ pub(crate) fn playlist_picker(
         }));
     }
     menu_separator(ui, &palette);
-    let needle = query.trim().to_lowercase();
+    let needle = crate::text_match::Query::new(query);
     let matches: Vec<_> = playlists
         .iter()
-        .filter(|(_, name)| name.to_lowercase().contains(&needle))
+        .filter(|(_, name)| needle.matches(name))
         .collect();
     highlighted = highlighted.filter(|index| *index < matches.len());
     ui.data_mut(|data| data.insert_temp(highlight_id, (frame, highlighted, query.clone())));

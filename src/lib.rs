@@ -62,6 +62,7 @@ pub mod sonos;
 mod storage;
 pub mod system_fonts;
 pub mod terminate;
+pub mod text_match;
 pub mod theme;
 pub mod thumbbar;
 pub mod ui;

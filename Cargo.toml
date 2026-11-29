@@ -202,6 +202,13 @@ urlencoding = "2"
 jiff = "0.2"
 mdns-sd = "0.21"
 unicode-bidi = "0.3"
+# The in-app filters fold text the way Spotify matches it (src/text_match.rs):
+# NFKD turns full-width, half-width and accented letters into what is typed,
+# and the general category drops the combining marks and splits words at
+# punctuation. Both are already in the tree, through url's idna and through
+# epaint, at these versions.
+icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+unicode-general-category = "1.1.0"
 hmac = "0.12"
 pbkdf2 = "0.12"
 aes = "0.8"

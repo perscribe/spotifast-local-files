@@ -4609,12 +4609,15 @@ mod tests {
 
         app.settings.web_client_id = None;
         app.web_app = None;
-        let text = settings_text(&ctx, &mut app, "Spotifast registered");
+        // Words only the unavailable row holds: search matches each word
+        // anywhere, and "Spotifast registered" is also in another row's
+        // description.
+        let text = settings_text(&ctx, &mut app, "Spotify's Web API");
         assert!(!text.iter().any(|text| text == "Account"));
         assert!(text.iter().any(|text| text.starts_with("No settings for")));
         app.settings.web_client_id = Some("test-client".into());
         app.web_app = Some("test-client".into());
-        let text = settings_text(&ctx, &mut app, "Spotifast registered");
+        let text = settings_text(&ctx, &mut app, "Spotify's Web API");
         assert!(text.iter().any(|text| text == "Spotifast registered"));
         app.backend.shutdown();
     }

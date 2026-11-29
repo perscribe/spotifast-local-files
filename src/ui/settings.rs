@@ -19,15 +19,12 @@ const SETTINGS_FILTER_ID: &str = "settings-filter";
 use super::skin_cards::{self, Card};
 use crate::skin_previews::BUILT_IN;
 
-/// Whether a settings row matches the filter query (case-insensitive).
+/// Whether a settings row matches the filter query: every word of it, in
+/// any order, regardless of case and accents (see `crate::text_match`).
 /// An empty query matches everything, so the page reads exactly as
 /// before when the search field is empty.
 pub(crate) fn row_matches(needle: &str, title: &str, description: &str) -> bool {
-    let needle = needle.trim().to_lowercase();
-    if needle.is_empty() {
-        return true;
-    }
-    title.to_lowercase().contains(&needle) || description.to_lowercase().contains(&needle)
+    crate::text_match::Query::new(needle).matches_fields([title, description])
 }
 
 /// Text shared by section selection and the rendered row. Conditional rows
@@ -57,9 +54,11 @@ impl<'a> RowText<'a> {
 
     fn matches(&self, needle: &str, section: &str) -> bool {
         self.available
-            && (needle.is_empty()
-                || section.to_lowercase().contains(needle)
-                || row_matches(needle, &self.title, &self.description))
+            && crate::text_match::Query::new(needle).matches_fields([
+                section,
+                &self.title,
+                &self.description,
+            ])
     }
 }
 
@@ -136,8 +135,7 @@ const RELEASE_NOTES_URL: &str = concat!(
 );
 
 fn section_matches(needle: &str, title: &str, rows: &[RowText<'_>]) -> bool {
-    let needle = needle.trim().to_lowercase();
-    rows.iter().any(|row| row.matches(&needle, title))
+    rows.iter().any(|row| row.matches(needle, title))
 }
 
 pub(super) fn filtered_row(
@@ -485,7 +483,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         &gettext(locale, "Search settings"),
         ui.available_width().min(400.0),
     );
-    let needle = filter.trim().to_lowercase();
+    let needle = crate::text_match::fold(&filter);
     ui.data_mut(|data| data.insert_temp(egui::Id::new(SETTINGS_FILTER_ID), filter));
     ui.add_space(4.0);
     let dirty_id = egui::Id::new(PLAYBACK_DIRTY_ID);
@@ -3109,6 +3107,26 @@ mod tests {
             "Normalize volume",
             "Keep loud tracks level"
         ));
+    }
+
+    #[test]
+    fn settings_search_ignores_accents_and_word_order() {
+        assert!(row_matches(
+            "level volume",
+            "Normalize volume",
+            "Keep loud tracks level"
+        ));
+        assert!(row_matches("egaliseur", "Égaliseur", ""));
+        assert!(row_matches("ＶＯＬＵＭＥ", "Normalize volume", ""));
+        assert!(!row_matches(
+            "volume theme",
+            "Normalize volume",
+            "Keep loud tracks level"
+        ));
+        // A word the section title holds and one the row holds.
+        let rows = [RowText::new("Normalize volume", "Keep loud tracks level")];
+        assert!(section_matches("volume playback", "Playback", &rows));
+        assert!(!section_matches("volume appearance", "Playback", &rows));
     }
 
     #[test]
