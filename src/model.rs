@@ -1014,6 +1014,9 @@ pub enum SortColumn {
     Plays,
     /// The list's own order, for playing it reversed from the # heading.
     Index,
+    /// The first artist's name, chosen from the sort menu: no heading has
+    /// it. Saved sessions without it read as before.
+    Artist,
 }
 
 /// Playback and action context for a track row.

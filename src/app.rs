@@ -33791,6 +33791,7 @@ mod tests {
                         name: "Test",
                         save_radio: None,
                         plays_shown_rows: false,
+                        sort: None,
                     },
                     None,
                 );

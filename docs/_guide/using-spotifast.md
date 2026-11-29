@@ -166,6 +166,14 @@ songs after those already queued. See [The Queue's Rules](/queue/).
 The **Shuffle** button beside **Play** selects the playback order without
 starting the playlist. Select Shuffle first, then press **Play**.
 
+Sort a playlist, album, Liked Songs or Local files by clicking a column
+heading, or from the sort menu beside the filter, which also works in a
+window too narrow for the headings: **Custom order**, **Title**, **Artist**
+(the first artist, ignoring case), **Album**, **Date added** or
+**Duration**, then **Ascending** or **Descending**. Custom order descending
+is the list's own order reversed. The menu and the headings change the same
+sort, which Spotifast remembers.
+
 When you start a song from a sorted playlist or Liked Songs, it appears in
 the player bar straight away while playback connects. Sorting changes the
 order you hear without rearranging the playlist saved on Spotify.
