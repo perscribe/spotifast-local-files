@@ -32,6 +32,14 @@ use std::sync::Mutex;
 /// The version this build is.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Whether a newer release may download and install by itself. Off in the
+/// local-files mod: the releases this checks are the plain upstream builds,
+/// and installing one at a start would silently replace the mod with a
+/// build that has no Local files. A newer release is still offered in the
+/// update window, where installing it is the person's own choice. See
+/// `docs/_reference/soloist-local-files-mod.md`.
+pub const INSTALLS_ON_ITS_OWN: bool = false;
+
 /// Where the release files are.
 const DOWNLOADS: &str = "https://github.com/crmne/spotifast/releases/download";
 
@@ -100,6 +108,7 @@ fn cached_updater(
 /// ([`Offer::Automatic`]) or when the person asks. `newest_run` is the
 /// newest version that ran here ([`Settings::newest_run`](crate::settings::Settings::newest_run)).
 pub fn offer(release: &str, automatic: bool, newest_run: Option<&str>) -> Offer {
+    let automatic = automatic && INSTALLS_ON_ITS_OWN;
     policy::offer(VERSION, release, automatic, Ok(()), newest_run)
 }
 
@@ -108,6 +117,7 @@ pub fn offer(release: &str, automatic: bool, newest_run: Option<&str>) -> Offer 
 /// helper took it and this process must quit now; it relaunches Spotifast
 /// with `arguments` once the new version is in place.
 pub fn install_kept(automatic: bool, newest_run: Option<&str>, arguments: Vec<String>) -> bool {
+    let automatic = automatic && INSTALLS_ON_ITS_OWN;
     let updater = Updater::new(CONFIG, NoNetwork);
     let prepared = match updater.kept() {
         Ok(Some(prepared)) => prepared,
@@ -456,7 +466,10 @@ mod tests {
     fn a_newer_release_installs_on_its_own_unless_the_person_went_back() {
         let major: u64 = VERSION.split('.').next().unwrap().parse().unwrap();
         let next = format!("{major}.999.0");
-        assert_eq!(offer(&next, true, Some(VERSION)), Offer::Automatic);
+        assert_eq!(
+            offer(&next, true, Some(VERSION)) == Offer::Automatic,
+            INSTALLS_ON_ITS_OWN
+        );
         assert_ne!(offer(&next, false, Some(VERSION)), Offer::Automatic);
         // Went back from `next`: offered, never installed on its own, and
         // its download is not installed at the next start either.
@@ -475,6 +488,19 @@ mod tests {
             Some(VERSION),
             true
         ));
+    }
+
+    /// The local-files mod checks the plain upstream releases, so none of
+    /// them may install by itself and replace the mod: with Update
+    /// automatically on, a newer release is only offered.
+    #[test]
+    fn the_local_files_mod_never_installs_an_upstream_release_by_itself() {
+        const { assert!(!INSTALLS_ON_ITS_OWN) };
+        let major: u64 = VERSION.split('.').next().unwrap().parse().unwrap();
+        for newer in [format!("{major}.999.0"), format!("{}.0.0", major + 1)] {
+            assert_ne!(offer(&newer, true, Some(VERSION)), Offer::Automatic);
+            assert_ne!(offer(&newer, true, None), Offer::Automatic);
+        }
     }
 
     fn managed(manager: Manager, command: &str) -> Option<Managed> {
