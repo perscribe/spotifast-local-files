@@ -771,10 +771,50 @@ pub fn picked_menu(
             positions: positions.to_vec(),
         });
     }
-    add_to_playlist_menu(ui, app, songs);
+    add_to_playlist_menu(ui, app, PlaylistAddSource::Songs(songs));
 }
 
-fn add_to_playlist_menu(ui: &mut Ui, app: &mut App, items: &[PlayableItem]) {
+/// What an Add to playlist menu adds: songs in hand, or every song of an
+/// album or playlist, which the app reads first when they are not loaded.
+#[derive(Clone, Copy)]
+pub(crate) enum PlaylistAddSource<'a> {
+    Songs(&'a [PlayableItem]),
+    Collection { uri: &'a str, name: &'a str },
+}
+
+impl PlaylistAddSource<'_> {
+    fn add(self, playlist_id: &str, playlist_name: &str) -> Action {
+        match self {
+            PlaylistAddSource::Songs(items) => Action::AddToPlaylist {
+                playlist_id: playlist_id.to_string(),
+                playlist_name: playlist_name.to_string(),
+                items: items.to_vec(),
+            },
+            PlaylistAddSource::Collection { uri, name } => Action::AddContextToPlaylist {
+                uri: uri.to_string(),
+                label: name.to_string(),
+                playlist_id: playlist_id.to_string(),
+                playlist_name: playlist_name.to_string(),
+            },
+        }
+    }
+
+    fn new_playlist(self) -> Action {
+        match self {
+            PlaylistAddSource::Songs(items) => Action::ShowDialog(Dialog::CreatePlaylist {
+                name: String::new(),
+                public: false,
+                add_uris: items.iter().map(|item| item.uri().to_string()).collect(),
+            }),
+            PlaylistAddSource::Collection { uri, name } => Action::NewPlaylistFromContext {
+                uri: uri.to_string(),
+                label: name.to_string(),
+            },
+        }
+    }
+}
+
+fn add_to_playlist_menu(ui: &mut Ui, app: &mut App, source: PlaylistAddSource<'_>) {
     let query_id = ui.make_persistent_id("add-to-playlist-query");
     let palette = app.palette;
     let opened = menu_submenu_with_field(
@@ -789,7 +829,7 @@ fn add_to_playlist_menu(ui: &mut Ui, app: &mut App, items: &[PlayableItem]) {
                 .filter(|(last_frame, _)| frame.saturating_sub(*last_frame) <= 1);
             let fresh = previous.is_none();
             let mut query = previous.map(|(_, query)| query).unwrap_or_default();
-            let field = playlist_picker(ui, app, items, &mut query, None);
+            let field = playlist_picker_for(ui, app, source, &mut query, None);
             if fresh {
                 field.request_focus();
             }
@@ -900,6 +940,16 @@ pub(crate) fn playlist_picker(
     app: &mut App,
     items: &[PlayableItem],
     query: &mut String,
+    checks: Option<&mut PlaylistChecks>,
+) -> egui::Response {
+    playlist_picker_for(ui, app, PlaylistAddSource::Songs(items), query, checks)
+}
+
+fn playlist_picker_for(
+    ui: &mut Ui,
+    app: &mut App,
+    source: PlaylistAddSource<'_>,
+    query: &mut String,
     mut checks: Option<&mut PlaylistChecks>,
 ) -> egui::Response {
     let palette = app.palette;
@@ -909,7 +959,13 @@ pub(crate) fn playlist_picker(
     let width = ui.available_width();
     let field_id = ui.make_persistent_id("playlist-filter");
     let highlight_id = ui.make_persistent_id("playlist-highlight");
-    let playlists = app.editable_playlists();
+    let mut playlists = app.editable_playlists();
+    if let PlaylistAddSource::Collection { uri, .. } = source
+        && let Some(id) = uri.strip_prefix("spotify:playlist:")
+    {
+        // A playlist is no place to add its own songs again.
+        playlists.retain(|(playlist, _)| playlist != id);
+    }
     let matching = |query: &str| {
         let query = crate::text_match::Query::new(query);
         playlists
@@ -972,11 +1028,7 @@ pub(crate) fn playlist_picker(
         Some(Icon::Plus),
         &gettext(locale, "New playlist"),
     ) {
-        app.actions.push(Action::ShowDialog(Dialog::CreatePlaylist {
-            name: String::new(),
-            public: false,
-            add_uris: items.iter().map(|item| item.uri().to_string()).collect(),
-        }));
+        app.actions.push(source.new_playlist());
     }
     menu_separator(ui, &palette);
     let needle = crate::text_match::Query::new(query);
@@ -990,11 +1042,7 @@ pub(crate) fn playlist_picker(
         if let Some(checks) = checks.as_deref_mut() {
             checks.toggle(id);
         } else {
-            app.actions.push(Action::AddToPlaylist {
-                playlist_id: id.clone(),
-                playlist_name: name.clone(),
-                items: items.to_vec(),
-            });
+            app.actions.push(source.add(id, name));
             ui.close();
         }
     }
@@ -1072,11 +1120,7 @@ pub(crate) fn playlist_picker(
                         if let Some(checks) = checks.as_deref_mut() {
                             checks.toggle(id);
                         } else {
-                            app.actions.push(Action::AddToPlaylist {
-                                playlist_id: id.clone(),
-                                playlist_name: name.clone(),
-                                items: items.to_vec(),
-                            });
+                            app.actions.push(source.add(id, name));
                         }
                     }
                 });
@@ -1251,7 +1295,11 @@ fn item_menu_at(
         if menu_item(ui, &palette, Some(icon), &text) {
             app.actions.push(Action::ToggleSaved(uri.clone()));
         }
-        add_to_playlist_menu(ui, app, std::slice::from_ref(item));
+        add_to_playlist_menu(
+            ui,
+            app,
+            PlaylistAddSource::Songs(std::slice::from_ref(item)),
+        );
     } else if menu_item(
         ui,
         &palette,
@@ -1354,35 +1402,7 @@ fn item_menu_at(
                     track: Box::new(track.clone()),
                 });
             }
-            let artists: Vec<&ArtistRef> = track
-                .artists
-                .iter()
-                .filter(|artist| artist.id.is_some())
-                .collect();
-            if artists.len() == 1 {
-                if menu_item(
-                    ui,
-                    &palette,
-                    Some(Icon::User),
-                    &gettext(locale, "Go to artist"),
-                ) {
-                    app.actions.push(Action::Open(Page::Artist(
-                        artists[0].id.clone().unwrap_or_default(),
-                    )));
-                }
-            } else if artists.len() > 1 {
-                let label = gettext(locale, "Go to artist");
-                menu_submenu(ui, &palette, Some(Icon::User), &label, |ui| {
-                    ui.set_min_width(200.0);
-                    for artist in &artists {
-                        if menu_item(ui, &palette, Some(Icon::User), &artist.name) {
-                            app.actions.push(Action::Open(Page::Artist(
-                                artist.id.clone().unwrap_or_default(),
-                            )));
-                        }
-                    }
-                });
-            }
+            go_to_artist_items(ui, app, &track.artists);
             if let Some(album) = &track.album
                 && !album.id.is_empty()
                 && menu_item(
@@ -1463,6 +1483,97 @@ fn item_menu_at(
     }
 }
 
+/// Go to artist, or a submenu of them when several are credited.
+fn go_to_artist_items(ui: &mut Ui, app: &mut App, artists: &[ArtistRef]) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let artists: Vec<&ArtistRef> = artists
+        .iter()
+        .filter(|artist| artist.id.is_some())
+        .collect();
+    if artists.len() == 1 {
+        if menu_item(
+            ui,
+            &palette,
+            Some(Icon::User),
+            &gettext(locale, "Go to artist"),
+        ) {
+            app.actions.push(Action::Open(Page::Artist(
+                artists[0].id.clone().unwrap_or_default(),
+            )));
+        }
+    } else if artists.len() > 1 {
+        let label = gettext(locale, "Go to artist");
+        menu_submenu(ui, &palette, Some(Icon::User), &label, |ui| {
+            ui.set_min_width(200.0);
+            for artist in &artists {
+                if menu_item(ui, &palette, Some(Icon::User), &artist.name) {
+                    app.actions.push(Action::Open(Page::Artist(
+                        artist.id.clone().unwrap_or_default(),
+                    )));
+                }
+            }
+        });
+    }
+}
+
+/// Pin to top, or Unpin, for a row of Your Library named by `key`: its URI,
+/// or Liked Songs' own key.
+pub(crate) fn pin_menu_item(ui: &mut Ui, app: &mut App, key: &str) {
+    let mut pins = app.settings.library_pins();
+    let pinned = pins.iter().any(|held| held == key);
+    let label = if pinned {
+        gettext(app.locale, "Unpin")
+    } else {
+        gettext(app.locale, "Pin to top")
+    };
+    if menu_item(
+        ui,
+        &app.palette,
+        Some(if pinned { Icon::PinOff } else { Icon::Pin }),
+        &label,
+    ) {
+        if pinned {
+            pins.retain(|held| held != key);
+        } else {
+            pins.push(key.to_string());
+        }
+        app.actions.push(Action::ArrangeLibrary {
+            pinned: pins,
+            playlist_order: None,
+        });
+    }
+}
+
+/// Whether `uri` is a row of Your Library, which can be pinned there.
+fn in_library(app: &App, uri: &str, owned_playlist: Option<&Playlist>) -> bool {
+    owned_playlist.is_some()
+        || app.is_saved(uri) == Some(true)
+        || app
+            .library
+            .playlists
+            .get()
+            .is_some_and(|playlists| playlists.iter().any(|playlist| playlist.uri == uri))
+        || app
+            .library
+            .albums
+            .items
+            .iter()
+            .any(|saved| saved.album.uri == uri)
+        || app
+            .library
+            .artists
+            .items
+            .iter()
+            .any(|artist| artist.uri == uri)
+        || app
+            .library
+            .shows
+            .items
+            .iter()
+            .any(|saved| saved.show.uri == uri)
+}
+
 /// Menu for a context (playlist, album, artist, show).
 pub fn context_menu_items(
     ui: &mut Ui,
@@ -1470,6 +1581,22 @@ pub fn context_menu_items(
     uri: &str,
     name: &str,
     owned_playlist: Option<&Playlist>,
+) {
+    context_menu(ui, app, uri, name, owned_playlist, &[]);
+}
+
+/// [`context_menu_items`] for an album, which also offers its artists.
+pub fn album_menu_items(ui: &mut Ui, app: &mut App, album: &Album) {
+    context_menu(ui, app, &album.uri, &album.name, None, &album.artists);
+}
+
+fn context_menu(
+    ui: &mut Ui,
+    app: &mut App,
+    uri: &str,
+    name: &str,
+    owned_playlist: Option<&Playlist>,
+    artists: &[ArtistRef],
 ) {
     let palette = app.palette;
     let locale = app.locale;
@@ -1506,7 +1633,7 @@ pub fn context_menu_items(
     {
         app.actions.push(Action::ShufflePlay(uri.to_string()));
     }
-    if kind == "album"
+    if matches!(kind, "album" | "playlist")
         && menu_item(
             ui,
             &palette,
@@ -1518,6 +1645,9 @@ pub fn context_menu_items(
             uri: uri.to_string(),
             label: name.to_string(),
         });
+    }
+    if matches!(kind, "album" | "playlist") {
+        add_to_playlist_menu(ui, app, PlaylistAddSource::Collection { uri, name });
     }
     let saved = app.is_saved(uri).unwrap_or(false);
     let (icon, text) = match (kind, saved) {
@@ -1557,7 +1687,29 @@ pub fn context_menu_items(
                 }));
         }
     }
+    if in_library(app, uri, owned_playlist) {
+        pin_menu_item(ui, app, uri);
+    }
     menu_separator(ui, &palette);
+    if kind == "album" {
+        // A card names the album's artists; elsewhere its loaded page may.
+        let known;
+        let artists = if artists.is_empty() {
+            known = util::uri_id(uri)
+                .and_then(|id| {
+                    app.album_pages
+                        .get(id)
+                        .and_then(|page| page.album.get())
+                        .or_else(|| app.known_album(id))
+                })
+                .map(|album| album.artists.clone())
+                .unwrap_or_default();
+            &known
+        } else {
+            artists
+        };
+        go_to_artist_items(ui, app, artists);
+    }
     let radio = match kind {
         "playlist" => Some(gettext(locale, "Go to playlist radio")),
         "album" => Some(gettext(locale, "Go to album radio")),
@@ -1913,7 +2065,14 @@ fn track_row_contents(
     }
     // Cover.
     if cols.cover > 0.0 {
-        let size = if row.compact { 36.0 } else { 40.0 };
+        // A thin row only keeps its cover in the narrow queue panel.
+        let size = if row.thin {
+            28.0
+        } else if row.compact {
+            36.0
+        } else {
+            40.0
+        };
         let cover_rect = Rect::from_center_size(
             pos2(x + size / 2.0 + 2.0, rect.center().y),
             Vec2::splat(size),
@@ -3237,6 +3396,12 @@ pub fn sanitize_error_message<'a>(message: &'a str, locale: Locale) -> std::borr
 }
 
 pub fn error_row(ui: &mut Ui, app: &mut App, message: &str, retry: Option<Page>) {
+    error_row_retrying(ui, app, message, retry.map(Action::Reload));
+}
+
+/// [`error_row`] whose Retry button sends `retry`, for a list that is not a
+/// page of its own.
+pub fn error_row_retrying(ui: &mut Ui, app: &mut App, message: &str, retry: Option<Action>) {
     let palette = app.palette;
     let sanitized = sanitize_error_message(message, app.locale);
     ui.horizontal(|ui| {
@@ -3248,7 +3413,7 @@ pub fn error_row(ui: &mut Ui, app: &mut App, message: &str, retry: Option<Page>)
             theme::regular(13.0),
             palette.secondary,
         );
-        if let Some(page) = retry
+        if let Some(action) = retry
             && theme::soft_button(
                 ui,
                 &palette,
@@ -3258,7 +3423,7 @@ pub fn error_row(ui: &mut Ui, app: &mut App, message: &str, retry: Option<Page>)
             )
             .clicked()
         {
-            app.actions.push(Action::Reload(page));
+            app.actions.push(action);
         }
     });
 }

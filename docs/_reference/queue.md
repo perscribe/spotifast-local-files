@@ -109,6 +109,13 @@ not consume a queue row or restore an older queue saved on this computer.
    album. Clear queue and sign-out cancel an album still being fetched;
    changing playback devices asks you to add it again on the new device.
 
+   A playlist's **Add to queue**, in its right-click and **…** menus, works
+   the same way: its playable songs follow in playlist order, repeats
+   included, after the songs already queued. Unavailable songs stay out, and
+   its local files follow the rule above. A fully loaded playlist appears
+   immediately; otherwise its pages are read first and its songs are added
+   together, and a failed read adds none of them.
+
    On another device, a rate limit delays additions instead of dropping them.
    Spotifast retries automatically after Spotify's requested wait and keeps
    later songs behind the album. Pending rows retain their known titles and

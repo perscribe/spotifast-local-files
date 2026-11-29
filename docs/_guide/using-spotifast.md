@@ -538,7 +538,8 @@ the player bar's colour changes without fading, lyrics jump to the sung line,
 and a new theme replaces the old one without the reveal. Spinners still turn.
 
 In **Settings > Appearance**, **Compact track list** puts each song on one
-line. In narrow lists, the added date follows the artist credits with a spaced
+line, in search results and the queue as well as playlists, albums and artist
+pages. In narrow lists, the added date follows the artist credits with a spaced
 bullet; each artist name remains a separate link.
 
 ## Starting with your computer

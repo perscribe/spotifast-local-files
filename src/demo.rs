@@ -3069,7 +3069,7 @@ mod tests {
                 app.lyrics_fullscreen = fullscreen.then_some(false);
                 app.lyrics = Loadable::Failed("fixture failure".into());
                 let tree = accessible_frame(&ctx, &mut app, vec![]);
-                let retry = accessible_node(&tree, &gettext(locale, "Try again"), Role::Button);
+                let retry = accessible_node(&tree, &gettext(locale, "Retry"), Role::Button);
                 accessible_frame(
                     &ctx,
                     &mut app,
@@ -3149,10 +3149,8 @@ mod tests {
                 }
             }
             for (state, messages) in [
-                (
-                    Loadable::Loading,
-                    vec![gettext(locale, "Loading…").into_owned()],
-                ),
+                // Loading draws placeholder rows, which paint no words.
+                (Loadable::Loading, Vec::new()),
                 (
                     Loadable::Failed("fixture {count} 42".into()),
                     vec![
@@ -3189,7 +3187,7 @@ mod tests {
                     None,
                     vec!["No recent plays", "Played songs appear here."],
                 ),
-                (true, None, vec!["Loading…"]),
+                (true, None, Vec::new()),
                 (false, Some("fixture failure".into()), vec!["Retry"]),
             ] {
                 app.recents.loading = loading;
@@ -7894,7 +7892,13 @@ mod tests {
                 "Albums",
                 album(1).name,
                 album(1).uri,
-                vec!["Add to queue", "Shuffle play"],
+                vec![
+                    "Add to queue",
+                    "Shuffle play",
+                    "Add to playlist",
+                    "Go to artist",
+                    "Pin to top",
+                ],
             ),
             (
                 Page::Artists,
@@ -7908,14 +7912,19 @@ mod tests {
                 "Podcasts",
                 show(1).name,
                 show(1).uri,
-                vec!["Add to Your Library"],
+                vec!["Add to Your Library", "Pin to top"],
             ),
             (
                 Page::Artist("art0".into()),
                 "Discography",
                 album(1).name,
                 album(1).uri,
-                vec!["Add to queue", "Shuffle play"],
+                vec![
+                    "Add to queue",
+                    "Shuffle play",
+                    "Add to playlist",
+                    "Go to artist",
+                ],
             ),
             (
                 Page::Artist("art0".into()),
@@ -8120,7 +8129,7 @@ mod tests {
                 crate::util::greeting(crate::i18n::Locale::English),
                 playlist(1).name,
                 playlist(1).uri,
-                vec!["Edit details", "Delete"],
+                vec!["Edit details", "Delete", "Add to queue", "Add to playlist"],
             ),
             (
                 crate::util::greeting(crate::i18n::Locale::English),
@@ -8159,6 +8168,310 @@ mod tests {
             );
             app.backend.shutdown();
         }
+    }
+
+    /// One view drawn alone, so its actions stay queued, with the screen
+    /// reader's tree of what it drew.
+    fn view_tree(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+        view: fn(&mut App, &mut egui::Ui),
+    ) -> egui::accesskit::TreeUpdate {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2200.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| view(app, ui),
+        );
+        output.textures_delta.clear();
+        output
+            .platform_output
+            .accesskit_update
+            .expect("screen-reader tree")
+    }
+
+    fn node_rect(node: &egui::accesskit::Node) -> egui::Rect {
+        let bounds = node.bounds().expect("drawn node");
+        egui::Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        )
+    }
+
+    /// Hovers the card labelled `card` and presses the play button it shows.
+    fn press_card_play(
+        ctx: &egui::Context,
+        app: &mut App,
+        view: fn(&mut App, &mut egui::Ui),
+        card: &str,
+        expected: &str,
+    ) {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        view_tree(ctx, app, vec![], view);
+        let tree = view_tree(ctx, app, vec![], view);
+        let rect = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some(card))
+            .map(|(_, node)| node_rect(node))
+            .unwrap_or_else(|| panic!("missing card {card}"));
+        view_tree(
+            ctx,
+            app,
+            vec![egui::Event::PointerMoved(rect.center())],
+            view,
+        );
+        let tree = view_tree(ctx, app, vec![], view);
+        let play = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label() == Some(expected)
+                    && rect.contains(node_rect(node).center())
+            })
+            .unwrap_or_else(|| panic!("{card} shows no {expected} button"))
+            .0;
+        app.actions.clear();
+        view_tree(
+            ctx,
+            app,
+            vec![accessible_action(play, AccessibleAction::Click, None)],
+            view,
+        );
+    }
+
+    #[test]
+    fn podcast_cards_play_the_podcast_like_album_cards() {
+        for search in [false, true] {
+            let (ctx, mut app) = accessible_app(&format!("podcast-card-play-{search}"));
+            let view: fn(&mut App, &mut egui::Ui) = if search {
+                app.open(Page::Search);
+                app.search.filter = SearchFilter::Podcasts;
+                crate::ui::search::show
+            } else {
+                app.open(Page::Podcasts);
+                |app, ui| crate::ui::library::show(app, ui, Page::Podcasts)
+            };
+            let item = if search {
+                show(0)
+            } else {
+                app.library.shows.items[0].show.clone()
+            };
+            let card = format!("{}, {}", item.name, item.publisher);
+            press_card_play(&ctx, &mut app, view, &card, "Play");
+            assert_eq!(
+                played_contexts(&app),
+                std::slice::from_ref(&item.uri),
+                "search: {search}"
+            );
+            app.backend.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_recently_played_card_pauses_the_song_it_is_playing() {
+        let (ctx, mut app) = accessible_app("recent-card-pause");
+        let uri = app.current_track_uri().expect("the demo plays a song");
+        assert!(app.believed_playing());
+        let song = Track {
+            id: crate::util::uri_id(&uri).map(str::to_string),
+            uri: uri.clone(),
+            name: "Playing here".into(),
+            ..track(0)
+        };
+        app.home.recently_played = Loadable::Loaded(vec![
+            PlayHistory {
+                track: song.clone(),
+                played_at: None,
+                context: None,
+            },
+            PlayHistory {
+                track: track(7),
+                played_at: None,
+                context: None,
+            },
+        ]);
+        let card = format!("{}, {}", song.name, song.artist_names());
+        press_card_play(&ctx, &mut app, crate::ui::home::show, &card, "Pause");
+        assert!(
+            matches!(app.actions.as_slice(), [Action::TogglePlay]),
+            "the playing song's card pauses it instead of starting it again: {:?}",
+            app.actions
+        );
+        let other = track(7);
+        let card = format!("{}, {}", other.name, other.artist_names());
+        press_card_play(&ctx, &mut app, crate::ui::home::show, &card, "Play");
+        assert!(matches!(
+            app.actions.as_slice(),
+            [Action::PlayUris { uris, .. }] if uris == std::slice::from_ref(&other.uri)
+        ));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn collection_menus_add_albums_and_playlists_to_playlists_and_the_queue() {
+        use egui::accesskit::Role;
+        let (ctx, mut app) = accessible_app("collection-menu-actions");
+        app.open(Page::Albums);
+        let view: fn(&mut App, &mut egui::Ui) =
+            |app, ui| crate::ui::library::show(app, ui, Page::Albums);
+        let item = app.library.albums.items[0].album.clone();
+        view_frame(&ctx, &mut app, vec![], view);
+        let text = view_frame(&ctx, &mut app, vec![], view);
+        let pos = text
+            .iter()
+            .find(|(text, _)| text == &item.name)
+            .expect("album card")
+            .1
+            .center();
+        view_frame(
+            &ctx,
+            &mut app,
+            pointer_click(pos, egui::PointerButton::Secondary),
+            view,
+        );
+        let tree = view_tree(&ctx, &mut app, vec![], view);
+        let artist = item.artists[0].clone();
+        let go = accessible_node(&tree, "Go to artist", Role::Button);
+        accessible_node(&tree, "Add to playlist", Role::Button);
+        app.actions.clear();
+        view_tree(
+            &ctx,
+            &mut app,
+            vec![accessible_action(go, egui::accesskit::Action::Click, None)],
+            view,
+        );
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::Open(Page::Artist(id)) if Some(id) == artist.id.as_ref()
+            )),
+            "Go to artist opens the album's artist"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_library_playlists_menu_offers_pin_to_top_once() {
+        use egui::accesskit::Role;
+        let (ctx, mut app) = accessible_app("sidebar-pin-once");
+        app.settings.pinned_contexts.clear();
+        let name = playlist(1).name;
+        accessible_frame(&ctx, &mut app, vec![]);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let row = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label() == Some(name.as_str())
+                    && node.bounds().is_some_and(|bounds| bounds.x0 < 250.0)
+            })
+            .map(|(_, node)| node_rect(node))
+            .expect("sidebar playlist row");
+        accessible_frame(
+            &ctx,
+            &mut app,
+            pointer_click(row.center(), egui::PointerButton::Secondary),
+        );
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        // Only the open menu's items: the sidebar has other Unpin buttons.
+        let menu_left = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("Copy link"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("the playlist's menu")
+            .x0;
+        let count = |label: &str| {
+            tree.nodes
+                .iter()
+                .filter(|(_, node)| {
+                    node.role() == Role::Button
+                        && node.label() == Some(label)
+                        && node.bounds().is_some_and(|bounds| bounds.x0 == menu_left)
+                })
+                .count()
+        };
+        assert_eq!(count("Pin to top") + count("Unpin"), 1);
+        assert_eq!(count("Add to queue"), 1);
+        assert_eq!(count("Add to playlist"), 1);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn all_tab_songs_keep_their_heart_and_menu() {
+        use egui::accesskit::Role;
+        let (ctx, mut app) = accessible_app("search-all-song-buttons");
+        app.open(Page::Search);
+        app.search.filter = SearchFilter::All;
+        let Loadable::Loaded(results) = &app.search.results else {
+            panic!("demo search results");
+        };
+        let song =
+            PlayableItem::Track(results.tracks.as_ref().expect("demo songs").items[0].clone());
+        let label = format!("Play {}, {}", song.name(), song.subtitle());
+        let view: fn(&mut App, &mut egui::Ui) = crate::ui::search::show;
+        view_tree(&ctx, &mut app, vec![], view);
+        let tree = view_tree(&ctx, &mut app, vec![], view);
+        let row = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label.as_str()))
+            .map(|(_, node)| node_rect(node))
+            .expect("top song row");
+        let in_row = |wanted: &[&str]| {
+            tree.nodes.iter().any(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label().is_some_and(|label| wanted.contains(&label))
+                    && node.bounds().is_some()
+                    && row.y_range().contains(node_rect(node).center().y)
+            })
+        };
+        assert!(in_row(&["More"]), "the song's … menu button");
+        assert!(
+            in_row(&["Save to Liked Songs", "Remove from Liked Songs"]),
+            "the song's heart"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn the_compact_track_list_thins_the_queue_and_search_rows() {
+        use egui::accesskit::Role;
+        let row_height = |compact: bool, view: fn(&mut App, &mut egui::Ui)| {
+            let (ctx, mut app) = accessible_app(&format!("thin-rows-{compact}"));
+            app.settings.tracklist_compact = compact;
+            app.open(Page::Search);
+            app.search.filter = SearchFilter::Songs;
+            view_tree(&ctx, &mut app, vec![], view);
+            let tree = view_tree(&ctx, &mut app, vec![], view);
+            let height = tree
+                .nodes
+                .iter()
+                .filter(|(_, node)| {
+                    node.role() == Role::Button
+                        && node.label().is_some_and(|label| label.starts_with("Play "))
+                        && node.label().is_some_and(|label| label.contains(", "))
+                })
+                .map(|(_, node)| node_rect(node).height())
+                .find(|height| *height < 80.0)
+                .expect("a song row");
+            app.backend.shutdown();
+            height
+        };
+        let search: fn(&mut App, &mut egui::Ui) = crate::ui::search::show;
+        assert_eq!(row_height(false, search), crate::theme::ROW_HEIGHT);
+        assert_eq!(row_height(true, search), crate::theme::THIN_ROW_HEIGHT);
+        let queue: fn(&mut App, &mut egui::Ui) = |app, ui| crate::ui::queue::page(app, ui);
+        assert_eq!(row_height(true, queue), crate::theme::THIN_ROW_HEIGHT);
     }
 
     #[test]
@@ -9281,7 +9594,7 @@ mod tests {
             (Loadable::Loading, None),
             (
                 Loadable::Failed("Connection interrupted".into()),
-                Some("Try again"),
+                Some("Retry"),
             ),
         ] {
             let (ctx, mut app) = accessible_app("lyrics-centred-while-loading");

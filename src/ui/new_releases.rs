@@ -67,7 +67,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     let tracks = match &app.home.new_release_tracks {
         Loadable::Loaded(tracks) => tracks,
         Loadable::Loading | Loadable::NotLoaded => {
-            widgets::loading_row(ui, &palette, locale);
+            widgets::skeleton_rows(ui, &palette, locale, 8);
             return;
         }
         Loadable::Failed(error) => {

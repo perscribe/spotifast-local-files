@@ -353,6 +353,13 @@ pub enum ApiRequest {
         offset: u32,
         request: u64,
     },
+    /// A page of a playlist read whole to queue it or add it to another
+    /// playlist; the playlist's own page stays untouched.
+    PlaylistQueueItems {
+        id: String,
+        offset: u32,
+        request: u64,
+    },
     Show {
         id: String,
     },
@@ -631,6 +638,11 @@ pub enum ApiResponse {
         offset: u32,
         request: u64,
         result: ApiResult<Page<Track>>,
+    },
+    PlaylistQueueItems {
+        offset: u32,
+        request: u64,
+        result: ApiResult<Page<PlaylistItem>>,
     },
     Show {
         id: String,
@@ -1444,6 +1456,7 @@ impl Backend {
         if matches!(
             request,
             ApiRequest::AlbumQueueTracks { .. }
+                | ApiRequest::PlaylistQueueItems { .. }
                 | ApiRequest::QueueJump { .. }
                 | ApiRequest::RemoveFromQueue { .. }
                 | ApiRequest::AddToQueue { .. }
@@ -5578,6 +5591,7 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         ApiRequest::Playlist { id, .. } => Operation::PlaylistMetadata(api.playlist_access(id)),
         ApiRequest::PlaylistItems { id, .. }
         | ApiRequest::PlaylistSample { id, .. }
+        | ApiRequest::PlaylistQueueItems { id, .. }
         | ApiRequest::CheckPlaylistDuplicates {
             playlist_id: id, ..
         } => Operation::PlaylistItems(api.playlist_access(id)),
@@ -6194,6 +6208,15 @@ async fn handle(
             id,
             offset,
             generation,
+        },
+        ApiRequest::PlaylistQueueItems {
+            id,
+            offset,
+            request,
+        } => ApiResponse::PlaylistQueueItems {
+            result: routed!(playlist_items(&id, offset, PLAYLIST_PAGE_SIZE)),
+            offset,
+            request,
         },
         ApiRequest::PlaylistSample {
             id,
@@ -6840,7 +6863,8 @@ fn session_read(request: &ApiRequest) -> Option<SessionRead<'_>> {
         ApiRequest::RelatedArtists { id } => SessionRead::RelatedArtists { id },
         ApiRequest::ArtistTopTracks { id, .. } => SessionRead::ArtistTop { id },
         ApiRequest::Playlist { id, .. } => SessionRead::Header { id },
-        ApiRequest::PlaylistItems { id, offset, .. } => SessionRead::Rows {
+        ApiRequest::PlaylistItems { id, offset, .. }
+        | ApiRequest::PlaylistQueueItems { id, offset, .. } => SessionRead::Rows {
             id,
             offset: *offset,
         },
@@ -6898,6 +6922,16 @@ fn session_response(request: &ApiRequest, answer: SessionAnswer) -> Option<ApiRe
             id: id.clone(),
             offset: *offset,
             generation: *generation,
+            result,
+        },
+        (
+            ApiRequest::PlaylistQueueItems {
+                offset, request, ..
+            },
+            SessionAnswer::Rows(result),
+        ) => ApiResponse::PlaylistQueueItems {
+            offset: *offset,
+            request: *request,
             result,
         },
         (ApiRequest::PlaylistSample { id, generation, .. }, SessionAnswer::Rows(result)) => {

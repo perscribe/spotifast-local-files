@@ -73,7 +73,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                 egui::Popup::context_menu(&card.response)
                     .id(ui.make_persistent_id(("library-album-menu", &album.uri)))
                     .frame(widgets::menu_frame(&palette))
-                    .show(|ui| widgets::context_menu_items(ui, app, &album.uri, &album.name, None));
+                    .show(|ui| widgets::album_menu_items(ui, app, &album));
             });
             let list = &app.library.albums;
             let (loading, error, can_load, empty) = (
@@ -161,6 +161,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
             widgets::virtual_wrapped_cards(ui, count, card_height, |ui, index| {
                 let show = app.library.shows.items[index].show.clone();
                 let id = show.id.clone();
+                let context_here = app.playing_context_uri().as_deref() == Some(show.uri.as_str());
+                let playing_here = context_here && app.believed_playing();
                 let card_art = app.art_px(widgets::CARD_ART);
                 let card = widgets::card(
                     ui,
@@ -168,8 +170,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     pick_image(&show.images, card_art),
                     &show.name,
                     &show.publisher,
-                    widgets::CardCover::default(),
+                    widgets::CardCover::square(playing_here),
                 );
+                if card.play {
+                    if context_here {
+                        app.actions.push(Action::TogglePlay);
+                    } else {
+                        app.actions.push(Action::PlayContext {
+                            uri: show.uri.clone(),
+                            offset_uri: None,
+                            offset_index: None,
+                        });
+                    }
+                }
                 if card.clicked {
                     app.actions.push(Action::Open(Page::Show(id)));
                 }
@@ -266,7 +279,21 @@ fn footer(
     }
     if loading {
         ui.add_space(8.0);
-        widgets::loading_row(ui, &palette, app.locale);
+        // Placeholders shaped like what is coming: cards for the grids,
+        // episode rows for the episodes list.
+        match page {
+            Page::Albums | Page::Podcasts => {
+                widgets::grid(ui, |ui| {
+                    widgets::skeleton_cards(ui, &palette, app.locale, 6, false)
+                });
+            }
+            Page::Artists => {
+                widgets::grid(ui, |ui| {
+                    widgets::skeleton_cards(ui, &palette, app.locale, 6, true)
+                });
+            }
+            _ => widgets::skeleton_rows(ui, &palette, app.locale, 3),
+        }
     }
     if let Some(error) = error {
         widgets::error_row(ui, app, &error, Some(page.clone()));

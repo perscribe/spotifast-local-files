@@ -1412,7 +1412,13 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 super::widgets::loading_row(ui, &palette, app.locale);
             }
             if let Some(error) = &error {
-                super::widgets::error_row(ui, app, error, None);
+                let retry = match filter {
+                    Filter::Playlists => Action::ReloadPlaylists,
+                    Filter::Albums => Action::Reload(Page::Albums),
+                    Filter::Artists => Action::Reload(Page::Artists),
+                    Filter::Podcasts => Action::Reload(Page::Podcasts),
+                };
+                super::widgets::error_row_retrying(ui, app, error, Some(retry));
             }
             if entries.is_empty() && !loading && error.is_none() {
                 ui.add_space(12.0);
@@ -2073,7 +2079,7 @@ fn entry_menu(app: &mut App, response: &egui::Response, entry: &Entry, custom_or
                     &entry.name,
                     owned_playlist.as_ref(),
                 );
-                pin_menu(app, ui, entry.ordering_key());
+                // The shared menu offers Pin to top for every library row.
                 if custom_order
                     && super::widgets::menu_item(
                         ui,
@@ -2115,29 +2121,7 @@ fn entry_menu(app: &mut App, response: &egui::Response, entry: &Entry, custom_or
 }
 
 fn pin_menu(app: &mut App, ui: &mut egui::Ui, key: &str) {
-    let mut pins = app.settings.library_pins();
-    let pinned = pins.iter().any(|held| held == key);
-    let label = if pinned {
-        gettext(app.locale, "Unpin")
-    } else {
-        gettext(app.locale, "Pin to top")
-    };
-    if super::widgets::menu_item(
-        ui,
-        &app.palette,
-        Some(if pinned { Icon::PinOff } else { Icon::Pin }),
-        &label,
-    ) {
-        if pinned {
-            pins.retain(|held| held != key);
-        } else {
-            pins.push(key.to_string());
-        }
-        app.actions.push(Action::ArrangeLibrary {
-            pinned: pins,
-            playlist_order: None,
-        });
-    }
+    super::widgets::pin_menu_item(ui, app, key);
 }
 
 /// Drops within the pin block arrange pins. Below it, a drop unpins the

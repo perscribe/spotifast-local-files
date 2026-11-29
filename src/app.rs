@@ -250,12 +250,36 @@ pub enum Target {
     Remote(Option<String>),
 }
 
+/// What the songs of an album or playlist read in the background are for.
+#[derive(Clone, Debug, PartialEq)]
+enum CollectionUse {
+    /// Append them to Playing next.
+    Queue,
+    /// Add them to one of the account's playlists.
+    AddToPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+    },
+}
+
 struct PendingAlbumQueue {
     id: String,
     label: String,
     target: Target,
     offset: u32,
     tracks: Vec<Track>,
+    purpose: CollectionUse,
+}
+
+/// A playlist whose songs are read page by page before they are queued or
+/// added to another playlist, like [`PendingAlbumQueue`] for albums.
+struct PendingPlaylistFetch {
+    id: String,
+    label: String,
+    target: Target,
+    offset: u32,
+    items: Vec<PlayableItem>,
+    purpose: CollectionUse,
 }
 
 struct PendingQueueAdd {
@@ -884,6 +908,10 @@ pub struct App {
     /// Queue additions shown before Spotify confirms them, with request time.
     pending_queue_adds: Vec<PendingQueueAdd>,
     pending_album_queues: HashMap<u64, PendingAlbumQueue>,
+    pending_playlist_fetches: HashMap<u64, PendingPlaylistFetch>,
+    /// The album or playlist whose songs fill the playlist the open new
+    /// playlist dialog creates.
+    new_playlist_context: Option<(String, String)>,
     pending_queue_batches: HashMap<u64, Target>,
     album_queue_serial: u64,
     /// The latest `play-search` command. Its answer plays only while this
@@ -1538,6 +1566,8 @@ impl App {
             manual_queue: Vec::new(),
             pending_queue_adds: Vec::new(),
             pending_album_queues: HashMap::new(),
+            pending_playlist_fetches: HashMap::new(),
+            new_playlist_context: None,
             pending_queue_batches: HashMap::new(),
             album_queue_serial: 0,
             play_search_serial: 0,
@@ -3791,6 +3821,8 @@ impl App {
         self.local_transfer_sequence = None;
         self.queue_start_pending = None;
         self.pending_album_queues.clear();
+        self.pending_playlist_fetches.clear();
+        self.new_playlist_context = None;
         self.pending_queue_batches.clear();
         self.last_album_queue = None;
         self.cover_uploads.clear();
@@ -7297,6 +7329,14 @@ impl App {
                 self.refresh_liked_songs();
                 return;
             }
+            Page::Search => {
+                // Asks again for the query whose results failed to load.
+                let query = self.search.committed.clone();
+                if !query.is_empty() {
+                    self.run_search(query);
+                }
+                return;
+            }
             Page::Albums => self.library.albums.reset(),
             Page::Artists => self.library.artists.reset(),
             Page::Podcasts => self.library.shows.reset(),
@@ -7723,7 +7763,12 @@ impl App {
         if !matches!(self.target(), Target::Local) {
             return;
         }
-        self.pending_album_queues.clear();
+        // Clearing cancels albums and playlists still being read for the
+        // queue; songs being read for another playlist still go there.
+        self.pending_album_queues
+            .retain(|_, pending| pending.purpose != CollectionUse::Queue);
+        self.pending_playlist_fetches
+            .retain(|_, pending| pending.purpose != CollectionUse::Queue);
         self.last_album_queue = None;
         // `queue_one` writes every queued song to both lists, so they hold
         // the same wishes and adding their counts asks for twice the rows
@@ -9261,6 +9306,32 @@ impl App {
                         });
                         self.saved.insert(playlist.uri.clone(), true);
                         self.store_library_cache();
+                        if let Some((uri, label)) = self.new_playlist_context.take()
+                            && matches!(self.dialog, Some(Dialog::CreatePlaylist { .. }))
+                        {
+                            // A playlist just made holds nothing, so all the
+                            // collection's songs go in without a duplicate check.
+                            self.playlist_pages.insert(
+                                playlist.id.clone(),
+                                PlaylistPage {
+                                    playlist: Loadable::Loaded(playlist.clone()),
+                                    items: PagedList {
+                                        loaded_once: true,
+                                        total: Some(0),
+                                        next_offset: None,
+                                        ..Default::default()
+                                    },
+                                    cache_checked: true,
+                                    ..Default::default()
+                                },
+                            );
+                            self.add_context_to_playlist(
+                                uri,
+                                label,
+                                playlist.id.clone(),
+                                playlist.name.clone(),
+                            );
+                        }
                         if let Some(Dialog::CreatePlaylist { add_uris, .. }) = self.dialog.take()
                             && !add_uris.is_empty()
                         {
@@ -9978,6 +10049,13 @@ impl App {
                 result,
             } => {
                 self.receive_album_queue(request, offset, result);
+            }
+            ApiResponse::PlaylistQueueItems {
+                request,
+                offset,
+                result,
+            } => {
+                self.receive_playlist_fetch(request, offset, result);
             }
             ApiResponse::Show { id, result } => {
                 if let Ok(show) = &result
@@ -11961,9 +12039,16 @@ impl App {
 
     /// Adds a row to Next up immediately, before the context's upcoming rows.
     fn add_to_queue(&mut self, uri: String, label: String) {
-        if util::uri_kind(&uri) == Some("album") {
-            self.queue_album(uri, label);
-            return;
+        match util::uri_kind(&uri) {
+            Some("album") => {
+                self.queue_album(uri, label);
+                return;
+            }
+            Some("playlist") => {
+                self.queue_playlist(uri, label);
+                return;
+            }
+            _ => {}
         }
         if self.queued_moments_ago(&uri) {
             return;
@@ -11980,34 +12065,125 @@ impl App {
             .any(|pending| pending.item.uri() == uri && pending.at.elapsed() < QUEUE_ADD_DEBOUNCE)
     }
 
-    fn queue_album(&mut self, uri: String, label: String) {
+    /// Whether the album or playlist `uri` was queued moments ago, so this
+    /// ask is the same click arriving twice; otherwise remembers this one.
+    fn collection_queued_moments_ago(&mut self, uri: &str) -> bool {
         if self
             .last_album_queue
             .as_ref()
-            .is_some_and(|(previous, at)| previous == &uri && at.elapsed() < QUEUE_ADD_DEBOUNCE)
+            .is_some_and(|(previous, at)| previous == uri && at.elapsed() < QUEUE_ADD_DEBOUNCE)
         {
-            return;
+            return true;
         }
+        self.last_album_queue = Some((uri.to_string(), Instant::now()));
+        false
+    }
+
+    fn queue_album(&mut self, uri: String, label: String) {
         let Some(id) = util::uri_id(&uri).map(str::to_string) else {
             return;
         };
-        self.last_album_queue = Some((uri, Instant::now()));
+        if self.collection_queued_moments_ago(&uri) {
+            return;
+        }
+        self.fetch_album(id, label, CollectionUse::Queue);
+    }
+
+    /// Queues a playlist's songs in playlist order, as [`Self::queue_album`]
+    /// does an album's.
+    fn queue_playlist(&mut self, uri: String, label: String) {
+        let Some(id) = util::uri_id(&uri).map(str::to_string) else {
+            return;
+        };
+        if self.collection_queued_moments_ago(&uri) {
+            return;
+        }
+        self.fetch_playlist(id, label, CollectionUse::Queue);
+    }
+
+    /// Adds every song of the album or playlist `uri` to a playlist. The
+    /// songs are read first unless their page already holds them all, and
+    /// then go through the usual duplicate check.
+    fn add_context_to_playlist(
+        &mut self,
+        uri: String,
+        label: String,
+        playlist_id: String,
+        playlist_name: String,
+    ) {
+        let Some(id) = util::uri_id(&uri).map(str::to_string) else {
+            return;
+        };
+        let purpose = CollectionUse::AddToPlaylist {
+            playlist_id,
+            playlist_name,
+        };
+        match util::uri_kind(&uri) {
+            Some("album") => self.fetch_album(id, label, purpose),
+            Some("playlist") => self.fetch_playlist(id, label, purpose),
+            _ => {}
+        }
+    }
+
+    /// The notice shown while a collection's songs are being read.
+    fn collection_loading_toast(&mut self, label: &str, purpose: &CollectionUse) {
+        let message = match purpose {
+            // Translators: {name} is an album name.
+            CollectionUse::Queue => {
+                gettext(self.locale, "Loading {name} to queue…").replace("{name}", label)
+            }
+            CollectionUse::AddToPlaylist { playlist_name, .. } => gettext(
+                self.locale,
+                // Translators: {name} is an album or playlist name and {playlist} the playlist its songs go to.
+                "Loading {name} to add to {playlist}…",
+            )
+            .replace("{name}", label)
+            .replace("{playlist}", playlist_name),
+        };
+        self.toast(message);
+    }
+
+    /// The error shown when a collection's songs could not be read.
+    fn collection_failed_toast(&mut self, label: &str, purpose: &CollectionUse, error: &str) {
+        let message = match purpose {
+            CollectionUse::Queue => {
+                // Translators: {name} is an album name and {error} is an error message.
+                gettext(self.locale, "Couldn't add {name} to queue: {error}")
+                    .replace("{name}", label)
+                    .replace("{error}", error)
+            }
+            CollectionUse::AddToPlaylist { playlist_name, .. } => gettext(
+                self.locale,
+                // Translators: {name} is an album or playlist name, {playlist} the playlist its songs were going to, and {error} an error message.
+                "Couldn't add {name} to {playlist}: {error}",
+            )
+            .replace("{name}", label)
+            .replace("{playlist}", playlist_name)
+            .replace("{error}", error),
+        };
+        self.toast_error(message);
+    }
+
+    fn fetch_album(&mut self, id: String, label: String, purpose: CollectionUse) {
         if let Some(page) = self.album_pages.get(&id)
             && page.tracks.is_complete()
         {
-            self.queue_album_tracks(page.tracks.items.clone(), label);
+            let tracks = page.tracks.items.clone();
+            self.use_album_tracks(tracks, label, purpose);
             return;
         }
         self.album_queue_serial = self.album_queue_serial.wrapping_add(1);
         let request = self.album_queue_serial;
+        self.collection_loading_toast(&label, &purpose);
         self.pending_album_queues.insert(
             request,
             PendingAlbumQueue {
                 id: id.clone(),
-                label: label.clone(),
+                label,
                 target: self.target(),
                 offset: 0,
                 tracks: Vec::new(),
+                purpose,
             },
         );
         self.backend.api(ApiRequest::AlbumQueueTracks {
@@ -12015,8 +12191,6 @@ impl App {
             offset: 0,
             request,
         });
-        // Translators: {name} is an album name.
-        self.toast(gettext(self.locale, "Loading {name} to queue…").replace("{name}", &label));
     }
 
     fn receive_album_queue(
@@ -12032,7 +12206,7 @@ impl App {
             return;
         }
         let mut pending = self.pending_album_queues.remove(&request).unwrap();
-        if pending.target != self.target() {
+        if pending.purpose == CollectionUse::Queue && pending.target != self.target() {
             self.toast_error(gettext(
                 self.locale,
                 "Playback device changed. Add the album to queue again",
@@ -12049,12 +12223,8 @@ impl App {
                 return;
             }
             Err(error) => {
-                self.toast_error(
-                    // Translators: {name} is an album name and {error} is an error message.
-                    gettext(self.locale, "Couldn't add {name} to queue: {error}")
-                        .replace("{name}", &pending.label)
-                        .replace("{error}", &error.to_string()),
-                );
+                let error = error.to_string();
+                self.collection_failed_toast(&pending.label, &pending.purpose, &error);
                 return;
             }
         };
@@ -12083,7 +12253,213 @@ impl App {
             });
             self.pending_album_queues.insert(request, pending);
         } else {
-            self.queue_album_tracks(pending.tracks, pending.label);
+            self.use_album_tracks(pending.tracks, pending.label, pending.purpose);
+        }
+    }
+
+    fn use_album_tracks(&mut self, tracks: Vec<Track>, label: String, purpose: CollectionUse) {
+        match purpose {
+            CollectionUse::Queue => self.queue_album_tracks(tracks, label),
+            CollectionUse::AddToPlaylist {
+                playlist_id,
+                playlist_name,
+            } => {
+                let items = tracks
+                    .into_iter()
+                    .filter(|track| !track.uri.is_empty())
+                    .map(PlayableItem::Track)
+                    .collect();
+                self.add_collection_songs(playlist_id, playlist_name, items, &label);
+            }
+        }
+    }
+
+    /// Hands a whole album's or playlist's songs to the usual playlist add,
+    /// which asks before adding songs the playlist already holds.
+    fn add_collection_songs(
+        &mut self,
+        playlist_id: String,
+        playlist_name: String,
+        items: Vec<PlayableItem>,
+        label: &str,
+    ) {
+        if items.is_empty() {
+            self.toast_error(
+                // Translators: {name} is an album or playlist name.
+                gettext(self.locale, "{name} has no songs to add").replace("{name}", label),
+            );
+            return;
+        }
+        self.request_playlist_add(playlist_id, playlist_name, items, None);
+    }
+
+    fn fetch_playlist(&mut self, id: String, label: String, purpose: CollectionUse) {
+        if let Some(page) = self.playlist_pages.get(&id)
+            && page.items.is_complete()
+        {
+            let items = page
+                .items
+                .items
+                .iter()
+                .filter_map(PlaylistItem::playable)
+                .cloned()
+                .collect();
+            self.use_playlist_items(items, label, purpose);
+            return;
+        }
+        self.album_queue_serial = self.album_queue_serial.wrapping_add(1);
+        let request = self.album_queue_serial;
+        self.collection_loading_toast(&label, &purpose);
+        self.pending_playlist_fetches.insert(
+            request,
+            PendingPlaylistFetch {
+                id: id.clone(),
+                label,
+                target: self.target(),
+                offset: 0,
+                items: Vec::new(),
+                purpose,
+            },
+        );
+        self.backend.api(ApiRequest::PlaylistQueueItems {
+            id,
+            offset: 0,
+            request,
+        });
+    }
+
+    fn receive_playlist_fetch(
+        &mut self,
+        request: u64,
+        offset: u32,
+        result: crate::api::client::Result<crate::api::models::Page<PlaylistItem>>,
+    ) {
+        let Some(pending) = self.pending_playlist_fetches.get(&request) else {
+            return;
+        };
+        if pending.offset != offset {
+            return;
+        }
+        let mut pending = self.pending_playlist_fetches.remove(&request).unwrap();
+        if pending.purpose == CollectionUse::Queue && pending.target != self.target() {
+            self.toast_error(gettext(
+                self.locale,
+                "Playback device changed. Add the playlist to queue again",
+            ));
+            return;
+        }
+        let out_of_order = gettext(
+            self.locale,
+            "Couldn't load the playlist's songs in order. Try again",
+        );
+        let page = match result {
+            Ok(page) if page.offset == offset => page,
+            Ok(_) => {
+                self.toast_error(out_of_order);
+                return;
+            }
+            Err(error) => {
+                let error = error.to_string();
+                self.collection_failed_toast(&pending.label, &pending.purpose, &error);
+                return;
+            }
+        };
+        let next = page.next_offset();
+        if page.next.is_some() && next.is_none() {
+            self.toast_error(out_of_order);
+            return;
+        }
+        pending.items.extend(
+            page.items
+                .iter()
+                .filter_map(PlaylistItem::playable)
+                .cloned(),
+        );
+        match next {
+            Some(next) if next <= offset => self.toast_error(out_of_order),
+            Some(next) => {
+                pending.offset = next;
+                self.backend.api(ApiRequest::PlaylistQueueItems {
+                    id: pending.id.clone(),
+                    offset: next,
+                    request,
+                });
+                self.pending_playlist_fetches.insert(request, pending);
+            }
+            None => self.use_playlist_items(pending.items, pending.label, pending.purpose),
+        }
+    }
+
+    fn use_playlist_items(
+        &mut self,
+        items: Vec<PlayableItem>,
+        label: String,
+        purpose: CollectionUse,
+    ) {
+        match purpose {
+            CollectionUse::Queue => self.queue_playlist_items(items, label),
+            CollectionUse::AddToPlaylist {
+                playlist_id,
+                playlist_name,
+            } => {
+                let items = items
+                    .into_iter()
+                    .filter(|item| !item.uri().is_empty())
+                    .collect();
+                self.add_collection_songs(playlist_id, playlist_name, items, &label);
+            }
+        }
+    }
+
+    /// Appends a playlist's songs after the songs already queued, in
+    /// playlist order with repeats kept. Unavailable songs stay out, and a
+    /// local file goes only where [`Self::can_queue`] lets it.
+    fn queue_playlist_items(&mut self, items: Vec<PlayableItem>, label: String) {
+        let pending_start = self.pending_queue_adds.len();
+        let mut uris = Vec::new();
+        for item in items {
+            let uri = item.uri().to_string();
+            let unavailable =
+                matches!(&item, PlayableItem::Track(track) if track.is_playable == Some(false));
+            if unavailable || !engine_queues(&uri) || !self.can_queue(&uri) {
+                continue;
+            }
+            if let PlayableItem::Track(track) = &item
+                && !uri.starts_with(LOCAL_URI_PREFIX)
+                && let Some(id) = util::uri_id(&uri)
+            {
+                self.remember_track_recording(track);
+                self.track_cache.insert(id.to_string(), track.clone());
+            }
+            self.show_queued_song(&uri, item.name());
+            uris.push(uri);
+        }
+        if uris.is_empty() {
+            self.toast_error(gettext(
+                self.locale,
+                "This playlist has no playable songs to queue",
+            ));
+            return;
+        }
+        let count = uris.len();
+        self.toast(
+            ngettext(
+                self.locale,
+                // Translators: {count} is a number of songs and {name} is an album name.
+                "{count} song from {name} added to queue",
+                "{count} songs from {name} added to queue",
+                count as u32,
+            )
+            .replace("{count}", &count.to_string())
+            .replace("{name}", &label),
+        );
+        if self.queue_locally_reorderable() {
+            for uri in uris {
+                self.backend.player(PlayerCommand::AddToQueue(uri));
+            }
+            self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+        } else {
+            self.write_queue_adds(uris, pending_start);
         }
     }
 
@@ -13755,6 +14131,23 @@ impl App {
             } => {
                 self.request_playlist_add(playlist_id, playlist_name, items, None);
             }
+            Action::AddContextToPlaylist {
+                uri,
+                label,
+                playlist_id,
+                playlist_name,
+            } => {
+                self.add_context_to_playlist(uri, label, playlist_id, playlist_name);
+            }
+            Action::NewPlaylistFromContext { uri, label } => {
+                self.dialog = Some(Dialog::CreatePlaylist {
+                    name: String::new(),
+                    public: false,
+                    add_uris: Vec::new(),
+                });
+                self.new_playlist_context = Some((uri, label));
+            }
+            Action::ReloadPlaylists => self.load_playlists(),
             Action::InsertInPlaylist {
                 playlist_id,
                 position,
@@ -13929,6 +14322,8 @@ impl App {
                 }
             }
             Action::ShowDialog(mut dialog) => {
+                // Any other dialog replaces the one a collection opened.
+                self.new_playlist_context = None;
                 if let Dialog::EditPlaylist { id, cover, .. } = &mut dialog
                     && let Some(request) = self.cover_uploads.get(id)
                 {
@@ -13941,6 +14336,7 @@ impl App {
                     self.intro_answered(jiff::Timestamp::now());
                 }
                 self.dialog = self.duplicate_prompts.pop_front();
+                self.new_playlist_context = None;
             }
             Action::CloseAudioKeyBanner => {
                 self.audio_key_banner = false;
@@ -22606,6 +23002,283 @@ mod tests {
             ]
         );
         assert!(app.pending_album_queues.is_empty());
+        app.backend.shutdown();
+    }
+
+    fn playlist_queue_row(item: Track) -> PlaylistItem {
+        PlaylistItem {
+            is_local: item.is_local,
+            item: Some(PlayableItem::Track(item)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn queue_playlist_reads_every_page_and_appends_in_playlist_order() {
+        let mut app = test_app("playlist-queue-pages");
+        app.queue = loaded_queue("spotify:track:current", &["spotify:track:context"]);
+        app.add_to_queue("spotify:playlist:mix".into(), "Mix".into());
+        // The same click arriving twice asks once.
+        app.add_to_queue("spotify:playlist:mix".into(), "Mix".into());
+        let request = app.album_queue_serial;
+        assert!(matches!(
+            &app.backend.take_queue_requests()[..],
+            [ApiRequest::PlaylistQueueItems { id, offset: 0, .. }] if id == "mix"
+        ));
+        let local = Track {
+            uri: "spotify:local:Artist:Album:Song:180".into(),
+            is_local: true,
+            ..Default::default()
+        };
+        let gone = Track {
+            is_playable: Some(false),
+            ..album_queue_track("gone")
+        };
+        app.handle_api(ApiResponse::PlaylistQueueItems {
+            request,
+            offset: 0,
+            result: Ok(crate::api::models::Page {
+                items: vec![
+                    playlist_queue_row(album_queue_track("a")),
+                    playlist_queue_row(local),
+                    playlist_queue_row(gone),
+                    playlist_queue_row(album_queue_track("b")),
+                ],
+                offset: 0,
+                limit: 4,
+                total: 5,
+                next: Some("next".into()),
+            }),
+        });
+        // Nothing shows until the whole playlist is read.
+        assert_eq!(queue_uris(&app).1, ["spotify:track:context"]);
+        assert!(matches!(
+            &app.backend.take_queue_requests()[..],
+            [ApiRequest::PlaylistQueueItems { offset: 4, .. }]
+        ));
+        app.handle_api(ApiResponse::PlaylistQueueItems {
+            request,
+            offset: 4,
+            result: Ok(crate::api::models::Page {
+                items: vec![playlist_queue_row(album_queue_track("a"))],
+                offset: 4,
+                limit: 4,
+                total: 5,
+                next: None,
+            }),
+        });
+        // A local file the folder doesn't hold and an unavailable song stay
+        // out; the repeated song stays in.
+        assert_eq!(
+            queue_uris(&app).1,
+            [
+                "spotify:track:a",
+                "spotify:track:b",
+                "spotify:track:a",
+                "spotify:track:context"
+            ]
+        );
+        assert!(app.pending_playlist_fetches.is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_whole_loaded_playlist_queues_without_reading_it_again() {
+        let mut app = test_app("playlist-queue-loaded");
+        app.queue = loaded_queue("spotify:track:current", &["spotify:track:context"]);
+        app.playlist_pages.insert(
+            "mix".into(),
+            PlaylistPage {
+                items: PagedList {
+                    items: vec![
+                        playlist_queue_row(album_queue_track("x")),
+                        playlist_queue_row(album_queue_track("y")),
+                    ],
+                    loaded_once: true,
+                    total: Some(2),
+                    next_offset: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        app.apply(
+            Action::AddToQueue {
+                uri: "spotify:playlist:mix".into(),
+                label: "Mix".into(),
+            },
+            &egui::Context::default(),
+        );
+        assert!(
+            !app.backend
+                .take_queue_requests()
+                .iter()
+                .any(|request| matches!(request, ApiRequest::PlaylistQueueItems { .. }))
+        );
+        assert_eq!(
+            queue_uris(&app).1,
+            [
+                "spotify:track:x",
+                "spotify:track:y",
+                "spotify:track:context"
+            ]
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn adding_an_album_to_a_playlist_reads_it_then_asks_about_duplicates() {
+        let mut app = test_app("album-to-playlist");
+        app.playlist_pages.insert(
+            "dest".into(),
+            PlaylistPage {
+                items: PagedList {
+                    items: vec![playlist_queue_row(album_queue_track("one"))],
+                    loaded_once: true,
+                    total: Some(1),
+                    next_offset: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        app.apply(
+            Action::AddContextToPlaylist {
+                uri: "spotify:album:al".into(),
+                label: "Album".into(),
+                playlist_id: "dest".into(),
+                playlist_name: "Dest".into(),
+            },
+            &egui::Context::default(),
+        );
+        let request = app.album_queue_serial;
+        assert!(matches!(
+            &app.backend.take_queue_requests()[..],
+            [ApiRequest::AlbumQueueTracks { id, offset: 0, .. }] if id == "al"
+        ));
+        assert!(
+            app.dialog.is_none(),
+            "nothing to confirm before the songs arrive"
+        );
+        app.handle_api(ApiResponse::AlbumQueueTracks {
+            request,
+            offset: 0,
+            result: Ok(crate::api::models::Page {
+                items: vec![album_queue_track("one"), album_queue_track("two")],
+                offset: 0,
+                limit: 2,
+                total: 2,
+                next: None,
+            }),
+        });
+        match &app.dialog {
+            Some(Dialog::ConfirmPlaylistDuplicates {
+                playlist_id,
+                items,
+                duplicate_uris,
+                ..
+            }) => {
+                assert_eq!(playlist_id, "dest");
+                assert_eq!(
+                    items.iter().map(PlayableItem::uri).collect::<Vec<_>>(),
+                    ["spotify:track:one", "spotify:track:two"]
+                );
+                assert_eq!(duplicate_uris, &["spotify:track:one"]);
+            }
+            other => panic!("expected the duplicate question, got {other:?}"),
+        }
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_playlist_goes_into_a_new_playlist_once_it_is_created() {
+        let mut app = test_app("playlist-to-new-playlist");
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::NewPlaylistFromContext {
+                uri: "spotify:playlist:mix".into(),
+                label: "Mix".into(),
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::CreatePlaylist { add_uris, .. }) if add_uris.is_empty()
+        ));
+        app.apply(
+            Action::CreatePlaylist {
+                name: "Copy".into(),
+                public: false,
+                add_uris: Vec::new(),
+            },
+            &ctx,
+        );
+        app.handle_api(ApiResponse::PlaylistCreated(Ok(Playlist {
+            id: "copy".into(),
+            uri: "spotify:playlist:copy".into(),
+            name: "Copy".into(),
+            ..Default::default()
+        })));
+        let request = app.album_queue_serial;
+        assert!(matches!(
+            &app.backend.take_queue_requests()[..],
+            [ApiRequest::PlaylistQueueItems { id, offset: 0, .. }] if id == "mix"
+        ));
+        app.handle_api(ApiResponse::PlaylistQueueItems {
+            request,
+            offset: 0,
+            result: Ok(crate::api::models::Page {
+                items: vec![
+                    playlist_queue_row(album_queue_track("a")),
+                    playlist_queue_row(album_queue_track("b")),
+                ],
+                offset: 0,
+                limit: 2,
+                total: 2,
+                next: None,
+            }),
+        });
+        assert!(app.dialog.is_none());
+        assert!(
+            app.backend
+                .take_playlist_add_requests()
+                .iter()
+                .any(|request| matches!(
+                    request,
+                    ApiRequest::AddToPlaylist { playlist_id, uris, .. }
+                        if playlist_id == "copy" && uris == &["spotify:track:a", "spotify:track:b"]
+                ))
+        );
+        assert!(app.new_playlist_context.is_none());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn another_dialog_forgets_the_collection_a_new_playlist_was_for() {
+        let mut app = test_app("new-playlist-forgotten");
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::NewPlaylistFromContext {
+                uri: "spotify:album:al".into(),
+                label: "Album".into(),
+            },
+            &ctx,
+        );
+        app.apply(Action::CloseDialog, &ctx);
+        assert!(app.new_playlist_context.is_none());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn retrying_a_failed_search_asks_for_the_same_query_again() {
+        let mut app = test_app("search-retry");
+        app.search.committed = "ween".into();
+        app.search.results = Loadable::Failed("Connection interrupted".into());
+        let serial = app.search.serial;
+        app.apply(Action::Reload(Page::Search), &egui::Context::default());
+        assert_eq!(app.search.serial, serial + 1);
+        assert_eq!(app.search.committed, "ween");
+        assert!(app.search.results.is_loading());
         app.backend.shutdown();
     }
 
