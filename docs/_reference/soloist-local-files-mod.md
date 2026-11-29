@@ -34,8 +34,20 @@ Local audio files in Spotify. See [Spotify's local-file instructions](https://su
 This mod is compiled into Spotifast, not loaded as an extension. Installing
 an upstream update replaces the modification. Update by applying and testing
 the patch against the new upstream version, then using the resulting mod
-build. The provided build script pins v0.17.1 and deliberately rejects a
+build. The provided build script pins v0.17.2 and deliberately rejects a
 different source revision; it does not assume future patches are compatible.
+`contrib/perscribe/update-upstream.ps1` merges a newer upstream release into
+a new `update/<tag>` branch and runs the checks; see
+`contrib/perscribe/README.md`.
+
+Upstream 0.17.2 installs a newer release by itself at the next start. This
+mod turns that off (`INSTALLS_ON_ITS_OWN` in `src/updates.rs`), because the
+releases it checks are the plain upstream builds and installing one would
+silently replace the mod. Settings hides **Update automatically**, nothing
+downloads in the background, and a download kept from an earlier run is not
+installed at a start. **Automatic update checks** still say when upstream
+has released, and the update window still installs a release when asked,
+which replaces the mod with the upstream build.
 
 Playback reuses complete, current playlist rows already in the interface.
 For a partially loaded playlist, the same-account Spotify access session can
@@ -165,5 +177,7 @@ error instead of issuing a series of audible skips. Without that playback
 session there is no direct jump, so the click skips to the row one Next at a
 time, as upstream does for every device. Row index plus URI resolves
 the click against the live queue, so a simultaneous queue change involving
-identical duplicates remains ambiguous. The built-in librespot player and other
-remote devices retain their existing skip behavior and Previous history.
+identical duplicates remains ambiguous. The built-in librespot player uses
+upstream's behaviour since 0.17.2: the rows above the chosen one leave its
+queue and one Next starts it. Other remote devices still step down one Next
+per row.
