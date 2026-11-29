@@ -1285,7 +1285,11 @@ fn item_menu_at(
         });
     }
     if item.is_track() && is_local {
-        add_to_playlist_menu(ui, app, std::slice::from_ref(item));
+        add_to_playlist_menu(
+            ui,
+            app,
+            PlaylistAddSource::Songs(std::slice::from_ref(item)),
+        );
     } else if item.is_track() {
         let saved = app.is_saved(&uri).unwrap_or(false);
         let (icon, text) = if saved {
