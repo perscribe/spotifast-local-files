@@ -9136,13 +9136,357 @@ mod tests {
                 "Night Drive",
                 "Ocean Air",
                 "Choose folder",
-                "Refresh",
             ] {
                 assert!(
                     text.iter().any(|(s, _)| s == title),
                     "missing {title}: {text:?}"
                 );
             }
+            // Refresh lives in the page's More menu, not beside the songs.
+            assert!(!text.iter().any(|(s, _)| s == "Refresh"), "{text:?}");
+        }
+        app.backend.shutdown();
+    }
+
+    /// Each Local files state says what it is once: no folder, an empty
+    /// folder, and the first read, which shows the table's loading rows
+    /// instead of the generic empty table.
+    #[test]
+    fn local_files_states_each_show_one_message() {
+        let (ctx, mut app) = accessible_app("local-files-states");
+        app.backend.set_offline(true);
+        app.open(Page::LocalFiles);
+        let painted = |app: &mut App| {
+            view_frame(&ctx, app, vec![], crate::ui::collection::local_files);
+            view_frame(&ctx, app, vec![], crate::ui::collection::local_files)
+        };
+        let has =
+            |text: &[(String, egui::Rect)], wanted: &str| text.iter().any(|(s, _)| s == wanted);
+
+        app.settings.local_files_folder = None;
+        let text = painted(&mut app);
+        assert!(has(&text, "No folder chosen"), "{text:?}");
+        assert!(has(&text, "Choose folder"), "{text:?}");
+        assert!(!has(&text, "Nothing here yet"), "{text:?}");
+
+        app.settings.local_files_folder = Some("demo-local-music".into());
+        app.local_files = Some(("demo-local-music".into(), Arc::default()));
+        app.local_files_scanning = false;
+        let text = painted(&mut app);
+        assert!(has(&text, "No songs in this folder"), "{text:?}");
+        assert!(!has(&text, "Nothing here yet"), "{text:?}");
+        assert!(!has(&text, "No folder chosen"), "{text:?}");
+
+        app.local_files = None;
+        app.local_files_scanning = true;
+        let text = painted(&mut app);
+        for gone in [
+            "Nothing here yet",
+            "No songs in this folder",
+            "No folder chosen",
+        ] {
+            assert!(!has(&text, gone), "{gone} while scanning: {text:?}");
+        }
+
+        // A refresh keeps the songs on screen and says it is loading.
+        populate_local_files(&mut app);
+        app.local_files_scanning = true;
+        let text = painted(&mut app);
+        assert!(has(&text, "Morning Light"), "{text:?}");
+        assert!(has(&text, "Loading…"), "{text:?}");
+        app.backend.shutdown();
+    }
+
+    /// The Local files row reads like Liked Songs, "Playlist" until the
+    /// folder has been read, and its menu is the page's own: Play and a
+    /// Refresh that waits while a read is under way.
+    #[test]
+    fn the_sidebar_local_files_row_reads_like_liked_songs() {
+        let (ctx, mut app) = accessible_app("sidebar-local-files");
+        let view = crate::ui::sidebar::show;
+        app.settings.local_files_folder = Some("demo-local-music".into());
+        app.local_files = None;
+        view_frame(&ctx, &mut app, vec![], view);
+        let painted = view_frame(&ctx, &mut app, vec![], view);
+        let row = sidebar_text(&painted, "Local files");
+        let subtitle = painted
+            .iter()
+            .find(|(_, rect)| rect.top() > row.top() && rect.top() < row.bottom() + 12.0)
+            .map(|(text, _)| text.clone());
+        assert_eq!(subtitle.as_deref(), Some("Playlist"), "{painted:?}");
+        assert!(!painted.iter().any(|(text, _)| text == "0 songs"));
+
+        populate_local_files(&mut app);
+        view_frame(&ctx, &mut app, vec![], view);
+        let painted = view_frame(&ctx, &mut app, vec![], view);
+        assert!(
+            painted.iter().any(|(text, _)| text == "Playlist • 3 songs"),
+            "{painted:?}"
+        );
+
+        let row = sidebar_text(&painted, "Local files").center();
+        app.local_files_scanning = true;
+        view_frame(
+            &ctx,
+            &mut app,
+            pointer_click(row, egui::PointerButton::Secondary),
+            view,
+        );
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 2200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| view(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        let labels: Vec<_> = menu_text(&output)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert!(labels.iter().any(|text| text == "Play"), "{labels:?}");
+        assert!(
+            labels.iter().any(|text| text == "Refreshing…"),
+            "{labels:?}"
+        );
+        assert!(!labels.iter().any(|text| text == "Refresh"), "{labels:?}");
+        app.backend.shutdown();
+    }
+
+    /// A third click on a song queues it instead of playing it, but not in
+    /// the queue itself: there the songs are already queued, so a double
+    /// click plays at once and a third click adds nothing.
+    #[test]
+    fn a_triple_click_queues_a_song_except_in_the_queue() {
+        let (ctx, mut app) = accessible_app("triple-click-queue");
+        app.open(Page::LikedSongs);
+        let view = crate::ui::collection::liked;
+        view_frame(&ctx, &mut app, vec![], view);
+        let painted = view_frame(&ctx, &mut app, vec![], view);
+        let song = app.library.liked.items[1].track.clone();
+        let row = sidebar_text(&painted, &song.name).center();
+        app.actions.clear();
+        for _ in 0..3 {
+            view_frame(
+                &ctx,
+                &mut app,
+                pointer_click(row, egui::PointerButton::Primary),
+                view,
+            );
+        }
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::AddToQueue { uri, .. } if *uri == song.uri)),
+            "{:?}",
+            app.actions
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::PlayFromRow { .. })),
+            "the held play is dropped: {:?}",
+            app.actions
+        );
+
+        app.backend.shutdown();
+
+        // A fresh window, so these clicks do not count on from the last.
+        let (ctx, mut app) = accessible_app("triple-click-in-queue");
+        app.open(Page::Queue);
+        let view = crate::ui::queue::page;
+        view_frame(&ctx, &mut app, vec![], view);
+        let painted = view_frame(&ctx, &mut app, vec![], view);
+        let queued = app.queue.get().unwrap().queue[0].name().to_string();
+        let row = sidebar_text(&painted, &queued).center();
+        app.actions.clear();
+        let [first, second] = double_click(row);
+        view_frame(&ctx, &mut app, first, view);
+        view_frame(&ctx, &mut app, second, view);
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::PlayFromRow { .. })),
+            "a double click in the queue plays without waiting: {:?}",
+            app.actions
+        );
+        view_frame(
+            &ctx,
+            &mut app,
+            pointer_click(row, egui::PointerButton::Primary),
+            view,
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::AddToQueue { .. })),
+            "a third click must not queue the song again: {:?}",
+            app.actions
+        );
+        app.backend.shutdown();
+    }
+
+    /// Shuffle queue is a small button beside Save as a playlist, not one
+    /// over the rows, and its name says it leaves Shuffle on.
+    #[test]
+    fn shuffle_queue_sits_in_the_queue_header() {
+        let (ctx, mut app) = accessible_app("shuffle-queue-header");
+        app.show_queue_panel = true;
+        app.queue_tab = QueueTab::Queue;
+        assert!(app.can_shuffle_queue(), "the demo queue can be shuffled");
+        accessible_frame(&ctx, &mut app, vec![]);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let bounds = |label: &str| {
+            let id = accessible_node(&tree, label, egui::accesskit::Role::Button);
+            tree.nodes
+                .iter()
+                .find(|(node, _)| *node == id)
+                .and_then(|(_, node)| node.bounds())
+                .unwrap()
+        };
+        let shuffle = bounds("Shuffle queue (also turns Shuffle on)");
+        let save = bounds("Save as a playlist");
+        assert!((shuffle.y0 - save.y0).abs() < 1.0, "{shuffle:?} {save:?}");
+        assert!(shuffle.x1 <= save.x0 + 1.0, "{shuffle:?} {save:?}");
+        assert!((shuffle.x1 - shuffle.x0 - save.x1 + save.x0).abs() < 1.0);
+        app.backend.shutdown();
+    }
+
+    /// Ctrl+F on a page that lists songs behind a filter goes to that
+    /// filter, in the top bar beside a search field that keeps its width;
+    /// Ctrl+K still searches Spotify. Where the bar has no room for the
+    /// filter, Ctrl+F goes to the one beside the page's Play button.
+    #[test]
+    fn ctrl_f_goes_to_the_page_filter_and_ctrl_k_to_search() {
+        let (ctx, mut app) = accessible_app("page-filter-focus");
+        app.show_queue_panel = false;
+        app.show_lyrics_panel = false;
+        let command = if cfg!(target_os = "macos") {
+            egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND
+        } else {
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+        };
+        let press = |key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: command,
+            }]
+        };
+        let frame_at = |app: &mut App, width: f32, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            output.textures_delta.clear();
+        };
+        let width_of = |id: &str| {
+            ctx.read_response(egui::Id::new(id))
+                .map(|response| response.rect.width())
+        };
+        let focused = |id: egui::Id| ctx.memory(|memory| memory.has_focus(id));
+
+        app.open(Page::Home);
+        frame_at(&mut app, 1700.0, vec![]);
+        frame_at(&mut app, 1700.0, vec![]);
+        let home = width_of("global-search").unwrap();
+        assert!(width_of("topbar-page-filter").is_none());
+        app.open(Page::LikedSongs);
+        frame_at(&mut app, 1700.0, vec![]);
+        frame_at(&mut app, 1700.0, vec![]);
+        assert_eq!(
+            width_of("global-search"),
+            Some(home),
+            "the search field keeps its width"
+        );
+        assert!(
+            width_of("topbar-page-filter").is_some(),
+            "the bar shows the filter"
+        );
+
+        frame_at(&mut app, 1700.0, press(egui::Key::F));
+        frame_at(&mut app, 1700.0, vec![]);
+        frame_at(&mut app, 1700.0, vec![]);
+        assert!(focused(egui::Id::new("topbar-page-filter")));
+        frame_at(&mut app, 1700.0, vec![egui::Event::Text("Morning".into())]);
+        frame_at(&mut app, 1700.0, vec![]);
+        assert_eq!(app.liked_filter, "Morning");
+        assert!(matches!(app.page(), Page::LikedSongs));
+
+        frame_at(&mut app, 1700.0, press(egui::Key::K));
+        frame_at(&mut app, 1700.0, vec![]);
+        frame_at(&mut app, 1700.0, vec![]);
+        assert!(matches!(app.page(), Page::Search));
+        assert!(focused(egui::Id::new("global-search")));
+
+        // Too narrow for a second field in the bar: the page's own one.
+        app.liked_filter.clear();
+        app.open(Page::LikedSongs);
+        frame_at(&mut app, 760.0, vec![]);
+        frame_at(&mut app, 760.0, vec![]);
+        frame_at(&mut app, 760.0, press(egui::Key::F));
+        frame_at(&mut app, 760.0, vec![]);
+        frame_at(&mut app, 760.0, vec![]);
+        let liked = crate::i18n::gettext(app.locale, "Liked Songs").into_owned();
+        assert!(focused(egui::Id::new((
+            "collection-filter",
+            liked.as_str()
+        ))));
+        frame_at(&mut app, 760.0, vec![egui::Event::Text("Night".into())]);
+        frame_at(&mut app, 760.0, vec![]);
+        assert_eq!(app.liked_filter, "Night");
+        app.backend.shutdown();
+    }
+
+    /// Spotify has no link, radio or like for a file on this computer, so
+    /// its song menu leaves them out and keeps Add to playlist.
+    #[test]
+    fn a_local_song_menu_offers_no_spotify_only_items() {
+        let (ctx, mut app) = accessible_app("local-song-menu");
+        populate_local_files(&mut app);
+        let song = app.local_file_rows[0].0.clone();
+        let draw = |app: &mut App| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| crate::ui::widgets::item_menu(ui, app, &song, None, None),
+            );
+            output.textures_delta.clear();
+            menu_text(&output)
+        };
+        draw(&mut app);
+        let labels: Vec<_> = draw(&mut app).into_iter().map(|(text, _)| text).collect();
+        assert!(
+            labels.iter().any(|text| text == "Add to playlist"),
+            "{labels:?}"
+        );
+        for spotify_only in [
+            "Save to Liked Songs",
+            "Go to song radio",
+            "Copy link",
+            "Open in Spotify",
+        ] {
+            assert!(
+                !labels.iter().any(|text| text == spotify_only),
+                "{spotify_only}: {labels:?}"
+            );
         }
         app.backend.shutdown();
     }
