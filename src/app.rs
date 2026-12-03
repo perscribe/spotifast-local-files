@@ -13838,18 +13838,27 @@ impl App {
 
     /// Whether a playlist holds the song, as far as this app knows.
     pub(crate) fn playlist_holds(&self, id: &str, uri: &str) -> Option<bool> {
-        if let Some(membership) = self.playlist_membership.get(id) {
-            return Some(membership.uris.contains(uri));
+        let membership = self.playlist_membership.get(id);
+        if membership.is_some_and(|membership| membership.uris.contains(uri)) {
+            return Some(true);
         }
-        let page = self.playlist_pages.get(id)?;
-        let held = page.local_additions.contains(uri)
-            || page
-                .items
-                .items
-                .iter()
-                .filter_map(PlaylistItem::playable)
-                .any(|item| item.uri() == uri);
-        (held || page.items.is_complete()).then_some(held)
+        // The open page's rows count too: they may hold an edit a
+        // membership read has not caught up with yet.
+        let page = self.playlist_pages.get(id);
+        let on_page = page.is_some_and(|page| {
+            page.local_additions.contains(uri)
+                || page
+                    .items
+                    .items
+                    .iter()
+                    .chain(page.items.windows.values().flatten())
+                    .filter_map(PlaylistItem::playable)
+                    .any(|item| item.uri() == uri)
+        });
+        if on_page {
+            return Some(true);
+        }
+        (membership.is_some() || page.is_some_and(|page| page.items.is_complete())).then_some(false)
     }
 
     /// Whether the song is in Liked Songs or any of the listener's own
@@ -34325,6 +34334,49 @@ mod tests {
         let page = &app.playlist_pages["mixed"];
         assert_eq!(page.optimistic_snapshot, None);
         assert!(page.older_snapshots.is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn save_in_sees_rows_in_loaded_windows_and_settles_late_reads() {
+        let mut app = headless_app();
+        let row = cached_playlist_row("spotify:track:far");
+        let song = row.playable().unwrap().clone();
+        let mut page = PlaylistPage::default();
+        page.items.windows.insert(700, vec![row]);
+        app.playlist_pages.insert("big".into(), page);
+        assert_eq!(
+            app.playlist_holds("big", "spotify:track:far"),
+            Some(true),
+            "a row scrolled to far down a long playlist counts"
+        );
+
+        app.user = Some(User {
+            id: "alice".into(),
+            ..Default::default()
+        });
+        app.library.playlists = Loadable::Loaded(vec![Playlist {
+            id: "late".into(),
+            uri: "spotify:playlist:late".into(),
+            name: "Late".into(),
+            owner: crate::api::models::Owner {
+                id: Some("alice".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }]);
+        let mut checks = crate::ui::widgets::PlaylistChecks::new(&app, &song);
+        assert_eq!(checks.mark("late"), crate::ui::widgets::Mark::Unknown);
+        app.handle_api(ApiResponse::PlaylistMembership {
+            id: "late".into(),
+            result: Ok((None, vec!["spotify:track:far".into()])),
+        });
+        checks.settle(&app);
+        assert_eq!(
+            checks.mark("late"),
+            crate::ui::widgets::Mark::Checked,
+            "a read that lands while the menu is open checks it"
+        );
         app.backend.shutdown();
     }
 

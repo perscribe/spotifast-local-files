@@ -913,6 +913,23 @@ impl PlaylistChecks {
         }
     }
 
+    /// Settles playlists that were unread when the menu opened, once what
+    /// they hold is known, so a check appears without reopening the menu.
+    pub(crate) fn settle(&mut self, app: &App) {
+        let settled: Vec<(String, bool)> = self
+            .unread
+            .iter()
+            .filter_map(|id| Some((id.clone(), app.playlist_holds(id, &self.uri)?)))
+            .collect();
+        for (id, held) in settled {
+            self.unread.remove(&id);
+            if held {
+                self.holding.insert(id.clone());
+                self.chosen.insert(id);
+            }
+        }
+    }
+
     pub(crate) fn mark(&self, id: &str) -> Mark {
         if self.chosen.contains(id) {
             Mark::Checked
@@ -1225,6 +1242,7 @@ pub(crate) fn save_in_contents(
         .filter(|(last, checks)| frame.saturating_sub(*last) <= 1 && checks.uri == item.uri())
         .map(|(_, checks)| checks)
         .unwrap_or_else(|| PlaylistChecks::new(app, item));
+    checks.settle(app);
     let before = app.actions.len();
     let field = playlist_picker(
         ui,
