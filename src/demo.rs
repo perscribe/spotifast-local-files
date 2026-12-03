@@ -2667,7 +2667,7 @@ mod tests {
         assert!(app.settings.library_by_you);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
         accessible_node(&tree, "Liked Songs", Role::Button);
-        accessible_node(&tree, "Late night focus", Role::CheckBox);
+        accessible_node(&tree, "Late night focus", Role::Button);
         assert!(
             !tree
                 .nodes
@@ -3850,7 +3850,7 @@ mod tests {
         app.open(Page::Search);
 
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        let card = accessible_node(&tree, "Sunday morning", Role::CheckBox);
+        let card = accessible_node(&tree, "Sunday morning", Role::Button);
         let previous_context = app.playing_context_uri();
         accessible_frame(
             &ctx,
