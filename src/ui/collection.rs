@@ -3119,7 +3119,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
     let collection_uri = app
         .user
         .as_ref()
-        .map(|user| format!("spotify:user:{}:collection", user.id));
+        .map(|user| crate::link::liked_songs_uri(&user.id));
     let mut filter = std::mem::take(&mut app.liked_filter);
     let needle = crate::text_match::fold(&filter);
     let sort = app.table_sorts.get(&Page::LikedSongs).copied();
