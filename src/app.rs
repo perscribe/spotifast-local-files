@@ -761,6 +761,13 @@ pub struct App {
     /// answers too, so an older disk cache cannot make a song unavailable
     /// again after the Web API has confirmed it can play.
     playlist_availability: HashMap<String, bool>,
+    /// Which songs each of the listener's playlists holds, read over the
+    /// session by URI alone: the check beside a song, the Save in
+    /// checklist, and an add that needs no read of the playlist first.
+    playlist_membership: HashMap<String, PlaylistMembership>,
+    /// Playlists whose membership read is out, and when one last failed.
+    membership_in_flight: HashSet<String>,
+    membership_failed_at: HashMap<String, Instant>,
     /// Recording identities for which at least one known URI is saved.
     saved_recordings: HashSet<String>,
     /// Optimistic library writes that a stale contains response must not undo.
@@ -1546,6 +1553,9 @@ impl App {
             track_recordings: HashMap::new(),
             recording_uris: HashMap::new(),
             playlist_availability: HashMap::new(),
+            playlist_membership: HashMap::new(),
+            membership_in_flight: HashSet::new(),
+            membership_failed_at: HashMap::new(),
             saved_recordings: HashSet::new(),
             saved_writes: HashMap::new(),
             accents: HashMap::new(),
@@ -3876,8 +3886,12 @@ impl App {
                 }
             }
             Page::Search => {}
-            // Shows only what Home already holds.
-            Page::HomeShelf(_) => {}
+            // Shows what Home holds; a restart lands here with nothing yet.
+            Page::HomeShelf(_) => {
+                if self.home.recently_played.get().is_none() || self.home.refresh_failed {
+                    self.load_home(true);
+                }
+            }
             Page::LikedSongs => {
                 if !self.liked_songs.cache_checked {
                     self.ensure_liked_songs();
@@ -4987,6 +5001,7 @@ impl App {
                 }
                 self.poll_remote(true);
             }
+            self.refresh_playlist_membership();
             let awaited = self.soloist_device_awaited();
             let fresh = if self.soloist_device_retry_soon() {
                 SOLOIST_DEVICE_RETRY
@@ -9367,7 +9382,19 @@ impl App {
                         .as_ref()
                         .ok()
                         .and_then(|playlist| playlist.snapshot_id.as_deref());
-                    if reported.is_some_and(|reported| snapshot_includes(reported, expected)) {
+                    let moved_on = reported.is_some_and(|reported| {
+                        !page.older_snapshots.is_empty()
+                            && !page.older_snapshots.iter().any(|older| older == reported)
+                    });
+                    if moved_on
+                        || reported.is_some_and(|reported| snapshot_includes(reported, expected))
+                    {
+                        if reported != Some(expected) {
+                            // Another version than the write's: its rows may
+                            // sit elsewhere now, so read them again.
+                            page.refresh_after_write = true;
+                        }
+                        page.older_snapshots.clear();
                         page.optimistic_snapshot = None;
                         page.snapshot_rechecks = 0;
                         page.snapshot_recheck_at = None;
@@ -9784,12 +9811,54 @@ impl App {
                     self.add_to_playlist_now(playlist_id, playlist_name, items, position);
                 }
             },
+            ApiResponse::PlaylistMembership { id, result } => {
+                self.membership_in_flight.remove(&id);
+                match result {
+                    Ok((snapshot, uris)) => {
+                        self.membership_failed_at.remove(&id);
+                        let edits = self
+                            .playlist_membership
+                            .remove(&id)
+                            .map(|old| old.edits)
+                            .unwrap_or_default();
+                        let mut membership = PlaylistMembership {
+                            snapshot,
+                            uris: uris.into_iter().collect(),
+                            edits: Vec::new(),
+                        };
+                        // An edit made while the read was out stays shown
+                        // until its own write confirms it.
+                        for (uri, held) in edits {
+                            membership.note(uri, held);
+                        }
+                        self.playlist_membership.insert(id, membership);
+                    }
+                    Err(error) => {
+                        log::debug!("playlist {id} membership unread: {error}");
+                        self.membership_failed_at.insert(id, Instant::now());
+                    }
+                }
+            }
             ApiResponse::PlaylistItemsChanged {
                 id,
                 message,
                 result,
             } => {
                 self.playlist_busy = false;
+                match &result {
+                    Ok(Some(snapshot)) => {
+                        if let Some(membership) = self.playlist_membership.get_mut(&id) {
+                            membership.snapshot = Some(snapshot.clone());
+                            membership.edits.clear();
+                        }
+                    }
+                    // What the playlist holds now is unknown: read it again.
+                    _ => {
+                        if let Some(membership) = self.playlist_membership.get_mut(&id) {
+                            membership.snapshot = None;
+                        }
+                    }
+                }
                 let mut undo = None;
                 if let Some(page) = self.playlist_pages.get_mut(&id) {
                     page.pending_writes = page.pending_writes.saturating_sub(1);
@@ -9826,10 +9895,20 @@ impl App {
                         }
                         let mut generation = None;
                         if let Some(page) = self.playlist_pages.get_mut(&id) {
-                            if let Some(playlist) = page.playlist.get_mut() {
+                            if snapshot.is_some()
+                                && let Some(playlist) = page.playlist.get_mut()
+                            {
                                 playlist.snapshot_id = snapshot.clone();
                             }
+                            if snapshot.is_none() {
+                                // Nothing to confirm by: the next header read
+                                // reloads the rows.
+                                page.refresh_after_write = true;
+                            }
                             if snapshot.is_some() {
+                                if let Some(earlier) = page.optimistic_snapshot.take() {
+                                    page.older_snapshots.push(earlier);
+                                }
                                 log::info!(
                                     "playlist {id} edited; the write reports snapshot {snapshot:?}"
                                 );
@@ -11406,8 +11485,20 @@ impl App {
                 .and_then(|page| {
                     page.items.items.iter().find_map(|row| {
                         let item = row.playable()?;
-                        (!item.uri().is_empty())
-                            .then(|| row.is_local || item.uri().starts_with(LOCAL_URI_PREFIX))
+                        if item.uri().is_empty() {
+                            return None;
+                        }
+                        let local = row.is_local || item.uri().starts_with(LOCAL_URI_PREFIX);
+                        // A file the folder lacks is passed over, as the
+                        // play order passes it over.
+                        if local
+                            && self.local_files.as_ref().is_some_and(|(_, files)| {
+                                !files.contains_key(&local_file_key(item.uri()))
+                            })
+                        {
+                            return None;
+                        }
+                        Some(local)
                     })
                 })
                 .unwrap_or(false)
@@ -13707,7 +13798,9 @@ impl App {
         id: &str,
         items: &[PlayableItem],
     ) -> Option<Vec<String>> {
-        let page = self.playlist_pages.get(id)?;
+        let Some(page) = self.playlist_pages.get(id) else {
+            return self.membership_duplicates(id, items);
+        };
         let existing: HashSet<&str> = page
             .items
             .items
@@ -13725,7 +13818,95 @@ impl App {
         if !duplicates.is_empty() || page.items.is_complete() {
             Some(duplicates)
         } else {
-            None
+            self.membership_duplicates(id, items)
+        }
+    }
+
+    /// The songs of `items` a playlist holds, by its membership read; `None`
+    /// until that read is in.
+    fn membership_duplicates(&self, id: &str, items: &[PlayableItem]) -> Option<Vec<String>> {
+        let membership = self.playlist_membership.get(id)?;
+        Some(
+            items
+                .iter()
+                .map(PlayableItem::uri)
+                .filter(|uri| membership.uris.contains(*uri))
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    /// Whether a playlist holds the song, as far as this app knows.
+    pub(crate) fn playlist_holds(&self, id: &str, uri: &str) -> Option<bool> {
+        if let Some(membership) = self.playlist_membership.get(id) {
+            return Some(membership.uris.contains(uri));
+        }
+        let page = self.playlist_pages.get(id)?;
+        let held = page.local_additions.contains(uri)
+            || page
+                .items
+                .items
+                .iter()
+                .filter_map(PlaylistItem::playable)
+                .any(|item| item.uri() == uri);
+        (held || page.items.is_complete()).then_some(held)
+    }
+
+    /// Whether the song is in Liked Songs or any of the listener's own
+    /// playlists: Spotify's green check beside a song.
+    pub(crate) fn saved_anywhere(&self, uri: &str) -> bool {
+        self.is_saved(uri) == Some(true)
+            || self
+                .playlist_membership
+                .values()
+                .any(|membership| membership.uris.contains(uri))
+    }
+
+    /// Records an edit this app made, so the check follows it at once.
+    fn note_membership(&mut self, id: &str, uri: &str, held: bool) {
+        if let Some(membership) = self.playlist_membership.get_mut(id) {
+            membership.note(uri.to_string(), held);
+        }
+    }
+
+    /// Reads which songs each editable playlist holds, when it was never
+    /// read or Spotify lists a newer snapshot than the one read. A few at a
+    /// time, and a failed read waits a minute.
+    fn refresh_playlist_membership(&mut self) {
+        const AT_ONCE: usize = 2;
+        const AFTER_FAILURE: Duration = Duration::from_secs(60);
+        if self.membership_in_flight.len() >= AT_ONCE || self.user_id().is_none() {
+            return;
+        }
+        let Some(playlists) = self.library.playlists.get() else {
+            return;
+        };
+        let due: Vec<String> = playlists
+            .iter()
+            .filter(|playlist| self.can_edit_playlist(playlist))
+            .filter(|playlist| !self.membership_in_flight.contains(&playlist.id))
+            .filter(|playlist| {
+                self.membership_failed_at
+                    .get(&playlist.id)
+                    .is_none_or(|at| at.elapsed() >= AFTER_FAILURE)
+            })
+            .filter(
+                |playlist| match self.playlist_membership.get(&playlist.id) {
+                    None => true,
+                    Some(membership) => {
+                        membership.snapshot.is_none()
+                            || (playlist.snapshot_id.is_some()
+                                && playlist.snapshot_id != membership.snapshot
+                                && membership.edits.is_empty())
+                    }
+                },
+            )
+            .map(|playlist| playlist.id.clone())
+            .take(AT_ONCE - self.membership_in_flight.len())
+            .collect();
+        for id in due {
+            self.membership_in_flight.insert(id.clone());
+            self.backend.api(ApiRequest::PlaylistMembership { id });
         }
     }
 
@@ -13879,6 +14060,14 @@ impl App {
         let Some(page) = self.playlist_pages.get_mut(id) else {
             return;
         };
+        if page.pending_writes == 0 && page.optimistic_snapshot.is_none() {
+            page.older_snapshots = page
+                .playlist
+                .get()
+                .and_then(|playlist| playlist.snapshot_id.clone())
+                .into_iter()
+                .collect();
+        }
         page.pending_writes += 1;
         self.load_generation += 1;
         page.generation = self.load_generation;
@@ -14088,6 +14277,9 @@ impl App {
         }
 
         self.prepare_playlist_mutation(&playlist_id);
+        for item in &items {
+            self.note_membership(&playlist_id, item.uri(), true);
+        }
         let added = items.len().try_into().unwrap_or(u32::MAX);
         let added_by = self.user_id().map(|id| UserRef {
             id: Some(id.to_string()),
@@ -14780,7 +14972,13 @@ impl App {
                     self.resync_local_queue();
                 }
             }
-            Action::SetSavedMany { uris, saved } => {
+            Action::SetSavedMany { mut uris, saved } => {
+                // Liked Songs cannot hold a local file, and one in the batch
+                // would sink the request for every other song.
+                uris.retain(|uri| !uri.starts_with(LOCAL_URI_PREFIX));
+                if uris.is_empty() {
+                    return;
+                }
                 let mut changed_tracks = false;
                 for uri in &uris {
                     self.set_saved_state(uri.clone(), saved);
@@ -14883,6 +15081,9 @@ impl App {
                     return;
                 }
                 let undo = self.removal_undo_rows(&playlist_id, &uris, None);
+                for uri in &uris {
+                    self.note_membership(&playlist_id, uri, false);
+                }
                 let snapshot_id = self
                     .playlist_pages
                     .get(&playlist_id)
@@ -17510,6 +17711,27 @@ fn engine_error_text(locale: Locale, error: &str) -> String {
         .into_owned();
     }
     error.to_owned()
+}
+
+/// The songs one playlist holds, by URI.
+#[derive(Default)]
+struct PlaylistMembership {
+    /// The snapshot the read saw, or the one this app's last write made.
+    snapshot: Option<String>,
+    uris: HashSet<String>,
+    /// Edits made here since: kept over a read that may predate them.
+    edits: Vec<(String, bool)>,
+}
+
+impl PlaylistMembership {
+    fn note(&mut self, uri: String, held: bool) {
+        if held {
+            self.uris.insert(uri.clone());
+        } else {
+            self.uris.remove(&uri);
+        }
+        self.edits.push((uri, held));
+    }
 }
 
 /// Whether the playlist version Spotify reports already contains the one a
@@ -34015,6 +34237,123 @@ mod tests {
         page.snapshot_rechecks = 4;
         app.load_more(Page::Playlist(id.into()));
         assert!(app.playlist_pages[id].items.error.is_some());
+    }
+
+    #[test]
+    fn a_read_membership_adds_to_an_unopened_playlist_at_once_and_checks_the_song() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let song = cached_playlist_row("spotify:track:new")
+            .playable()
+            .unwrap()
+            .clone();
+        assert!(!app.saved_anywhere("spotify:track:new"));
+        app.handle_api(ApiResponse::PlaylistMembership {
+            id: "big".into(),
+            result: Ok((
+                Some("snap".into()),
+                vec!["spotify:track:old".into(), "spotify:local:a:b:c:1".into()],
+            )),
+        });
+        assert_eq!(app.playlist_holds("big", "spotify:track:old"), Some(true));
+        assert_eq!(app.playlist_holds("big", "spotify:track:new"), Some(false));
+        assert_eq!(app.playlist_holds("unread", "spotify:track:new"), None);
+        assert!(app.saved_anywhere("spotify:track:old"), "the green check");
+
+        // No read of the whole playlist first: the add goes out at once.
+        app.request_playlist_add("big".into(), "Big".into(), vec![song], None);
+        let sent = app.backend.take_playlist_add_requests();
+        assert!(
+            matches!(sent.as_slice(), [ApiRequest::AddToPlaylist { .. }]),
+            "{sent:?}"
+        );
+        assert!(app.saved_anywhere("spotify:track:new"), "checked at once");
+
+        // A membership read that predates the write keeps the edit.
+        app.handle_api(ApiResponse::PlaylistMembership {
+            id: "big".into(),
+            result: Ok((Some("snap".into()), vec!["spotify:track:old".into()])),
+        });
+        assert!(app.saved_anywhere("spotify:track:new"), "no flicker back");
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "big".into(),
+            message: String::new(),
+            result: Ok(Some("after".into())),
+        });
+        assert_eq!(app.playlist_holds("big", "spotify:track:new"), Some(true));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_write_snapshot_in_another_form_is_confirmed_by_any_newer_read() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.playlist_pages.insert(
+            "mixed".into(),
+            PlaylistPage {
+                generation: 4,
+                playlist: Loadable::Loaded(Playlist {
+                    id: "mixed".into(),
+                    snapshot_id: Some("web-api-before".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        app.prepare_playlist_mutation("mixed");
+        let generation = app.playlist_pages["mixed"].generation;
+        // A local file's add answers with the session's revision.
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "mixed".into(),
+            message: String::new(),
+            result: Ok(Some("c2Vzc2lvbi1yZXZpc2lvbg".into())),
+        });
+        let header = |snapshot: &str| ApiResponse::Playlist {
+            id: "mixed".into(),
+            generation,
+            result: Ok(Playlist {
+                id: "mixed".into(),
+                snapshot_id: Some(snapshot.into()),
+                ..Default::default()
+            }),
+        };
+        // Still the version from before: keep waiting.
+        app.handle_api(header("web-api-before"));
+        assert!(app.playlist_pages["mixed"].optimistic_snapshot.is_some());
+        // The Web API names the new version its own way: that is the write.
+        app.handle_api(header("web-api-after"));
+        let page = &app.playlist_pages["mixed"];
+        assert_eq!(page.optimistic_snapshot, None);
+        assert!(page.older_snapshots.is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn save_in_likes_and_files_a_song_that_was_saved_nowhere() {
+        let mut app = headless_app();
+        let song = cached_playlist_row("spotify:track:new")
+            .playable()
+            .unwrap()
+            .clone();
+        let mut checks = crate::ui::widgets::PlaylistChecks::new(&app, &song);
+        assert!(!checks.liked, "starts as the song stands");
+        checks.liked = true;
+        let actions = checks.done(&app, &song);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::ToggleSaved(uri)] if uri == "spotify:track:new"
+        ));
+        let local = cached_playlist_row("spotify:local:a:b:c:1")
+            .playable()
+            .unwrap()
+            .clone();
+        let mut checks = crate::ui::widgets::PlaylistChecks::new(&app, &local);
+        checks.liked = true;
+        assert!(
+            checks.done(&app, &local).is_empty(),
+            "Liked Songs cannot hold a local file"
+        );
+        app.backend.shutdown();
     }
 
     /// A snapshot id as Spotify writes one: the revision's change count

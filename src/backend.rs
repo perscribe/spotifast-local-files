@@ -306,6 +306,10 @@ pub enum ApiRequest {
         uris: Vec<String>,
         snapshot_id: Option<String>,
     },
+    /// The URIs a playlist holds, for the check beside each song.
+    PlaylistMembership {
+        id: String,
+    },
     /// Undo of a removal: each run of songs goes back at its position, one
     /// run after another, as one change.
     RestoreToPlaylist {
@@ -581,6 +585,10 @@ pub enum ApiResponse {
         items: Vec<PlayableItem>,
         position: Option<u32>,
         result: ApiResult<Vec<String>>,
+    },
+    PlaylistMembership {
+        id: String,
+        result: ApiResult<(Option<String>, Vec<String>)>,
     },
     PlaylistItemsChanged {
         id: String,
@@ -5760,6 +5768,7 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         ApiRequest::PlaylistItems { id, .. }
         | ApiRequest::PlaylistSample { id, .. }
         | ApiRequest::PlaylistQueueItems { id, .. }
+        | ApiRequest::PlaylistMembership { id }
         | ApiRequest::CheckPlaylistDuplicates {
             playlist_id: id, ..
         } => Operation::PlaylistItems(api.playlist_access(id)),
@@ -6256,6 +6265,27 @@ async fn handle(
         );
     }
     let operation = operation_for(api, &request);
+    if let ApiRequest::PlaylistMembership { id } = &request {
+        let result = match playback_session(api, engine) {
+            Ok(session) => match tokio::time::timeout(
+                Duration::from_secs(30),
+                session_reads::playlist_membership(session, id),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(|error| ApiError::Network(format!("{error:#}"))),
+                Err(_) => Err(ApiError::Network("Reading the playlist timed out".into())),
+            },
+            Err(error) => Err(error),
+        };
+        return (
+            ApiResponse::PlaylistMembership {
+                id: id.clone(),
+                result,
+            },
+            Vec::new(),
+        );
+    }
     // Spotify's Web API cannot add local URIs. Use the same revision-checked
     // session playlist service as exact-row removal, once, without a retry.
     if let ApiRequest::AddToPlaylist {
@@ -6342,6 +6372,13 @@ async fn handle(
     let retry = command_device(&request).map(|_| request.clone());
     let response = match request {
         ApiRequest::Me => ApiResponse::Me(routed!(me())),
+        // Answered over the session before the Web API is reached.
+        ApiRequest::PlaylistMembership { id } => ApiResponse::PlaylistMembership {
+            id,
+            result: Err(ApiError::Network(
+                "The playback session is unavailable".into(),
+            )),
+        },
         ApiRequest::Devices => ApiResponse::Devices(routed!(devices())),
         ApiRequest::PlaybackState { seq } => ApiResponse::PlaybackState {
             seq,

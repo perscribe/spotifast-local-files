@@ -631,6 +631,17 @@ pub async fn remove_playlist_rows(
         .map(|revision| snapshot(&revision)))
 }
 
+/// Every song a playlist holds, by URI, with its snapshot id: what the
+/// check beside a song and the Save in checklist need, without the songs'
+/// details. One small read per thousand rows.
+pub async fn playlist_membership(
+    session: &Session,
+    id: &str,
+) -> anyhow::Result<(Option<String>, Vec<String>)> {
+    let (revision, uris) = playlist_uris(session, id).await?;
+    Ok(((!revision.is_empty()).then(|| snapshot(&revision)), uris))
+}
+
 /// Adds a selection containing local files through the existing playlist
 /// session service. This uploads URI metadata only, never the audio file.
 pub async fn add_local_playlist_items(

@@ -8540,8 +8540,8 @@ mod tests {
         };
         assert!(in_row(&["More"]), "the song's … menu button");
         assert!(
-            in_row(&["Save to Liked Songs", "Remove from Liked Songs"]),
-            "the song's heart"
+            in_row(&["Save to Liked Songs", "Add to playlist"]),
+            "the song's save circle"
         );
         app.backend.shutdown();
     }
@@ -14218,7 +14218,7 @@ mod tests {
         type Pick = fn(&egui::accesskit::Rect) -> bool;
         let targets: [(&str, &str, Pick); 3] = [
             ("album header", "Remove from Your Library", |_| true),
-            ("song row", "Remove from Liked Songs", |b| b.y1 < 700.0),
+            ("song row", "Add to playlist", |b| b.y1 < 700.0),
             ("player bar", "Add to playlist", |b| b.y0 > 700.0),
         ];
         for theme in ["dark", "light"] {

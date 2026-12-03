@@ -771,7 +771,7 @@ pub fn picked_menu(
             positions: positions.to_vec(),
         });
     }
-    add_to_playlist_menu(ui, app, PlaylistAddSource::Songs(songs));
+    add_to_playlist_menu(ui, app, PlaylistAddSource::Songs(songs), false);
 }
 
 /// What an Add to playlist menu adds: songs in hand, or every song of an
@@ -814,7 +814,13 @@ impl PlaylistAddSource<'_> {
     }
 }
 
-fn add_to_playlist_menu(ui: &mut Ui, app: &mut App, source: PlaylistAddSource<'_>) {
+/// With `checklist`, one song opens Save in instead of the plain list.
+fn add_to_playlist_menu(
+    ui: &mut Ui,
+    app: &mut App,
+    source: PlaylistAddSource<'_>,
+    checklist: bool,
+) {
     let query_id = ui.make_persistent_id("add-to-playlist-query");
     let palette = app.palette;
     let opened = menu_submenu_with_field(
@@ -828,6 +834,14 @@ fn add_to_playlist_menu(ui: &mut Ui, app: &mut App, source: PlaylistAddSource<'_
                 .data(|data| data.get_temp::<(u64, String)>(query_id))
                 .filter(|(last_frame, _)| frame.saturating_sub(*last_frame) <= 1);
             let fresh = previous.is_none();
+            if checklist && let PlaylistAddSource::Songs([item]) = source {
+                // One song: Spotify's Save in checklist, so it can go into
+                // several playlists, or out of one, before Done.
+                if save_in_contents(ui, app, item, query_id) {
+                    ui.close();
+                }
+                return;
+            }
             let mut query = previous.map(|(_, query)| query).unwrap_or_default();
             let field = playlist_picker_for(ui, app, source, &mut query, None);
             if fresh {
@@ -849,6 +863,9 @@ pub(crate) struct PlaylistChecks {
     /// The song the menu opened for.
     pub uri: String,
     pub liked: bool,
+    /// Whether Liked Songs can hold the song: a local file cannot.
+    likeable: bool,
+    liked_before: bool,
     /// The playlists known to hold the song when the menu opened.
     holding: std::collections::BTreeSet<String>,
     /// The playlists not read far enough to tell. Done never takes the song
@@ -867,14 +884,15 @@ pub(crate) enum Mark {
 }
 
 impl PlaylistChecks {
-    /// A liked song, with a check on each playlist known to hold it.
+    /// The song as it stands: Liked Songs checked when it is saved, and a
+    /// check on each playlist known to hold it.
     pub(crate) fn new(app: &App, item: &PlayableItem) -> Self {
         let mut holding = std::collections::BTreeSet::new();
         let mut unread = std::collections::BTreeSet::new();
         for (id, _) in app.editable_playlists() {
-            match app.local_playlist_duplicates(&id, std::slice::from_ref(item)) {
-                Some(found) if found.is_empty() => {}
-                Some(_) => {
+            match app.playlist_holds(&id, item.uri()) {
+                Some(false) => {}
+                Some(true) => {
                     holding.insert(id);
                 }
                 None => {
@@ -882,9 +900,13 @@ impl PlaylistChecks {
                 }
             }
         }
+        let likeable = !item.uri().starts_with("spotify:local:");
+        let liked = likeable && app.is_saved(item.uri()) == Some(true);
         Self {
             uri: item.uri().to_string(),
-            liked: true,
+            liked,
+            likeable,
+            liked_before: liked,
             chosen: holding.clone(),
             holding,
             unread,
@@ -910,6 +932,16 @@ impl PlaylistChecks {
     /// What Done asks of the playlists, as one action: `item` added to each
     /// newly checked one and taken out of each unchecked one that held it.
     /// None when no playlist changes.
+    /// Every action Done takes: Liked Songs first, then the playlists.
+    pub(crate) fn done(&self, app: &App, item: &PlayableItem) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if self.likeable && self.liked != self.liked_before {
+            actions.push(Action::ToggleSaved(self.uri.clone()));
+        }
+        actions.extend(self.changes(app, item));
+        actions
+    }
+
     pub(crate) fn changes(&self, app: &App, item: &PlayableItem) -> Option<Action> {
         let mut add = Vec::new();
         let mut remove = Vec::new();
@@ -1046,7 +1078,7 @@ fn playlist_picker_for(
             ui.close();
         }
     }
-    if let Some(checks) = checks.as_deref_mut() {
+    if let Some(checks) = checks.as_deref_mut().filter(|checks| checks.likeable) {
         let (_, clicked) = picker_row(
             ui,
             &palette,
@@ -1128,6 +1160,115 @@ fn playlist_picker_for(
         },
     );
     field
+}
+
+/// Spotify's Save in checklist for one song: Liked Songs and the playlists,
+/// each with a circle a click checks or clears, a filter and New playlist.
+/// Nothing changes until Done. Its state lives under `state` while drawn;
+/// returns whether the menu should close.
+pub(crate) fn save_in_contents(
+    ui: &mut Ui,
+    app: &mut App,
+    item: &PlayableItem,
+    state: egui::Id,
+) -> bool {
+    let palette = app.palette;
+    let query_id = state.with("query");
+    let checks_id = state.with("checks");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let stored = ui
+        .data(|data| data.get_temp::<(u64, String)>(query_id))
+        .filter(|(last, _)| frame.saturating_sub(*last) <= 1);
+    let fresh = stored.is_none();
+    let mut query = stored.map(|(_, query)| query).unwrap_or_default();
+    let mut checks = ui
+        .data(|data| data.get_temp::<(u64, PlaylistChecks)>(checks_id))
+        .filter(|(last, checks)| frame.saturating_sub(*last) <= 1 && checks.uri == item.uri())
+        .map(|(_, checks)| checks)
+        .unwrap_or_else(|| PlaylistChecks::new(app, item));
+    let before = app.actions.len();
+    let field = playlist_picker(
+        ui,
+        app,
+        std::slice::from_ref(item),
+        &mut query,
+        Some(&mut checks),
+    );
+    if fresh {
+        field.request_focus();
+    }
+    menu_separator(ui, &palette);
+    let done = ui
+        .with_layout(Layout::right_to_left(Align::Center), |ui| {
+            theme::pill_button(ui, &palette, &gettext(app.locale, "Done"), true)
+        })
+        .inner
+        .clicked();
+    if done {
+        let actions = checks.done(app, item);
+        app.actions.extend(actions);
+    }
+    ui.data_mut(|data| {
+        data.insert_temp(query_id, (frame, query));
+        data.insert_temp(checks_id, (frame, checks));
+    });
+    // Done or New playlist closes it.
+    done || app.actions.len() > before
+}
+
+/// The circle beside a song: a plus that saves it to Liked Songs, or once
+/// the song is saved anywhere (Liked Songs or one of the listener's own
+/// playlists) a green check that opens Save in. A local file, which Liked
+/// Songs cannot hold, opens Save in either way.
+pub(crate) fn save_circle(ui: &mut Ui, app: &mut App, item: &PlayableItem, size: f32, show: bool) {
+    let palette = app.palette;
+    let local = item.uri().starts_with("spotify:local:");
+    let saved = app.saved_anywhere(item.uri());
+    let popup_id = ui.make_persistent_id(("save-in", item.uri()));
+    let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    if !show && !saved && !open && !ui.memory(|memory| memory.has_focus(ui.next_auto_id())) {
+        ui.set_opacity(0.0);
+    }
+    let (icon, color, hover, tooltip) = if saved {
+        (
+            Icon::CircleCheck,
+            palette.accent,
+            palette.accent_hover,
+            gettext(app.locale, "Add to playlist"),
+        )
+    } else if local {
+        (
+            Icon::CirclePlus,
+            palette.secondary,
+            palette.text,
+            gettext(app.locale, "Add to playlist"),
+        )
+    } else {
+        (
+            Icon::CirclePlus,
+            palette.secondary,
+            palette.text,
+            gettext(app.locale, "Save to Liked Songs"),
+        )
+    };
+    let response = theme::icon_button(ui, icon, size, color, hover, &tooltip);
+    if !saved && !local {
+        egui::Popup::close_id(ui.ctx(), popup_id);
+        if response.clicked() {
+            app.actions
+                .push(Action::ToggleSaved(item.uri().to_string()));
+        }
+        return;
+    }
+    egui::Popup::menu(&response)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(menu_frame(&palette))
+        .show(|ui| {
+            if save_in_contents(ui, app, item, popup_id) {
+                ui.close();
+            }
+        });
 }
 
 /// A playlist in the picker, with its cover. A row with a `mark` shows a
@@ -1289,6 +1430,7 @@ fn item_menu_at(
             ui,
             app,
             PlaylistAddSource::Songs(std::slice::from_ref(item)),
+            true,
         );
     } else if item.is_track() {
         let saved = app.is_saved(&uri).unwrap_or(false);
@@ -1307,6 +1449,7 @@ fn item_menu_at(
             ui,
             app,
             PlaylistAddSource::Songs(std::slice::from_ref(item)),
+            true,
         );
     } else if menu_item(
         ui,
@@ -1660,7 +1803,7 @@ fn context_menu(
         });
     }
     if matches!(kind, "album" | "playlist") {
-        add_to_playlist_menu(ui, app, PlaylistAddSource::Collection { uri, name });
+        add_to_playlist_menu(ui, app, PlaylistAddSource::Collection { uri, name }, false);
     }
     let saved = app.is_saved(uri).unwrap_or(false);
     let (icon, text) = match (kind, saved) {
@@ -2423,7 +2566,6 @@ fn track_row_contents(
 
     // Heart.
     if cols.heart > 0.0 {
-        let saved = app.is_saved(row.item.uri());
         let heart_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(cols.heart, row_height));
         if row.item.is_track() {
             let mut child = ui.new_child(
@@ -2431,27 +2573,7 @@ fn track_row_contents(
                     .max_rect(heart_rect)
                     .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
             );
-            if !hovered
-                && saved != Some(true)
-                && !child.memory(|memory| memory.has_focus(child.next_auto_id()))
-            {
-                child.set_opacity(0.0);
-            }
-            // A liked heart stays green under the pointer.
-            let (icon, color, hover) = if saved == Some(true) {
-                (Icon::HeartFilled, palette.accent, palette.accent_hover)
-            } else {
-                (Icon::Heart, palette.secondary, palette.text)
-            };
-            let tooltip = if saved == Some(true) {
-                gettext(app.locale, "Remove from Liked Songs")
-            } else {
-                gettext(app.locale, "Save to Liked Songs")
-            };
-            if theme::icon_button(&mut child, icon, 16.0, color, hover, &tooltip).clicked() {
-                app.actions
-                    .push(Action::ToggleSaved(row.item.uri().to_string()));
-            }
+            save_circle(&mut child, app, row.item, 16.0, hovered);
         }
         x += cols.heart;
     }

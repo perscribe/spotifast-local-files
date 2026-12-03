@@ -930,6 +930,12 @@ pub struct PlaylistPage {
     /// Snapshot returned by the latest successful write. A lagging metadata
     /// read must not replace it with the snapshot from before that write.
     pub optimistic_snapshot: Option<String>,
+    /// The snapshots known to come before the latest unconfirmed write: the
+    /// one Spotify listed before the first, and each earlier write's own. A
+    /// write's snapshot can come back in another form than a later read
+    /// gives (the session's revision or the Web API's id), so a read naming
+    /// none of these also shows the write landed.
+    pub older_snapshots: Vec<String>,
     /// Writes still awaiting a result. Keep their optimistic rows in memory
     /// even when navigation moves beyond the usual page-cache limit.
     pub pending_writes: usize,
