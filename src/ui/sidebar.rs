@@ -308,6 +308,26 @@ fn finish_entry_interaction(
     crate::autoscroll::row(ui, response);
 }
 
+/// The Local files row, which orders like any playlist.
+fn local_files_entry(app: &App) -> Entry {
+    let mut local = liked_entry(app);
+    local.name = gettext(app.locale, "Local files").into_owned();
+    // Like Liked Songs: the count once the folder has been read.
+    let count = app
+        .local_files
+        .is_some()
+        .then(|| app.local_file_rows.len() as u32);
+    local.subtitle = count.map_or_else(
+        || gettext(app.locale, "Playlist").into_owned(),
+        |count| app.locale.liked_song_count(count),
+    );
+    local.grid_subtitle = count.map_or_else(String::new, |count| app.locale.song_count(count));
+    local.page = Page::LocalFiles;
+    local.uri = crate::local_library::URI.into();
+    local.liked = false;
+    local
+}
+
 fn liked_entry(app: &App) -> Entry {
     let subtitle = match app.library.liked.total {
         Some(total) => app.locale.liked_song_count(total),
@@ -497,9 +517,11 @@ fn order_entries(app: &App, shelf: Filter, sort: LibrarySort, entries: &mut [Ent
             .sort_by_key(|entry| (entry.added_at.is_none(), std::cmp::Reverse(entry.added_at))),
         LibrarySort::Local => {
             let ranks = first_ranks(app.settings.sidebar_order.iter().map(String::as_str));
+            // Unranked rows keep their library order after the unplaced
+            // Local files and Liked Songs rows, which lead explicitly.
             entries.sort_by_cached_key(|entry| match ranks.get(entry.ordering_key()) {
                 Some(&rank) => (1, rank),
-                None => (0, entry.playlist_index.unwrap_or(0)),
+                None => (0, entry.playlist_index.map_or(0, |index| index + 1)),
             });
         }
         LibrarySort::Spotify if !entries.iter().any(|entry| entry.folder.is_some()) => {
@@ -507,11 +529,17 @@ fn order_entries(app: &App, shelf: Filter, sort: LibrarySort, entries: &mut [Ent
                 crate::player::RootlistEntry::Playlist(uri) => Some(uri.as_str()),
                 _ => None,
             }));
+            // Local files is not in Spotify's list: it leads the playlists
+            // instead of tying with the unranked ones.
             entries.sort_by_cached_key(|entry| {
-                (
-                    entry.liked,
-                    ranks.get(entry.uri.as_str()).copied().unwrap_or(usize::MAX),
-                )
+                let rank = if entry.uri == crate::local_library::URI {
+                    0
+                } else {
+                    ranks
+                        .get(entry.uri.as_str())
+                        .map_or(usize::MAX, |rank| rank + 1)
+                };
+                (entry.liked, rank)
             });
         }
         LibrarySort::Spotify => entries.sort_by_key(|entry| entry.liked),
@@ -731,22 +759,7 @@ fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<E
     let query = crate::text_match::Query::new(needle);
     let local_name = gettext(app.locale, "Local files");
     if app.settings.local_files_folder().is_some() && query.matches(&local_name) {
-        let mut local = liked_entry(app);
-        local.name = local_name.into_owned();
-        // Like Liked Songs: the count once the folder has been read.
-        let count = app
-            .local_files
-            .is_some()
-            .then(|| app.local_file_rows.len() as u32);
-        local.subtitle = count.map_or_else(
-            || gettext(app.locale, "Playlist").into_owned(),
-            |count| app.locale.liked_song_count(count),
-        );
-        local.grid_subtitle = count.map_or_else(String::new, |count| app.locale.song_count(count));
-        local.page = Page::LocalFiles;
-        local.uri = crate::local_library::URI.into();
-        local.liked = false;
-        entries.push(local);
+        entries.push(local_files_entry(app));
     }
     let liked = liked_entry(app);
     if query.matches(&liked.name) {
@@ -2125,7 +2138,9 @@ fn pin_menu(app: &mut App, ui: &mut egui::Ui, key: &str) {
 /// Drops within the pin block arrange pins. Below it, a drop unpins the
 /// moved row and saves the full playlist arrangement at the chosen gap.
 fn drop_playlist_row(app: &mut App, entries: &[Entry], pinned_rows: usize, slot: usize, key: &str) {
+    let local = key == crate::local_library::URI && app.settings.local_files_folder().is_some();
     if key != LIKED_SONGS_KEY
+        && !local
         && !app
             .library
             .playlists
@@ -2194,6 +2209,9 @@ fn full_playlist_order(app: &App) -> Vec<String> {
         })
         .collect();
     entries.push(liked_entry(app));
+    if app.settings.local_files_folder().is_some() {
+        entries.push(local_files_entry(app));
+    }
     order_entries(
         app,
         Filter::Playlists,
@@ -2813,6 +2831,59 @@ mod ordering_tests {
             LibrarySort::Local,
             "recreating a saved arrangement still leaves the automatic sort"
         );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn local_files_is_an_orderable_row_and_leads_when_unplaced() {
+        let mut app = app("local-row");
+        app.settings.liked_songs_pinned = false;
+        app.settings.pinned_contexts.clear();
+        app.settings.local_files_folder = Some("music".into());
+        app.settings.sidebar_order = ["c", "a", "b", "d"].map(uri).to_vec();
+        app.settings
+            .library_sort
+            .insert(Filter::Playlists, LibrarySort::Local);
+        let local = crate::local_library::URI.to_string();
+        let mut entries = rows(&app);
+        entries.push(local_files_entry(&app));
+        order_entries(&app, Filter::Playlists, LibrarySort::Local, &mut entries);
+        assert_eq!(entries[0].uri, local, "unplaced, it leads the playlists");
+        assert!(full_playlist_order(&app).contains(&local));
+
+        // Dropping a playlist just above an unpinned Local files row lands
+        // there, not at the end.
+        let shown = projected(&app, "");
+        let slot = shown.iter().position(|row| row.uri == local).unwrap();
+        drop_playlist_row(&mut app, &shown, 0, slot, &uri("d"));
+        apply_actions(&mut app);
+        let order = &app.settings.sidebar_order;
+        let at = |key: &str| order.iter().position(|held| held == key).unwrap();
+        assert_eq!(at(&uri("d")) + 1, at(&local));
+
+        // The Local files row itself can be dragged to a new place.
+        let shown = projected(&app, "");
+        let slot = shown.iter().position(|row| row.uri == uri("b")).unwrap();
+        drop_playlist_row(&mut app, &shown, 0, slot, &local);
+        apply_actions(&mut app);
+        let order = &app.settings.sidebar_order;
+        let at = |key: &str| order.iter().position(|held| held == key).unwrap();
+        assert_eq!(at(&local) + 1, at(&uri("b")));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn spotify_order_puts_local_files_ahead_of_unranked_playlists() {
+        let mut app = app("local-spotify");
+        app.settings.liked_songs_pinned = false;
+        app.settings.pinned_contexts.clear();
+        app.settings.local_files_folder = Some("music".into());
+        app.rootlist = vec![crate::player::RootlistEntry::Playlist(uri("c"))];
+        let mut entries = rows(&app);
+        entries.push(local_files_entry(&app));
+        order_entries(&app, Filter::Playlists, LibrarySort::Spotify, &mut entries);
+        assert_eq!(entries[0].uri, crate::local_library::URI);
+        assert_eq!(entries[1].uri, uri("c"));
         app.backend.shutdown();
     }
 
