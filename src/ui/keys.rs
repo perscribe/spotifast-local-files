@@ -50,6 +50,19 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
                 actions.push(action);
             }
         };
+        // Spotify's own Windows and Linux keys, for hands that know them.
+        if !cfg!(target_os = "macos") {
+            let spotify = Modifiers::ALT | Modifiers::SHIFT;
+            key(spotify, Key::H, Action::Open(Page::Home));
+            key(spotify, Key::S, Action::Open(Page::LikedSongs));
+            key(spotify, Key::Q, Action::ToggleQueuePanel);
+            key(spotify, Key::L, Action::ToggleSidebar);
+            key(spotify, Key::B, Action::OpenUri("like".into()));
+            if !editing_text {
+                key(Modifiers::COMMAND, Key::S, Action::ToggleShuffle);
+                key(Modifiers::COMMAND, Key::R, Action::CycleRepeat);
+            }
+        }
         // egui ignores an extra Shift when it matches, so a Shift shortcut
         // is looked for before the plain one it extends: Ctrl+B would
         // otherwise take Ctrl+Shift+B, and Ctrl+Q Ctrl+Shift+Q.
@@ -198,6 +211,11 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
                     app.actions.push(Action::Open(Page::Artist(id)));
                 }
             }
+            Action::OpenUri(kind) if kind == "like" => {
+                if let Some(now) = app.now_playing().filter(|now| !now.is_episode) {
+                    app.actions.push(Action::ToggleSaved(now.uri));
+                }
+            }
             Action::OpenUri(kind) if kind == "album" => {
                 if let Some(now) = app.now_playing() {
                     if let Some(id) = now.album_id {
@@ -308,12 +326,21 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
         ),
         (keys("M"), gettext(locale, "Mute or unmute")),
         (
-            keys("B"),
+            keys(platform_shortcut("B  /  Alt+Shift+B", "B")),
             gettext(locale, "Like or unlike the playing song"),
         ),
-        (keys("S"), gettext(locale, "Toggle shuffle")),
-        (keys("R"), gettext(locale, "Cycle repeat")),
-        (keys("Q"), gettext(locale, "Show the queue")),
+        (
+            keys(platform_shortcut("S  /  Ctrl+S", "S")),
+            gettext(locale, "Toggle shuffle"),
+        ),
+        (
+            keys(platform_shortcut("R  /  Ctrl+R", "R")),
+            gettext(locale, "Cycle repeat"),
+        ),
+        (
+            keys(platform_shortcut("Q  /  Alt+Shift+Q", "Q")),
+            gettext(locale, "Show the queue"),
+        ),
         (keys("L"), gettext(locale, "Show the lyrics")),
         (keys("F"), gettext(locale, "Full screen lyrics")),
         #[cfg(feature = "milkdrop")]
@@ -389,11 +416,11 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
             gettext(locale, "Top or bottom of the page"),
         ),
         (
-            keys(platform_shortcut("Ctrl+H", "Cmd+Shift+H")),
+            keys(platform_shortcut("Ctrl+H  /  Alt+Shift+H", "Cmd+Shift+H")),
             gettext(locale, "Home"),
         ),
         (
-            keys(platform_shortcut("Ctrl+L", "Cmd+L")),
+            keys(platform_shortcut("Ctrl+L  /  Alt+Shift+S", "Cmd+L")),
             gettext(locale, "Liked Songs"),
         ),
         (
@@ -631,6 +658,28 @@ mod tests {
                 Modifiers::NONE,
                 Action::ToggleSaved("spotify:track:trk0".into()),
             ),
+            #[cfg(not(target_os = "macos"))]
+            (Key::S, Modifiers::COMMAND, Action::ToggleShuffle),
+            #[cfg(not(target_os = "macos"))]
+            (Key::R, Modifiers::COMMAND, Action::CycleRepeat),
+            #[cfg(not(target_os = "macos"))]
+            (
+                Key::H,
+                Modifiers::ALT | Modifiers::SHIFT,
+                Action::Open(Page::Home),
+            ),
+            #[cfg(not(target_os = "macos"))]
+            (
+                Key::S,
+                Modifiers::ALT | Modifiers::SHIFT,
+                Action::Open(Page::LikedSongs),
+            ),
+            #[cfg(not(target_os = "macos"))]
+            (
+                Key::B,
+                Modifiers::ALT | Modifiers::SHIFT,
+                Action::ToggleSaved("spotify:track:trk0".into()),
+            ),
         ] {
             assert_eq!(
                 frame(&mut app, &mut text, press(plain_key, modifiers)),
@@ -697,7 +746,7 @@ mod tests {
             assert_eq!(label("Home"), "Cmd+Shift+H");
             assert_eq!(label("Mini player"), "Cmd+Shift+M");
         } else {
-            assert_eq!(label("Home"), "Ctrl+H");
+            assert_eq!(label("Home"), "Ctrl+H  /  Alt+Shift+H");
             assert_eq!(label("Mini player"), "Ctrl+M");
         }
     }
