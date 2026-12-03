@@ -24,6 +24,24 @@ const RUN_AHEAD: usize = 50;
 /// Soloist can still report options from before a command this long after
 /// it; a difference later than this was made in another Spotify app.
 const OPTIONS_SETTLE: Duration = Duration::from_secs(2);
+/// How long start_current waits for Soloist to confirm a start before it
+/// returns and lets the tick keep checking; the lock is held meanwhile.
+const START_INLINE: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(10)
+};
+/// How long a started song may stay unconfirmed before it is retried.
+const START_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(600)
+} else {
+    Duration::from_secs(30)
+};
+/// Consecutive songs that never started which are skipped before giving up.
+const MAX_SKIPS: u8 = 3;
+/// A report from Soloist this soon after a Play, Pause or Seek may still
+/// describe the moment before it.
+const COMMAND_SETTLE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Default)]
 pub(crate) struct Controller(
@@ -73,6 +91,14 @@ struct Playing {
     repeat_track_set: bool,
     /// When Spotifast last changed Soloist's shuffle or repeat.
     options_sent: Instant,
+    /// A start Soloist has not confirmed yet: the position to settle at
+    /// (options, seek, pause) once the song is heard.
+    pending_settle: Option<u32>,
+    /// Tries made at the current song, and songs skipped for never starting.
+    start_attempts: u8,
+    skips: u8,
+    /// When Play, Pause or Seek was last sent to Soloist.
+    commanded: Instant,
 }
 
 // Catalogue playback needs only Soloist. Keep the configuration, not a second
@@ -292,6 +318,10 @@ impl Controller {
             held: Vec::new(),
             repeat_track_set: true,
             options_sent: Instant::now(),
+            pending_settle: None,
+            start_attempts: 0,
+            skips: 0,
+            commanded: Instant::now() - COMMAND_SETTLE,
         };
         if shuffle {
             playing.shuffle(true);
@@ -531,6 +561,7 @@ impl Playing {
         self.observed = Instant::now();
         self.started = Instant::now();
         self.confirmed = false;
+        self.pending_settle = None;
         let uri = self.queue.current().uri().to_owned();
         if local(self.queue.current()) {
             if !had_file_decoder || self.soloist.playback().await?.is_playing {
@@ -562,50 +593,63 @@ impl Playing {
             }
             self.held = handed.unwrap_or_default();
             // Seek only after the requested item has replaced the old one.
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let expected = self.queue.current().clone();
+            let deadline = Instant::now() + START_INLINE;
             loop {
                 let (state, buffering) = self.soloist.playback_status().await?;
-                if confirms_start(&state, buffering, &uri, requested_at.elapsed()) {
+                if confirms_start(&state, buffering, &expected, requested_at.elapsed()) {
+                    self.settle_start(position).await?;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    // Not a failure yet: the tick keeps watching, applies
+                    // the options when the song is heard, and retries or
+                    // skips it if it never starts.
+                    log::warn!("Soloist has not started the selected song yet");
+                    self.pending_settle = Some(position);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the options, seek and pause once Soloist plays the song.
+    async fn settle_start(&mut self, position: u32) -> Result<()> {
+        self.pending_settle = None;
+        // Apply these after the new context has loaded: a play command
+        // can otherwise overwrite options and an early seek.
+        self.soloist
+            .control(json!({"command":"set_repeat_context", "enabled":false}))
+            .await?;
+        self.repeat_track_set = self.hold();
+        self.soloist
+            .control(json!({"command":"set_repeat_track", "enabled":self.repeat_track_set}))
+            .await?;
+        self.options_sent = Instant::now();
+        if position > 0 {
+            let deadline = Instant::now() + START_INLINE;
+            self.soloist
+                .control(json!({"command":"seek", "position_ms":position}))
+                .await?;
+            loop {
+                let state = self.soloist.playback().await?;
+                if state
+                    .progress_ms
+                    .is_some_and(|actual| actual.abs_diff(position) < 1500)
+                {
                     break;
                 }
                 anyhow::ensure!(
                     Instant::now() < deadline,
-                    "Soloist did not start the selected song"
+                    "Soloist did not seek to the selected position"
                 );
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            // Apply these after the new context has loaded: a play command
-            // can otherwise overwrite options and an early seek.
-            self.soloist
-                .control(json!({"command":"set_repeat_context", "enabled":false}))
-                .await?;
-            self.repeat_track_set = self.hold();
-            self.soloist
-                .control(json!({"command":"set_repeat_track", "enabled":self.repeat_track_set}))
-                .await?;
-            self.options_sent = Instant::now();
-            if position > 0 {
-                self.soloist
-                    .control(json!({"command":"seek", "position_ms":position}))
-                    .await?;
-                loop {
-                    let state = self.soloist.playback().await?;
-                    if state
-                        .progress_ms
-                        .is_some_and(|actual| actual.abs_diff(position) < 1500)
-                    {
-                        break;
-                    }
-                    anyhow::ensure!(
-                        Instant::now() < deadline,
-                        "Soloist did not seek to the selected position"
-                    );
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-            if !self.playing {
-                self.soloist.control(json!({"command":"pause"})).await?;
-            }
+        }
+        if !self.playing {
+            self.soloist.control(json!({"command":"pause"})).await?;
         }
         Ok(())
     }
@@ -688,7 +732,7 @@ impl Playing {
             if state
                 .item
                 .as_ref()
-                .is_some_and(|item| item.uri() == self.queue.current().uri())
+                .is_some_and(|item| same_song(self.queue.current(), item))
             {
                 let next_position = state.progress_ms.unwrap_or(0);
                 let duration = self.queue.current().duration_ms();
@@ -712,17 +756,29 @@ impl Playing {
                     self.advance(true).await?;
                     return Ok(true);
                 }
-                if let Some(item) = state.item {
+                if self.commanded.elapsed() < COMMAND_SETTLE {
+                    // Soloist can still describe the moment before a Play,
+                    // Pause or Seek; the command's own result stands.
+                    return Ok(adopted);
+                }
+                if let Some(item) = state.item
+                    && item.uri() == self.queue.current().uri()
+                {
                     self.queue.update_current(item);
                 }
                 self.position = next_position;
                 self.observed = Instant::now();
                 self.playing = state.is_playing;
                 self.confirmed = true;
+                self.start_attempts = 0;
+                self.skips = 0;
+                if let Some(position) = self.pending_settle {
+                    self.settle_start(position).await?;
+                }
                 return Ok(adopted);
             } else if self.confirmed {
                 if let Some(item) = state.item
-                    && self.follow(item.uri())
+                    && (self.follow(item.uri()) || self.resync(item.uri()))
                 {
                     // Soloist moved through the songs it was handed, by
                     // itself or from the phone: the queue moves with it.
@@ -738,8 +794,26 @@ impl Playing {
                 bail!(
                     "Playback changed outside Spotifast; select the playlist again to resume its local queue"
                 );
-            } else if self.started.elapsed() > Duration::from_secs(10) {
-                // A skip to a held song that never landed: load it instead.
+            } else if self.started.elapsed() > START_WAIT {
+                // A start or a skip to a held song that never landed: load
+                // it again once, then move on to the next song rather than
+                // end the session over one song Soloist cannot play.
+                let at = self.position;
+                self.start_attempts += 1;
+                if self.start_attempts < 2 {
+                    self.start_current(at).await?;
+                    return Ok(true);
+                }
+                self.start_attempts = 0;
+                self.skips += 1;
+                log::warn!(
+                    "Soloist did not start {}; skipping it",
+                    self.queue.current().uri()
+                );
+                anyhow::ensure!(
+                    self.skips <= MAX_SKIPS && self.queue.advance(false),
+                    "Soloist did not start the selected song"
+                );
                 self.start_current(0).await?;
                 return Ok(true);
             }
@@ -758,7 +832,14 @@ impl Playing {
     /// chose it, nothing follows that Soloist can play, or the queue changed
     /// since Soloist was handed its list, which the next song then renews.
     fn hold(&self) -> bool {
-        self.queue.repeat == Repeat::Track || self.held.is_empty() || self.held != self.run_ahead()
+        self.queue.repeat == Repeat::Track || self.held.is_empty() || !self.holds_the_run()
+    }
+
+    /// Whether what Soloist holds is still what the queue says follows. The
+    /// run Soloist holds shortens as it plays through it while the queue's
+    /// run refills to its cap, so the held songs only need to be its start.
+    fn holds_the_run(&self) -> bool {
+        self.run_ahead().starts_with(&self.held)
     }
 
     fn follows_by_skip(&self) -> bool {
@@ -766,7 +847,7 @@ impl Playing {
             && !self.finished
             && !local(self.queue.current())
             && !self.held.is_empty()
-            && self.held == self.run_ahead()
+            && self.holds_the_run()
     }
 
     /// Tells Soloist whether to hold the song, when that has changed.
@@ -839,6 +920,34 @@ impl Playing {
             return true;
         }
         false
+    }
+
+    /// Soloist is playing a song the queue lists ahead, but not the one its
+    /// list says comes next: a queued song or a row removed raced the
+    /// transition. The queue moves to that song and keeps the rows it skipped
+    /// that were queued by hand; the song's end then loads a fresh list.
+    /// False for a song the queue does not know.
+    fn resync(&mut self, uri: &str) -> bool {
+        let window = self.queue.manual_len() + self.held.len().max(1);
+        let Some(index) = self
+            .queue
+            .upcoming()
+            .take(window)
+            .position(|item| item.uri() == uri)
+        else {
+            return false;
+        };
+        if !self.queue.play_at(index) {
+            return false;
+        }
+        let at = self.held.iter().position(|held| held == uri);
+        match at {
+            Some(at) => {
+                self.held.drain(..=at);
+            }
+            None => self.held.clear(),
+        }
+        true
     }
 
     /// Takes up Shuffle or Repeat changed in another Spotify app, such as
@@ -919,10 +1028,9 @@ impl Playing {
         order.sort_unstable();
         if enabled {
             order.shuffle(&mut rand::rng());
-            if let Some(index) = order
-                .iter()
-                .position(|index| *index == self.queue.current_index())
-            {
+            // While a queued song plays, the anchor is the last context song
+            // heard; keeping it first leaves the rest of the playlist ahead.
+            if let Some(index) = order.iter().position(|index| *index == self.queue.anchor()) {
                 order.swap(0, index);
             }
         }
@@ -955,6 +1063,7 @@ impl Playing {
                 }
                 self.position = self.position();
                 self.observed = Instant::now();
+                self.commanded = Instant::now();
                 if local(self.queue.current()) {
                     if playing {
                         self.files.play();
@@ -978,6 +1087,7 @@ impl Playing {
                 }
                 self.position = position;
                 self.observed = Instant::now();
+                self.commanded = Instant::now();
             }
             RemoteAction::Volume { .. } => {
                 self.soloist
@@ -986,13 +1096,18 @@ impl Playing {
                 self.files.volume((u32::from(percent) * 65535 / 100) as u16);
                 self.device.volume_percent = Some(percent);
             }
-            RemoteAction::Shuffle => self.shuffle(flag),
+            RemoteAction::Shuffle => {
+                self.shuffle(flag);
+                // The songs ahead changed, so Soloist's list is out of date.
+                self.sync_hold().await?;
+            }
             RemoteAction::Repeat => {
                 self.queue.repeat = match repeat {
                     "track" => Repeat::Track,
                     "context" => Repeat::Context,
                     _ => Repeat::Off,
-                }
+                };
+                self.sync_hold().await?;
             }
         }
         Ok(())
@@ -1095,14 +1210,60 @@ fn followed(held: &[String], upcoming: &[&str], uri: &str) -> Option<usize> {
 /// A late acknowledgement can arrive after the first two seconds of audio.
 /// Allow elapsed request time, but still reject an old same-song position and
 /// buffering reports until the requested playback is actually observed.
-fn confirms_start(state: &PlaybackState, buffering: bool, uri: &str, elapsed: Duration) -> bool {
+fn confirms_start(
+    state: &PlaybackState,
+    buffering: bool,
+    expected: &PlayableItem,
+    elapsed: Duration,
+) -> bool {
     let latest = elapsed.as_millis().min(u128::from(u32::MAX)) as u32;
     !buffering
         && state.is_playing
-        && state.item.as_ref().is_some_and(|item| item.uri() == uri)
+        && state
+            .item
+            .as_ref()
+            .is_some_and(|item| same_song(expected, item))
         && state
             .progress_ms
             .is_some_and(|position| position <= latest.saturating_add(2000))
+}
+
+/// Whether Soloist's `reported` item is the `expected` one. Spotify can play
+/// a different release of a song for the account's market, so a reported URI
+/// that differs still counts when it names the same recording: the relinked
+/// original, or the same title, artists and length.
+fn same_song(expected: &PlayableItem, reported: &PlayableItem) -> bool {
+    if expected.uri() == reported.uri() {
+        return true;
+    }
+    let (PlayableItem::Track(expected), PlayableItem::Track(reported)) = (expected, reported)
+    else {
+        return false;
+    };
+    if expected.is_local || reported.is_local {
+        return false;
+    }
+    let relinked_to = |track: &Track, other: &Track| {
+        track
+            .linked_from
+            .as_ref()
+            .is_some_and(|linked| linked.uri == other.uri)
+    };
+    if relinked_to(reported, expected) || relinked_to(expected, reported) {
+        return true;
+    }
+    // A bare URI placeholder names nothing to compare.
+    let named = |track: &Track| !track.name.is_empty() && track.name != track.uri;
+    named(expected)
+        && named(reported)
+        && !expected.artists.is_empty()
+        && expected.name.eq_ignore_ascii_case(&reported.name)
+        && expected
+            .artists
+            .iter()
+            .map(|artist| artist.name.as_str())
+            .eq(reported.artists.iter().map(|artist| artist.name.as_str()))
+        && expected.duration_ms.abs_diff(reported.duration_ms) <= 2000
 }
 
 /// Only a fresh Soloist observation can end a song. Wall-clock interpolation
@@ -1126,25 +1287,92 @@ mod tests {
             progress_ms: Some(4500),
             ..Default::default()
         };
-        assert!(confirms_start(&state, false, uri, Duration::from_secs(4)));
-        assert!(!confirms_start(&state, true, uri, Duration::from_secs(4)));
+        let expected = item_from_uri(uri);
+        assert!(confirms_start(
+            &state,
+            false,
+            &expected,
+            Duration::from_secs(4)
+        ));
+        assert!(!confirms_start(
+            &state,
+            true,
+            &expected,
+            Duration::from_secs(4)
+        ));
         assert!(!confirms_start(
             &state,
             false,
-            "spotify:track:other",
+            &item_from_uri("spotify:track:other"),
             Duration::from_secs(4)
         ));
         state.progress_ms = Some(90000);
-        assert!(!confirms_start(&state, false, uri, Duration::from_secs(4)));
+        assert!(!confirms_start(
+            &state,
+            false,
+            &expected,
+            Duration::from_secs(4)
+        ));
         state.progress_ms = Some(300);
         assert!(confirms_start(
             &state,
             false,
-            uri,
+            &expected,
             Duration::from_millis(400)
         ));
         state.is_playing = false;
-        assert!(!confirms_start(&state, false, uri, Duration::from_secs(4)));
+        assert!(!confirms_start(
+            &state,
+            false,
+            &expected,
+            Duration::from_secs(4)
+        ));
+    }
+
+    fn song(uri: &str, name: &str, artist: &str, duration_ms: u32) -> PlayableItem {
+        PlayableItem::Track(Track {
+            uri: uri.into(),
+            id: uri.strip_prefix("spotify:track:").map(str::to_owned),
+            name: name.into(),
+            duration_ms,
+            artists: vec![ArtistRef {
+                name: artist.into(),
+                ..ArtistRef::default()
+            }],
+            ..Track::default()
+        })
+    }
+
+    #[test]
+    fn a_relinked_song_confirms_a_start_under_its_other_uri() {
+        let asked = song("spotify:track:one", "Song", "Band", 200_000);
+        let heard = song("spotify:track:two", "song", "Band", 200_500);
+        assert!(same_song(&asked, &heard));
+        // A different recording, or a bare placeholder, is not it.
+        assert!(!same_song(
+            &asked,
+            &song("spotify:track:two", "Song", "Other", 200_000)
+        ));
+        assert!(!same_song(
+            &asked,
+            &song("spotify:track:two", "Song", "Band", 260_000)
+        ));
+        assert!(!same_song(
+            &item_from_uri("spotify:track:one"),
+            &item_from_uri("spotify:track:two")
+        ));
+        // Spotify's own relink record settles it without the metadata.
+        let PlayableItem::Track(mut linked) = item_from_uri("spotify:track:two") else {
+            unreachable!()
+        };
+        linked.linked_from = Some(LinkedTrack {
+            uri: "spotify:track:one".into(),
+            ..LinkedTrack::default()
+        });
+        assert!(same_song(
+            &item_from_uri("spotify:track:one"),
+            &PlayableItem::Track(linked)
+        ));
     }
 
     #[tokio::test]
@@ -1619,6 +1847,8 @@ mod tests {
         repeat: &'static str,
         /// The context Soloist reports playing from, if any.
         context: Option<&'static str>,
+        /// A song Soloist accepts the play of but never starts.
+        refuse: Option<&'static str>,
     }
 
     async fn fake_soloist(
@@ -1648,7 +1878,12 @@ mod tests {
                         "get_queue" => json!({"type":"queue_changed", "upcoming":[]}),
                         other => {
                             match other {
-                                "play" => state.uri = command["uri"].as_str().unwrap().to_owned(),
+                                "play" => {
+                                    let uri = command["uri"].as_str().unwrap();
+                                    if state.refuse != Some(uri) {
+                                        state.uri = uri.to_owned();
+                                    }
+                                }
                                 "set_shuffle" => state.shuffle = command["enabled"] == true,
                                 "set_repeat_track" => {
                                     state.repeat = if command["enabled"] == true {
@@ -1673,6 +1908,239 @@ mod tests {
             }
         });
         (port, server)
+    }
+
+    /// A mixed queue over `songs` playing on a fake Soloist, with the list
+    /// handed over as a session would have.
+    async fn mixed_over(
+        fake: &Arc<std::sync::Mutex<FakeSoloist>>,
+        songs: &[String],
+        hand_over: bool,
+    ) -> (Controller, tokio::task::JoinHandle<()>) {
+        let (port, server) = fake_soloist(Arc::clone(fake)).await;
+        let soloist = Client::default();
+        soloist.listening(Some(port));
+        soloist.bind(Some(Device {
+            id: Some("test".into()),
+            ..Default::default()
+        }));
+        let config = crate::app::engine_config(
+            &crate::paths::AppDirs {
+                config: "test".into(),
+                state: "test".into(),
+                cache: "test".into(),
+            },
+            &crate::settings::Settings::default(),
+            crate::settings::ProxyConfig::Off,
+            crate::vis::AudioTap::new(),
+            crate::eq::shared(),
+        );
+        let controller = Controller::default();
+        let (cancel, receiver) = watch::channel(0);
+        // The session lives as long as the test.
+        std::mem::forget(cancel);
+        controller
+            .start(Start {
+                items: songs.iter().map(|uri| item_from_uri(uri)).collect(),
+                request: &PlayRequest::default(),
+                shuffle: false,
+                config: &config,
+                soloist,
+                cancelled: receiver,
+                notify: Arc::new(|_| {}),
+                ticket: controller.reserve(),
+                session: None,
+            })
+            .await
+            .unwrap();
+        if hand_over {
+            let mut guard = controller.0.lock().await;
+            let playing = guard.as_mut().unwrap();
+            playing.held = playing.run_ahead();
+            playing.sync_hold().await.unwrap();
+        }
+        wait_until(&controller, |playing| playing.confirmed).await;
+        (controller, server)
+    }
+
+    fn remote(action: RemoteAction, flag: bool, repeat: &str) -> ApiRequest {
+        ApiRequest::Remote {
+            action,
+            device_id: Some("test".into()),
+            play: None,
+            position_ms: 0,
+            percent: 0,
+            flag,
+            repeat: repeat.into(),
+        }
+    }
+
+    fn fake_playing(uri: &str) -> Arc<std::sync::Mutex<FakeSoloist>> {
+        Arc::new(std::sync::Mutex::new(FakeSoloist {
+            uri: uri.into(),
+            repeat: "off",
+            ..Default::default()
+        }))
+    }
+
+    /// A shuffle or repeat chosen in Spotifast reaches Soloist at once: its
+    /// list is out of date after a shuffle, and repeat-one must be held.
+    #[tokio::test]
+    async fn shuffle_and_repeat_commands_resync_what_soloist_holds() {
+        let songs: Vec<String> = (0..10).map(|id| format!("spotify:track:{id}")).collect();
+        let fake = fake_playing(&songs[0]);
+        let (controller, server) = mixed_over(&fake, &songs, true).await;
+        assert_eq!(fake.lock().unwrap().repeat, "off");
+
+        controller
+            .dispatch(&remote(RemoteAction::Repeat, false, "track"))
+            .await
+            .unwrap();
+        assert_eq!(fake.lock().unwrap().repeat, "track");
+        controller
+            .dispatch(&remote(RemoteAction::Repeat, false, "off"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.lock().unwrap().repeat,
+            "off",
+            "the list still matches, so Soloist carries on"
+        );
+
+        // A shuffle mid-song: Soloist's list is the old order, so it must
+        // hold this song and let the next one load the new list.
+        controller
+            .dispatch(&remote(RemoteAction::Shuffle, true, ""))
+            .await
+            .unwrap();
+        assert_eq!(fake.lock().unwrap().repeat, "track");
+        {
+            let guard = controller.0.lock().await;
+            let playing = guard.as_ref().unwrap();
+            assert!(playing.repeat_track_set);
+            assert!(playing.shuffle);
+        }
+        controller.reserve();
+        controller.stop().await;
+        server.abort();
+    }
+
+    /// After one follow on a run of more than 50 songs Soloist holds 49 and
+    /// the queue's run is 50 again: that is still the same list, so the next
+    /// transition stays gapless instead of restarting.
+    #[tokio::test]
+    async fn a_run_longer_than_the_cap_still_follows_after_the_first_song() {
+        let songs: Vec<String> = (0..60).map(|id| format!("spotify:track:{id}")).collect();
+        let fake = fake_playing(&songs[0]);
+        let (controller, server) = mixed_over(&fake, &songs, true).await;
+        fake.lock().unwrap().uri = songs[1].clone();
+        wait_until(&controller, |playing| {
+            playing.queue.current().uri() == songs[1]
+        })
+        .await;
+        {
+            let guard = controller.0.lock().await;
+            let playing = guard.as_ref().unwrap();
+            assert_eq!(playing.held.len(), RUN_AHEAD - 1);
+            assert_eq!(playing.run_ahead().len(), RUN_AHEAD);
+            assert!(!playing.hold(), "the held songs are the start of the run");
+            assert!(playing.follows_by_skip());
+        }
+        assert_eq!(fake.lock().unwrap().repeat, "off");
+        controller.reserve();
+        controller.stop().await;
+        server.abort();
+    }
+
+    /// A song queued while Soloist moves on to the next held song: the queue
+    /// follows Soloist there, keeps the queued song next, and the session
+    /// goes on instead of stopping as playback "changed outside Spotifast".
+    #[tokio::test]
+    async fn a_song_queued_during_a_transition_resyncs_instead_of_stopping() {
+        let songs: Vec<String> = (0..4).map(|id| format!("spotify:track:{id}")).collect();
+        let fake = fake_playing(&songs[0]);
+        let (controller, server) = mixed_over(&fake, &songs, true).await;
+        let Some(ApiResponse::QueueAdded { result: Ok(()), .. }) = controller
+            .dispatch(&ApiRequest::AddToQueue {
+                uri: "spotify:track:queued".into(),
+                item: None,
+                device_id: Some("test".into()),
+                label: "queued".into(),
+            })
+            .await
+        else {
+            panic!("could not queue");
+        };
+        // Soloist had already moved to the song its old list held next.
+        fake.lock().unwrap().uri = songs[1].clone();
+        wait_until(&controller, |playing| {
+            playing.queue.current().uri() == songs[1]
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let guard = controller.0.lock().await;
+        let playing = guard.as_ref().expect("the session must go on");
+        assert_eq!(
+            playing
+                .queue
+                .upcoming()
+                .map(PlayableItem::uri)
+                .collect::<Vec<_>>(),
+            ["spotify:track:queued", songs[2].as_str(), songs[3].as_str()]
+        );
+        assert!(
+            playing.repeat_track_set,
+            "this song is held for the new list"
+        );
+        drop(guard);
+        controller.reserve();
+        controller.stop().await;
+        server.abort();
+    }
+
+    /// A song Soloist never starts is retried once, then skipped; the
+    /// session carries on with the next song instead of ending.
+    #[tokio::test]
+    async fn a_song_soloist_never_starts_is_skipped_not_fatal() {
+        let songs: Vec<String> = ["a", "bad", "c"]
+            .map(|id| format!("spotify:track:{id}"))
+            .to_vec();
+        let fake = fake_playing(&songs[0]);
+        fake.lock().unwrap().refuse = Some("spotify:track:bad");
+        let (controller, server) = mixed_over(&fake, &songs, false).await;
+        let response = controller
+            .dispatch(&remote(RemoteAction::Next, false, ""))
+            .await;
+        let Some(ApiResponse::Remote { result: Ok(()), .. }) = response else {
+            panic!("Next must not fail over a song that is slow to start");
+        };
+        wait_until(&controller, |playing| {
+            playing.queue.current().uri() == songs[2] && playing.confirmed
+        })
+        .await;
+        assert_eq!(fake.lock().unwrap().uri, songs[2]);
+        controller.reserve();
+        controller.stop().await;
+        server.abort();
+    }
+
+    /// Soloist can report the state from before a Pause for a moment; that
+    /// must not turn Pause back into playing.
+    #[tokio::test]
+    async fn a_stale_report_right_after_pause_does_not_undo_it() {
+        let songs: Vec<String> = (0..3).map(|id| format!("spotify:track:{id}")).collect();
+        let fake = fake_playing(&songs[0]);
+        let (controller, server) = mixed_over(&fake, &songs, false).await;
+        controller
+            .dispatch(&remote(RemoteAction::Pause, false, ""))
+            .await
+            .unwrap();
+        // The fake keeps reporting "playing", as a lagging Soloist would.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!controller.0.lock().await.as_ref().unwrap().playing);
+        controller.reserve();
+        controller.stop().await;
+        server.abort();
     }
 
     async fn wait_until(controller: &Controller, done: impl Fn(&Playing) -> bool) {
