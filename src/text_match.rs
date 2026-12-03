@@ -52,21 +52,29 @@ fn class(c: char) -> Class {
     }
 }
 
+/// The break between two fields of one haystack. Query words never contain
+/// it, so a word may bridge punctuation inside a field (`rem` in "R.E.M.")
+/// but never two fields.
+const FIELD_BREAK: char = '\n';
+
 /// Appends folded characters, collapsing word breaks into single spaces
 /// with none at either end.
 struct Folder<'a> {
     out: &'a mut String,
-    space: bool,
+    /// 0 for none, 1 for a space, 2 for a field break.
+    space: u8,
 }
 
 impl Folder<'_> {
     fn push(&mut self, c: char) {
         match class(c) {
             Class::Drop => {}
-            Class::Space => self.space = !self.out.is_empty(),
+            Class::Space => self.space = self.space.max(u8::from(!self.out.is_empty())),
             Class::Keep => {
-                if std::mem::take(&mut self.space) {
-                    self.out.push(' ');
+                match std::mem::take(&mut self.space) {
+                    0 => {}
+                    1 => self.out.push(' '),
+                    _ => self.out.push(FIELD_BREAK),
                 }
                 match c {
                     'ß' => self.out.push_str("ss"),
@@ -84,7 +92,9 @@ impl Folder<'_> {
 
     /// Ends a field, so the next one starts a new word.
     fn field_break(&mut self) {
-        self.space = !self.out.is_empty();
+        if !self.out.is_empty() {
+            self.space = 2;
+        }
     }
 }
 
@@ -107,7 +117,7 @@ fn fold_field(folder: &mut Folder<'_>, text: &str) {
 /// fields.
 pub fn fold_fields_into<'a>(fields: impl IntoIterator<Item = &'a str>, out: &mut String) {
     out.clear();
-    let mut folder = Folder { out, space: false };
+    let mut folder = Folder { out, space: 0 };
     for field in fields {
         fold_field(&mut folder, field);
         folder.field_break();
@@ -126,6 +136,38 @@ pub fn fold(text: &str) -> String {
     fold_fields([text])
 }
 
+/// A filter's text folded for [`Query::from_folded`] and cache keys. Text
+/// with nothing to match (only punctuation or marks) folds to a word no
+/// haystack contains, so it finds nothing rather than everything.
+pub fn fold_query(text: &str) -> String {
+    let folded = fold(text);
+    if folded.is_empty() && text.chars().any(|c| !c.is_whitespace()) {
+        NOTHING.to_string()
+    } else {
+        folded
+    }
+}
+
+/// A word folding never produces, because it is a control character.
+const NOTHING: &str = "\u{1}";
+
+/// Whether `word` occurs in `haystack` when the spaces inside a field are
+/// skipped: `rem` in "r e m" (R.E.M.), `acdc` in "ac dc" (AC/DC). Field
+/// breaks stop the match.
+fn contains_across_spaces(haystack: &str, word: &str) -> bool {
+    if !haystack.contains(' ') {
+        return false;
+    }
+    haystack
+        .char_indices()
+        .filter(|(_, c)| *c != ' ')
+        .any(|(start, _)| {
+            let mut rest = haystack[start..].chars();
+            word.chars()
+                .all(|want| rest.by_ref().find(|c| *c != ' ').is_some_and(|c| c == want))
+        })
+}
+
 /// A filter's text, folded once and matched against many haystacks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
@@ -140,7 +182,9 @@ thread_local! {
 
 impl Query {
     pub fn new(text: &str) -> Self {
-        Self { folded: fold(text) }
+        Self {
+            folded: fold_query(text),
+        }
     }
 
     /// A query from text [`fold`] has already folded.
@@ -164,7 +208,11 @@ impl Query {
     /// Whether every word of the query occurs in `haystack`, which
     /// [`fold`] or [`fold_fields`] produced.
     pub fn matches_folded(&self, haystack: &str) -> bool {
-        self.is_empty() || self.folded.split(' ').all(|word| haystack.contains(word))
+        self.is_empty()
+            || self
+                .folded
+                .split(' ')
+                .all(|word| haystack.contains(word) || contains_across_spaces(haystack, word))
     }
 
     /// Whether every word of the query occurs in `text`.
@@ -284,6 +332,34 @@ mod tests {
         assert!(finds("don’t", "Dont Stop"));
         assert!(finds("ac dc", "AC/DC"));
         assert!(finds("back black", "Back in Black"));
+    }
+
+    #[test]
+    fn words_match_through_punctuation_inside_a_name() {
+        assert!(finds("rem", "R.E.M."));
+        assert!(finds("pnk", "P!nk"));
+        assert!(finds("acdc", "AC/DC"));
+        assert!(finds("acdc back", "AC/DC Back in Black"));
+        assert!(finds("ｒｅｍ", "R.E.M."));
+        assert!(!finds("rex", "R.E.M."));
+        assert!(!finds("acdd", "AC/DC"));
+        // Still never across two fields.
+        assert!(!Query::new("rhapsodyqueen").matches_fields(["Bohemian Rhapsody", "Queen"]));
+        assert!(!Query::new("emq").matches_fields(["R.E.M.", "Queen"]));
+        assert!(Query::new("rem queen").matches_fields(["R.E.M.", "Queen"]));
+    }
+
+    #[test]
+    fn a_query_of_only_punctuation_finds_nothing_rather_than_everything() {
+        for text in ["!!!", "...", "?", "\u{301}"] {
+            let query = Query::new(text);
+            assert!(!query.is_empty(), "{text}");
+            assert!(!query.matches("Anything at all"), "{text}");
+            assert!(!query.matches_fields(["Some", "Fields"]), "{text}");
+            assert_eq!(Query::from_folded(&fold_query(text)), query, "{text}");
+        }
+        assert!(Query::new("   ").is_empty());
+        assert!(Query::new("").is_empty());
     }
 
     #[test]
