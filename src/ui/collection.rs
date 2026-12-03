@@ -976,7 +976,7 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
 fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
     let palette = app.palette;
     let locale = app.locale;
-    let needle = crate::text_match::fold(table.filter);
+    let needle = crate::text_match::fold_query(table.filter);
     let sort = app.table_sorts.get(&table.page).copied();
     let entry = prepare_table_view(
         ui,
@@ -2019,6 +2019,21 @@ fn total_duration(items: &[TableItem]) -> u64 {
         .sum()
 }
 
+/// [`total_duration`] summed once per `revision` of `items` rather than on
+/// every frame; the length guards a revision that did not move with them.
+fn cached_total_duration(ui: &egui::Ui, page: &Page, revision: u64, items: &[TableItem]) -> u64 {
+    let id = egui::Id::new("table-total-duration").with(page);
+    if let Some((held_revision, held_len, total)) = ui.data(|d| d.get_temp::<(u64, usize, u64)>(id))
+        && held_revision == revision
+        && held_len == items.len()
+    {
+        return total;
+    }
+    let total = total_duration(items);
+    ui.data_mut(|d| d.insert_temp(id, (revision, items.len(), total)));
+    total
+}
+
 fn playlist_rows(
     list: &[crate::api::models::PlaylistItem],
     start: usize,
@@ -2358,7 +2373,7 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
             playlist_hero(app, ui, playlist, images, byline, collaborative);
             let owned = playlist.owned_by(&user_id);
             let saved = app.is_saved(&playlist.uri).unwrap_or(false);
-            let needle = crate::text_match::fold(&page.filter);
+            let needle = crate::text_match::fold_query(&page.filter);
             let sort = app
                 .table_sorts
                 .get(&Page::Playlist(id.to_string()))
@@ -2943,6 +2958,7 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
     // The first read of a folder has no rows to show yet; a refresh keeps
     // the ones it has until the new list arrives.
     let scanning = has_folder && (app.local_files_scanning || app.local_files.is_none());
+    let duration = cached_total_duration(ui, &Page::LocalFiles, app.local_files_revision, &items);
     hero(
         app,
         ui,
@@ -2959,7 +2975,7 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
                 .into_owned(),
             ),
             byline: vec![(
-                songs_and_duration(locale, items.len() as u32, total_duration(&items)),
+                songs_and_duration(locale, items.len() as u32, duration),
                 None,
             )],
             byline_tooltip: None,
@@ -2968,7 +2984,7 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
         },
     );
     let mut filter = std::mem::take(&mut app.local_files_filter);
-    let needle = crate::text_match::fold(&filter);
+    let needle = crate::text_match::fold_query(&filter);
     let sort = app.table_sorts.get(&Page::LocalFiles).copied();
     let view = prepare_table_view(
         ui,
@@ -3096,7 +3112,8 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         .unwrap_or_default();
     let locale = app.locale;
     let count_text = if app.library.liked.is_complete() {
-        songs_and_duration(locale, total, total_duration(&items))
+        let duration = cached_total_duration(ui, &Page::LikedSongs, revision, &items);
+        songs_and_duration(locale, total, duration)
     } else {
         song_count(locale, total)
     };
@@ -3121,7 +3138,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         .as_ref()
         .map(|user| crate::link::liked_songs_uri(&user.id));
     let mut filter = std::mem::take(&mut app.liked_filter);
-    let needle = crate::text_match::fold(&filter);
+    let needle = crate::text_match::fold_query(&filter);
     let sort = app.table_sorts.get(&Page::LikedSongs).copied();
     let table_view = prepare_table_view(
         ui,
@@ -3159,17 +3176,19 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         actions_row(app, ui, actions, Some(&mut filter));
     }
     app.liked_filter.clone_from(&filter);
-    let uris: Arc<[String]> = items
-        .iter()
-        .map(|(item, _, _)| item.uri().to_string())
-        .collect::<Vec<_>>()
-        .into();
     let context = match collection_uri {
         Some(uri) => RowContext::Context {
             uri,
             editable_playlist: None,
         },
-        None => RowContext::Uris(uris),
+        // Only without an account's collection do the rows play as a list.
+        None => RowContext::Uris(
+            items
+                .iter()
+                .map(|(item, _, _)| item.uri().to_string())
+                .collect::<Vec<_>>()
+                .into(),
+        ),
     };
     let loading = app.library.liked.loading;
     let error = app.library.liked.error.clone();
@@ -4305,7 +4324,7 @@ mod tests {
         let first = folded_rows(None, &items, 1);
         assert_eq!(
             first.rows[0],
-            "bohemian rhapsody queen feat artist 0 a night at the opera"
+            "bohemian rhapsody\nqueen feat artist 0\na night at the opera"
         );
         let again = folded_rows(Some(Arc::clone(&first)), &items, 1);
         assert!(Arc::ptr_eq(&first, &again), "same rows reuse their folding");
