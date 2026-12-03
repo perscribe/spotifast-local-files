@@ -2667,7 +2667,7 @@ mod tests {
         assert!(app.settings.library_by_you);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
         accessible_node(&tree, "Liked Songs", Role::Button);
-        accessible_node(&tree, "Late night focus", Role::Button);
+        accessible_node(&tree, "Late night focus", Role::CheckBox);
         assert!(
             !tree
                 .nodes
@@ -3850,7 +3850,7 @@ mod tests {
         app.open(Page::Search);
 
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        let card = accessible_node(&tree, "Sunday morning", Role::Button);
+        let card = accessible_node(&tree, "Sunday morning", Role::CheckBox);
         let previous_context = app.playing_context_uri();
         accessible_frame(
             &ctx,
@@ -5871,8 +5871,8 @@ mod tests {
                     "{name} must not be offered"
                 );
             }
-            let owned = accessible_node(&tree, "Night drive", Role::Button);
-            accessible_node(&tree, "Night together", Role::Button);
+            let owned = accessible_node(&tree, "Night drive", Role::CheckBox);
+            accessible_node(&tree, "Night together", Role::CheckBox);
             let mut reached = false;
             for _ in 0..6 {
                 let output = draw(
@@ -5974,6 +5974,12 @@ mod tests {
 
         // #then the first match is added
         assert_eq!(added(&app).as_deref(), Some("drive"));
+
+        // #then the menu stays open with that playlist checked, and Enter
+        // on it again adds nothing more
+        app.actions.clear();
+        draw(&mut app, &mut query, false, key(egui::Key::Enter));
+        assert_eq!(added(&app), None, "already added to drive");
 
         // #when Down moves the choice twice and Up once, past both ends
         app.actions.clear();
@@ -6332,7 +6338,7 @@ mod tests {
                 .iter()
                 .any(|(_, node)| node.value() == Some("night"))
         );
-        accessible_node(&tree, "Late night focus", Role::Button);
+        accessible_node(&tree, "Late night focus", Role::CheckBox);
         assert!(
             !tree
                 .nodes
@@ -6353,7 +6359,7 @@ mod tests {
             .platform_output
             .accesskit_update
             .unwrap();
-        accessible_node(&tree, "Sunday morning", Role::Button);
+        accessible_node(&tree, "Sunday morning", Role::CheckBox);
         assert!(
             !tree
                 .nodes
@@ -6416,7 +6422,7 @@ mod tests {
 
         // #then the submenu stays open with every playlist
         assert!(egui::Popup::is_any_open(&ctx));
-        accessible_node(&tree, "Sunday morning", Role::Button);
+        accessible_node(&tree, "Sunday morning", Role::CheckBox);
 
         // #when a filter narrows the list and is then cleared
         draw(&mut app, vec![egui::Event::Text("night".into())]);

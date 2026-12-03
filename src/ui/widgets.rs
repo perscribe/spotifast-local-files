@@ -1070,9 +1070,32 @@ fn playlist_picker_for(
         .collect();
     highlighted = highlighted.filter(|index| *index < matches.len());
     ui.data_mut(|data| data.insert_temp(highlight_id, (frame, highlighted, query.clone())));
+    // Songs in hand go into one playlist after another while the menu stays
+    // open, each marked once added, as Spotify's circles do.
+    let added_id = highlight_id.with("added");
+    let mut added = match source {
+        PlaylistAddSource::Songs(_) if checks.is_none() => Some(
+            ui.data(|data| data.get_temp::<(u64, std::collections::BTreeSet<String>)>(added_id))
+                .filter(|(last, _)| frame.saturating_sub(*last) <= 1)
+                .map(|(_, added)| added)
+                .unwrap_or_default(),
+        ),
+        _ => None,
+    };
+    let held = |app: &App, id: &str| match source {
+        PlaylistAddSource::Songs(items) if !items.is_empty() => items
+            .iter()
+            .all(|item| app.playlist_holds(id, item.uri()) == Some(true)),
+        _ => false,
+    };
     if enter && let Some((id, name)) = highlighted.and_then(|index| matches.get(index)) {
         if let Some(checks) = checks.as_deref_mut() {
             checks.toggle(id);
+        } else if let Some(added) = added.as_mut() {
+            if !added.contains(id.as_str()) && !held(app, id) {
+                app.actions.push(source.add(id, name));
+                added.insert(id.to_string());
+            }
         } else {
             app.actions.push(source.add(id, name));
             ui.close();
@@ -1143,7 +1166,15 @@ fn playlist_picker_for(
                         },
                         name,
                         chosen,
-                        checks.as_deref().map(|checks| checks.mark(id)),
+                        checks.as_deref().map(|checks| checks.mark(id)).or_else(|| {
+                            added.as_ref().map(|added| {
+                                if added.contains(id.as_str()) || held(app, id) {
+                                    Mark::Checked
+                                } else {
+                                    Mark::Unchecked
+                                }
+                            })
+                        }),
                     );
                     if chosen && moved {
                         row.scroll_to_me(None);
@@ -1151,6 +1182,11 @@ fn playlist_picker_for(
                     if clicked {
                         if let Some(checks) = checks.as_deref_mut() {
                             checks.toggle(id);
+                        } else if let Some(added) = added.as_mut() {
+                            if !added.contains(id.as_str()) && !held(app, id) {
+                                app.actions.push(source.add(id, name));
+                                added.insert(id.to_string());
+                            }
                         } else {
                             app.actions.push(source.add(id, name));
                         }
@@ -1159,6 +1195,9 @@ fn playlist_picker_for(
             }
         },
     );
+    if let Some(added) = added {
+        ui.data_mut(|data| data.insert_temp(added_id, (frame, added)));
+    }
     field
 }
 
