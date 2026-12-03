@@ -483,7 +483,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         &gettext(locale, "Search settings"),
         ui.available_width().min(400.0),
     );
-    let needle = crate::text_match::fold(&filter);
+    let needle = crate::text_match::fold_query(&filter);
     ui.data_mut(|data| data.insert_temp(egui::Id::new(SETTINGS_FILTER_ID), filter));
     ui.add_space(4.0);
     let dirty_id = egui::Id::new(PLAYBACK_DIRTY_ID);
