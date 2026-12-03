@@ -97,7 +97,55 @@ impl<T> Queue<T> {
         for _ in 0..=index {
             self.advance(false);
         }
+        // The rows above the chosen one were consumed, not played: Previous
+        // returns to the song that was playing, not to a skipped row.
+        for _ in 0..index {
+            if let Some(skipped) = self.history.pop_back() {
+                self.release(skipped);
+            }
+        }
         true
+    }
+
+    /// How many songs queued by hand come before the context's.
+    pub fn manual_len(&self) -> usize {
+        self.manual.len()
+    }
+
+    /// Makes the occurrence at this position of `upcoming()` the current
+    /// one, as when a player moved on by itself. Context rows above it are
+    /// passed over; queued rows above it keep their places, so a song that
+    /// was added meanwhile still plays next.
+    pub fn play_at(&mut self, index: usize) -> bool {
+        if self.upcoming().nth(index).is_none() {
+            return false;
+        }
+        let next = if index < self.manual.len() {
+            self.manual.remove(index).expect("a queued occurrence")
+        } else {
+            self.cursor += 1 + index - self.manual.len();
+            self.order[self.cursor]
+        };
+        self.history.push_back(self.current);
+        self.current = next;
+        if self.history.len() > HISTORY_LIMIT
+            && let Some(expired) = self.history.pop_front()
+        {
+            self.release(expired);
+        }
+        true
+    }
+
+    /// Frees a slot added by hand once nothing holds it any more.
+    fn release(&mut self, index: usize) {
+        if !self.order.contains(&index)
+            && index != self.current
+            && !self.manual.contains(&index)
+            && !self.history.contains(&index)
+        {
+            self.items[index] = None;
+            self.free.push(index);
+        }
     }
 
     pub fn advance(&mut self, natural: bool) -> bool {
@@ -117,17 +165,12 @@ impl<T> Queue<T> {
         };
         self.history.push_back(self.current);
         self.current = next;
+        // A removed row shortens `order`, so its length no longer tells
+        // context slots from slots added by hand; `release` checks holders.
         if self.history.len() > HISTORY_LIMIT
             && let Some(expired) = self.history.pop_front()
-            // A removed row shortens `order`, so its length no longer
-            // tells context slots from slots added by hand.
-            && !self.order.contains(&expired)
-            && expired != self.current
-            && !self.manual.contains(&expired)
-            && !self.history.contains(&expired)
         {
-            self.items[expired] = None;
-            self.free.push(expired);
+            self.release(expired);
         }
         true
     }
@@ -169,11 +212,7 @@ impl<T> Queue<T> {
         }
         // A manually queued item is outside the context permutation. Keep
         // the last context occurrence as the resume point in that case.
-        let anchor = if self.order.contains(&self.current) {
-            self.current
-        } else {
-            self.order[self.cursor]
-        };
+        let anchor = self.anchor();
         let Some(cursor) = order.iter().position(|index| *index == anchor) else {
             return false;
         };
@@ -239,10 +278,21 @@ impl<T> Queue<T> {
         true
     }
 
+    /// The context occurrence a reorder keeps in front: the current song, or
+    /// while a queued song plays, the last context song heard.
+    pub fn anchor(&self) -> usize {
+        if self.order.contains(&self.current) {
+            self.current
+        } else {
+            self.order[self.cursor]
+        }
+    }
+
     pub fn context_order(&self) -> Vec<usize> {
         self.order.clone()
     }
 
+    #[cfg(test)]
     pub fn current_index(&self) -> usize {
         self.current
     }
@@ -273,8 +323,25 @@ mod tests {
             assert!(!queue.jump(9));
             assert_eq!(queue.current(), &"same");
             assert!(queue.previous());
-            assert_eq!(queue.current(), &"middle");
+            assert_eq!(
+                queue.current, 6,
+                "Previous returns to the song that was playing, not a skipped row"
+            );
         }
+    }
+
+    #[test]
+    fn previous_after_a_queue_jump_returns_to_the_song_that_was_playing() {
+        let mut queue = Queue::new(vec!["a", "b", "c", "d"], 0).unwrap();
+        queue.add("m");
+        assert!(queue.jump(2));
+        assert_eq!(queue.current(), &"c");
+        assert!(queue.previous());
+        assert_eq!(queue.current(), &"a");
+        // The consumed rows are not queued again; `c` plays next.
+        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["c", "d"]);
+        // The skipped manual slot was released.
+        assert_eq!(queue.items.iter().filter(|item| item.is_some()).count(), 4);
     }
 
     #[test]
@@ -476,6 +543,40 @@ mod tests {
         assert_eq!(*queue.current(), 1);
         assert!(queue.reorder(vec![0, 1, 2]));
         assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn play_at_keeps_queued_songs_ahead_and_previous_returns() {
+        let mut queue = Queue::new(vec!["a", "b", "c", "d"], 0).unwrap();
+        queue.add("x");
+        // The player moved on to `b` without the queued song.
+        assert!(queue.play_at(1));
+        assert_eq!(queue.current(), &"b");
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["x", "c", "d"]
+        );
+        assert!(queue.play_at(0));
+        assert_eq!(queue.current(), &"x");
+        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["c", "d"]);
+        assert!(!queue.play_at(5));
+        assert!(queue.previous());
+        assert_eq!(queue.current(), &"b");
+    }
+
+    #[test]
+    fn a_reorder_while_a_queued_song_plays_keeps_the_whole_context() {
+        let mut queue = Queue::new(vec!["a", "b", "c", "d", "e"], 1).unwrap();
+        queue.add("x");
+        assert!(queue.advance(false));
+        assert_eq!(queue.current(), &"x");
+        // The anchor is the last context song heard, and leads the order.
+        assert_eq!(queue.anchor(), 1);
+        assert!(queue.reorder(vec![1, 4, 0, 3, 2]));
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["e", "a", "d", "c"]
+        );
     }
 
     #[test]
