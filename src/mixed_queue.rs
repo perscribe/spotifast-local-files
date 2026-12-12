@@ -620,14 +620,19 @@ mod tests {
         queue.add("y");
         queue.add("z");
         assert!(queue.move_manual(2, 0));
-        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["z", "x", "y", "b"]);
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["z", "x", "y", "b"]
+        );
         assert!(queue.move_manual(0, 3));
-        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["x", "y", "z", "b"]);
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["x", "y", "z", "b"]
+        );
         // Its own edges, or past the manual rows, move nothing.
         assert!(!queue.move_manual(1, 1));
         assert!(!queue.move_manual(1, 2));
         assert!(!queue.move_manual(0, 4));
         assert!(!queue.move_manual(3, 0));
     }
-
 }

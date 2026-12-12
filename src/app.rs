@@ -23718,9 +23718,16 @@ mod tests {
         app.manual_queue = vec!["spotify:track:first".into(), "spotify:track:second".into()];
         app.queue = loaded_queue(
             "spotify:track:current",
-            &["spotify:track:first", "spotify:track:second", "spotify:track:tail"],
+            &[
+                "spotify:track:first",
+                "spotify:track:second",
+                "spotify:track:tail",
+            ],
         );
-        assert!(!app.queued_rows_movable(), "plain Soloist plays Spotify's own queue");
+        assert!(
+            !app.queued_rows_movable(),
+            "plain Soloist plays Spotify's own queue"
+        );
         app.mixed_playback = true;
         assert!(app.queued_rows_movable());
 
@@ -23728,9 +23735,16 @@ mod tests {
         app.apply(Action::MoveInQueue { from: 1, to: 0 }, &ctx);
         assert_eq!(
             queue_uris(&app).1,
-            ["spotify:track:second", "spotify:track:first", "spotify:track:tail"]
+            [
+                "spotify:track:second",
+                "spotify:track:first",
+                "spotify:track:tail"
+            ]
         );
-        assert_eq!(app.manual_queue, ["spotify:track:second", "spotify:track:first"]);
+        assert_eq!(
+            app.manual_queue,
+            ["spotify:track:second", "spotify:track:first"]
+        );
         assert!(matches!(
             app.backend.take_queue_requests().as_slice(),
             [ApiRequest::MoveInQueue { from: 1, to: 0, uri, device_id: Some(id) }]

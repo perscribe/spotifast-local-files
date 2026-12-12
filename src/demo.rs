@@ -12727,8 +12727,7 @@ mod tests {
             &mut app,
             vec![egui::Event::PointerMoved(start + egui::vec2(15.0, -10.0))],
         );
-        let payload =
-            egui::DragAndDrop::payload::<DragTrack>(&ctx).expect("a queued row drags");
+        let payload = egui::DragAndDrop::payload::<DragTrack>(&ctx).expect("a queued row drags");
         assert_eq!(payload.from, Some(("queue".to_string(), 1)));
 
         frame_events(&ctx, &mut app, vec![egui::Event::PointerMoved(end)]);
