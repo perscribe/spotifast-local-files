@@ -278,6 +278,22 @@ impl<T> Queue<T> {
         true
     }
 
+    /// Moves the queued copy at `from` among the manually queued rows so it
+    /// lands before the row now at `to`; `to` equal to the count puts it
+    /// last. Context rows are never moved: they play from the context.
+    pub fn move_manual(&mut self, from: usize, to: usize) -> bool {
+        let len = self.manual.len();
+        if from >= len || to > len || to == from || to == from + 1 {
+            return false;
+        }
+        let Some(slot) = self.manual.remove(from) else {
+            return false;
+        };
+        let at = if to > from { to - 1 } else { to };
+        self.manual.insert(at, slot);
+        true
+    }
+
     /// The context occurrence a reorder keeps in front: the current song, or
     /// while a queued song plays, the last context song heard.
     pub fn anchor(&self) -> usize {
@@ -596,4 +612,22 @@ mod tests {
             assert_eq!(*queue.current(), expected);
         }
     }
+
+    #[test]
+    fn a_queued_copy_moves_within_the_manual_rows_only() {
+        let mut queue = Queue::new(vec!["a", "b"], 0).unwrap();
+        queue.add("x");
+        queue.add("y");
+        queue.add("z");
+        assert!(queue.move_manual(2, 0));
+        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["z", "x", "y", "b"]);
+        assert!(queue.move_manual(0, 3));
+        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["x", "y", "z", "b"]);
+        // Its own edges, or past the manual rows, move nothing.
+        assert!(!queue.move_manual(1, 1));
+        assert!(!queue.move_manual(1, 2));
+        assert!(!queue.move_manual(0, 4));
+        assert!(!queue.move_manual(3, 0));
+    }
+
 }

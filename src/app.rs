@@ -7907,6 +7907,58 @@ impl App {
         self.mixed_playback && self.targets_own_soloist()
     }
 
+    /// Whether a row under Playing next can be dragged to another place in
+    /// that section: on this computer's engine, or on the mixed queue
+    /// Spotifast runs on our Soloist.
+    pub fn queued_rows_movable(&self) -> bool {
+        self.queue_locally_reorderable() || self.mixed_queue_editable()
+    }
+
+    /// Moves a row within Playing next on the mixed queue on our Soloist.
+    /// The row moves at once; the backend's queue answers straight after.
+    fn move_in_mixed_queue(&mut self, from: usize, to: usize) {
+        if !self.mixed_queue_editable() {
+            return;
+        }
+        let queued_len = self.queued_rows_len();
+        if from >= queued_len || to > queued_len || from == to || to == from + 1 {
+            return;
+        }
+        let Loadable::Loaded(queue) = &mut self.queue else {
+            return;
+        };
+        let at = if to > from { to - 1 } else { to };
+        let item = queue.queue.remove(from);
+        let uri = item.uri().to_string();
+        queue.queue.insert(at, item);
+        if from < self.manual_queue.len() {
+            let moved = self.manual_queue.remove(from);
+            let at = at.min(self.manual_queue.len());
+            self.manual_queue.insert(at, moved);
+            // Pending additions name their row by manual_queue index.
+            for addition in &mut self.pending_queue_adds {
+                if addition.manual_index == from {
+                    addition.manual_index = at;
+                } else if from < addition.manual_index && addition.manual_index <= at {
+                    addition.manual_index -= 1;
+                } else if at <= addition.manual_index && addition.manual_index < from {
+                    addition.manual_index += 1;
+                }
+            }
+        }
+        // A read already in flight was asked for before the move and would
+        // put the row back where it was.
+        self.queue_seq += 1;
+        self.queue_stale_retries = 0;
+        self.queue_reorder_pending = Some(Instant::now());
+        self.backend.api(ApiRequest::MoveInQueue {
+            from,
+            to,
+            uri,
+            device_id: self.soloist_device_id.clone(),
+        });
+    }
+
     /// Takes the chosen rows out of Playing next. The Web API cannot remove
     /// one queued song, so like a move this rewrites the local engine's
     /// queue by clearing it and re-adding the rest, and only that one. A
@@ -10657,6 +10709,18 @@ impl App {
                 }
                 // Either way the backend's queue is the truth now.
                 self.queue_removed = None;
+                self.refresh_queue(true);
+            }
+            ApiResponse::QueueMoved { result } => {
+                if let Err(error) = result {
+                    self.toast_error(
+                        // Translators: {error} is an error message.
+                        gettext(self.locale, "Couldn't move in queue: {error}")
+                            .replace("{error}", &error.to_string()),
+                    );
+                }
+                // Either way the backend's queue is the truth now.
+                self.queue_reorder_pending = None;
                 self.refresh_queue(true);
             }
             ApiResponse::QueueAdded { label: _, result } => match result {
@@ -14902,6 +14966,7 @@ impl App {
             }
             Action::MoveInQueue { from, to } => {
                 if !self.queue_locally_reorderable() {
+                    self.move_in_mixed_queue(from, to);
                     return;
                 }
                 let queued_len = self.queued_rows_len();
@@ -23626,6 +23691,50 @@ mod tests {
                         (0, "spotify:track:mine".to_string()),
                         (1, "spotify:track:next".to_string()),
                     ]
+        ));
+        assert!(app.backend.take_player_commands().is_empty());
+    }
+
+    /// Dragging a Playing next row on a mixed queue on our Soloist moves it,
+    /// at once and in the backend, and never adds a second copy.
+    #[test]
+    fn a_dragged_row_on_a_mixed_soloist_queue_moves_without_a_copy() {
+        let mut app = headless_app();
+        app.local_ready = false;
+        app.selected_device = Some("soloist".into());
+        app.soloist_device_id = Some("soloist".into());
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                item: Some(queued_song("spotify:track:current")),
+                is_playing: true,
+                device: Some(Device {
+                    id: Some("soloist".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.manual_queue = vec!["spotify:track:first".into(), "spotify:track:second".into()];
+        app.queue = loaded_queue(
+            "spotify:track:current",
+            &["spotify:track:first", "spotify:track:second", "spotify:track:tail"],
+        );
+        assert!(!app.queued_rows_movable(), "plain Soloist plays Spotify's own queue");
+        app.mixed_playback = true;
+        assert!(app.queued_rows_movable());
+
+        let ctx = egui::Context::default();
+        app.apply(Action::MoveInQueue { from: 1, to: 0 }, &ctx);
+        assert_eq!(
+            queue_uris(&app).1,
+            ["spotify:track:second", "spotify:track:first", "spotify:track:tail"]
+        );
+        assert_eq!(app.manual_queue, ["spotify:track:second", "spotify:track:first"]);
+        assert!(matches!(
+            app.backend.take_queue_requests().as_slice(),
+            [ApiRequest::MoveInQueue { from: 1, to: 0, uri, device_id: Some(id) }]
+                if uri == "spotify:track:second" && id == "soloist"
         ));
         assert!(app.backend.take_player_commands().is_empty());
     }

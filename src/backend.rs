@@ -207,6 +207,15 @@ pub enum ApiRequest {
         rows: Vec<(usize, String)>,
         device_id: Option<String>,
     },
+    /// Move the queued row at `from`, which holds `uri`, to before the
+    /// queued row at `to` in a queue Spotifast owns. Only the mixed queue
+    /// answers it.
+    MoveInQueue {
+        from: usize,
+        to: usize,
+        uri: String,
+        device_id: Option<String>,
+    },
     RecentlyPlayed {
         /// Request owner. Home and Recents use separate generation counters,
         /// so generation alone cannot route the response.
@@ -727,6 +736,9 @@ pub enum ApiResponse {
         result: ApiResult<()>,
     },
     QueueRemoved {
+        result: ApiResult<()>,
+    },
+    QueueMoved {
         result: ApiResult<()>,
     },
     QueueBatchAdded {
@@ -1531,6 +1543,7 @@ impl Backend {
                 | ApiRequest::PlaylistQueueItems { .. }
                 | ApiRequest::QueueJump { .. }
                 | ApiRequest::RemoveFromQueue { .. }
+                | ApiRequest::MoveInQueue { .. }
                 | ApiRequest::AddToQueue { .. }
                 | ApiRequest::AddManyToQueue { .. }
         ) {
@@ -5727,6 +5740,7 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         | ApiRequest::Queue { .. }
         | ApiRequest::QueueJump { .. }
         | ApiRequest::RemoveFromQueue { .. }
+        | ApiRequest::MoveInQueue { .. }
         | ApiRequest::Remote { .. }
         | ApiRequest::Transfer { .. }
         | ApiRequest::ShufflePlay { .. }
@@ -6385,6 +6399,11 @@ async fn handle(
             result: routed!(playback_state()),
         },
         ApiRequest::RemoveFromQueue { .. } => ApiResponse::QueueRemoved {
+            result: Err(ApiError::Network(
+                "This queue can't be edited here. Refresh the queue and try again.".into(),
+            )),
+        },
+        ApiRequest::MoveInQueue { .. } => ApiResponse::QueueMoved {
             result: Err(ApiError::Network(
                 "This queue can't be edited here. Refresh the queue and try again.".into(),
             )),

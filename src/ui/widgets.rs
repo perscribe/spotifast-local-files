@@ -2174,16 +2174,16 @@ fn track_row_contents(
             _ => None,
         };
         // Keep the source index for moves within an editable playlist, or
-        // within the manually queued section while it can be rewritten.
+        // within the manually queued section. A queued row is marked even
+        // where the queue cannot be rewritten, so dropping it back on the
+        // queue never adds a copy of it.
         let from = (items.len() == 1)
             .then(|| match row.context {
                 RowContext::Context {
                     editable_playlist: Some((id, _)),
                     ..
                 } => Some((id.clone(), row.index as u32)),
-                RowContext::Queue
-                    if row.index < app.queued_rows_len() && app.queue_locally_reorderable() =>
-                {
+                RowContext::Queue if row.index < app.queued_rows_len() => {
                     Some(("queue".to_string(), row.index as u32))
                 }
                 _ => None,

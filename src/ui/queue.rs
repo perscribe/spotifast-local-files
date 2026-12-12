@@ -370,7 +370,16 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     // remote queue, so without local playback active every drop just
     // appends, same as the "Add to queue" menu item.
     let reorderable = app.queue_locally_reorderable();
-    if !reorderable && let Some(track) = queue_drop(ui, ui.clip_rect()) {
+    // A row dragged out of Playing next is already queued: dropping it on
+    // the panel moves it where the queue can be rewritten, and otherwise
+    // does nothing, never adding a second copy.
+    let held_queued_row = egui::DragAndDrop::payload::<DragTrack>(ui.ctx())
+        .is_some_and(|track| matches!(&track.from, Some((origin, _)) if origin == "queue"));
+    let movable = reorderable || (held_queued_row && app.queued_rows_movable());
+    if !reorderable
+        && !held_queued_row
+        && let Some(track) = queue_drop(ui, ui.clip_rect())
+    {
         app.actions.push(Action::QueueMany {
             songs: track
                 .items
@@ -512,7 +521,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
             });
         });
         ui.add_space(4.0);
-        if reorderable && egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx()) {
+        if movable && egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx()) {
             widgets::scroll_during_drag(ui);
         }
         let gap = ui.spacing().item_spacing.y;
@@ -529,7 +538,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                 list_top + queued_len as f32 * (row_height + gap) + SECTION_GAP,
             ),
         );
-        let move_slot = reorderable
+        let move_slot = movable
             .then(|| {
                 egui::DragAndDrop::payload::<DragTrack>(ui.ctx())?;
                 if !ui.rect_contains_pointer(section_rect) {

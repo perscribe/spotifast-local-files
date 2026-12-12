@@ -190,8 +190,12 @@ counts once, and the notification reports only the rows actually added.
     them. So dropping a song, dragged from elsewhere, at a position in
     *Playing next* inserts it there, and dragging a row already in
     *Playing next* elsewhere in the same section moves it, only while this
-    computer is the active player. Otherwise every drop still just adds to
-    the end, exactly like **Add to queue**. *Next up* is never a drop
+    computer is the active player. A row of *Playing next* also moves
+    within it while Spotifast runs a mixed queue (one holding local files)
+    on your Soloist, since that queue is Spotifast's own. Otherwise every
+    drop from elsewhere still just adds to the end, exactly like **Add to
+    queue**, and a *Playing next* row dropped back on the queue changes
+    nothing: it is already queued, so it never gains a copy. *Next up* is never a drop
     target: it plays from the current context, not from a list Spotifast
     can rewrite. While *Playing next* is empty, drop the song on the player
     bar's Queue button instead.

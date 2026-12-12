@@ -392,6 +392,7 @@ impl Controller {
             ApiRequest::Remote { device_id, .. }
             | ApiRequest::QueueJump { device_id, .. }
             | ApiRequest::RemoveFromQueue { device_id, .. }
+            | ApiRequest::MoveInQueue { device_id, .. }
             | ApiRequest::AddToQueue { device_id, .. }
             | ApiRequest::AddManyToQueue { device_id, .. } => device_id.as_ref(),
             _ => None,
@@ -466,6 +467,10 @@ impl Controller {
             ApiRequest::RemoveFromQueue { rows, .. } => {
                 let result = session.remove(rows).await.map_err(failure);
                 Some(ApiResponse::QueueRemoved { result })
+            }
+            ApiRequest::MoveInQueue { from, to, uri, .. } => {
+                let result = session.move_queued(*from, *to, uri).await.map_err(failure);
+                Some(ApiResponse::QueueMoved { result })
             }
             ApiRequest::AddToQueue {
                 uri, item, label, ..
@@ -1012,6 +1017,23 @@ impl Playing {
         for index in indexes.into_iter().rev() {
             self.queue.remove(index);
         }
+        self.sync_hold().await
+    }
+
+    /// Moves one queued song within Playing next. The row must still hold
+    /// the song the user dragged, or the queue changed under the drag.
+    async fn move_queued(&mut self, from: usize, to: usize, uri: &str) -> Result<()> {
+        let manual = self.queue.manual_len();
+        let holds = from < manual
+            && self
+                .queue
+                .upcoming()
+                .nth(from)
+                .is_some_and(|item| item.uri() == uri);
+        anyhow::ensure!(
+            holds && to <= manual && self.queue.move_manual(from, to),
+            "The queue changed. Refresh it and try again."
+        );
         self.sync_hold().await
     }
 
