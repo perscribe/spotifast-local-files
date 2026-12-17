@@ -16080,7 +16080,14 @@ impl App {
                     self.note_queue_start(None);
                 }
                 match self.target() {
-                    Target::Local => self.backend.player(PlayerCommand::Previous),
+                    Target::Local => {
+                        self.backend.player(PlayerCommand::Previous);
+                        if !self.manual_queue.is_empty() {
+                            // librespot puts the song it leaves ahead of the
+                            // queued ones, which always play first.
+                            self.resync_local_queue();
+                        }
+                    }
                     Target::Remote(device_id) => self.remote(RemoteAction::Previous, device_id),
                 }
             }
@@ -24959,6 +24966,25 @@ mod tests {
         assert_eq!(app.current_track_uri().as_deref(), Some(x));
         assert_eq!(queue_uris(&app).1, [y, c]);
         assert!(app.resume_queue.is_empty());
+    }
+
+    /// librespot puts the song Previous leaves ahead of the queued ones.
+    #[test]
+    fn previous_keeps_queued_songs_first_in_line() {
+        let ctx = egui::Context::default();
+        let x = "spotify:track:x";
+        let mut app = playing_here("spotify:track:b", &[x]);
+        app.manual_queue = vec![x.into()];
+        app.backend.take_player_commands();
+        app.apply(Action::Previous, &ctx);
+        assert_eq!(
+            app.backend.take_player_commands(),
+            [
+                PlayerCommand::Previous,
+                PlayerCommand::ClearQueue,
+                PlayerCommand::AddToQueue(x.into()),
+            ]
+        );
     }
 
     /// Next moves the queue head to the playing row immediately.
