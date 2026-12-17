@@ -2669,6 +2669,9 @@ impl App {
     /// on the reported state. Mismatches count once the command is answered.
     fn reconcile_remote_track_intent(&mut self, poll: u64, reported: Option<&str>) {
         let unanswered = self.start_unanswered();
+        let arrived = self.intent_track.as_ref().is_some_and(|intent| {
+            reported.is_some_and(|reported| self.same_recording(reported, &intent.uri))
+        });
         let mut settled = false;
         let mut recheck = false;
         if let Some(intent) = &mut self.intent_track
@@ -2678,7 +2681,7 @@ impl App {
             } = &mut intent.confirmation
             && poll > *after_poll
         {
-            if reported == Some(intent.uri.as_str()) || *mismatches > 0 {
+            if arrived || *mismatches > 0 {
                 settled = true;
             } else {
                 *after_poll = poll;
@@ -5109,6 +5112,24 @@ impl App {
             self.resumed = resumed;
             return;
         }
+        let item = self.remote.as_ref().filter(|_| !now.local);
+        if let Some(PlayableItem::Track(track)) = item.and_then(|remote| remote.state.item.clone())
+        {
+            self.remember_track_recording(&track);
+            let next = self.queue.get().and_then(|queue| {
+                let row = self.queued_rows_len();
+                queue.queue.get(row).map(PlayableItem::uri)
+            });
+            if next != Some(&now.uri)
+                && track.uri == now.uri
+                && self
+                    .manual_queue
+                    .first()
+                    .is_some_and(|queued| self.same_recording(queued, &now.uri))
+            {
+                self.relink_queued_song(0, PlayableItem::Track(track));
+            }
+        }
         let same_uri = self.last_now_playing_uri.as_deref() == Some(now.uri.as_str());
         if !same_uri {
             self.jump_taken.take_if(|taken| taken.chosen == now.uri);
@@ -5123,7 +5144,10 @@ impl App {
                 && self.intent_held(intent)
         });
         if !now.local
-            && awaited.map_or_else(|| self.start_unanswered(), |intent| intent.uri != now.uri)
+            && awaited.map_or_else(
+                || self.start_unanswered(),
+                |intent| !self.same_recording(&intent.uri, &now.uri),
+            )
         {
             // From before the newest choice. Taken for a start of its own, it
             // would take a queued copy of that song out of line.
@@ -5166,7 +5190,9 @@ impl App {
                 // must not speak for the song that follows it.
                 start.at.elapsed() < QUEUE_START_HOLD
                     && start.target == self.target()
-                    && start.uri.is_none_or(|uri| uri == now.uri)
+                    && start
+                        .uri
+                        .is_none_or(|uri| self.same_recording(&uri, &now.uri))
             });
         let repeating = same_uri && new_occurrence && now.repeat == RepeatMode::Track;
         let mut restored = false;
@@ -9277,7 +9303,7 @@ impl App {
             && fetched
                 .currently_playing
                 .as_ref()
-                .is_none_or(|item| item.uri() != intent.uri)
+                .is_none_or(|item| !self.same_recording(item.uri(), &intent.uri))
         {
             return true;
         }
@@ -10115,6 +10141,7 @@ impl App {
                     return;
                 }
                 if let Ok(fetched) = &mut result {
+                    self.follow_relinked_rows(fetched);
                     self.drop_queue_padding(fetched);
                 }
                 // Partial reads and read failures must preserve optimistic
@@ -15532,6 +15559,67 @@ impl App {
     /// Lines the queued songs up with an accepted answer. An addition it does
     /// not know yet keeps its row. Any other song missing from the answer has
     /// started, or was taken out elsewhere, and no longer waits here.
+    /// Whether two links play one recording. Spotify swaps a song for the
+    /// release it has in the listener's country.
+    fn same_recording(&self, one: &str, other: &str) -> bool {
+        one == other
+            || self
+                .track_recordings
+                .get(one)
+                .is_some_and(|key| self.track_recordings.get(other) == Some(key))
+    }
+
+    /// Gives the queued songs the links this answer names them by.
+    fn follow_relinked_rows(&mut self, fetched: &Queue) {
+        if self.manual_queue.is_empty() {
+            return;
+        }
+        for item in fetched.currently_playing.iter().chain(&fetched.queue) {
+            if let PlayableItem::Track(track) = item {
+                self.remember_track_recording(track);
+            }
+        }
+        // Each row stands for one queued song, first those named the same.
+        let mut taken = HashSet::new();
+        let mut missing = Vec::new();
+        for (at, queued) in self.manual_queue.iter().enumerate() {
+            let mut rows = fetched.queue.iter().enumerate();
+            match rows.find(|(row, item)| item.uri() == queued && !taken.contains(row)) {
+                Some((row, _)) => _ = taken.insert(row),
+                None => missing.push(at),
+            }
+        }
+        for at in missing {
+            let queued = &self.manual_queue[at];
+            let mut rows = fetched.queue.iter().enumerate();
+            let found = rows.find(|(row, item)| {
+                !taken.contains(row) && self.same_recording(queued, item.uri())
+            });
+            if let Some((row, item)) = found {
+                taken.insert(row);
+                self.relink_queued_song(at, item.clone());
+            }
+        }
+    }
+
+    fn relink_queued_song(&mut self, at: usize, item: PlayableItem) {
+        let queued = self.queued_rows_len();
+        let old = std::mem::replace(&mut self.manual_queue[at], item.uri().to_string());
+        if let Loadable::Loaded(queue) = &mut self.queue
+            && let Some(row) = queue.queue[..queued]
+                .iter_mut()
+                .find(|row| row.uri() == old)
+        {
+            *row = item.clone();
+        }
+        for addition in &mut self.pending_queue_adds {
+            if addition.manual_index == at {
+                addition.item = item.clone();
+            }
+        }
+        self.session_dirty = true;
+    }
+
     /// The songs queued here together with those another client queued among
     /// or ahead of them, and where each of ours is in that list now. The
     /// answer must be the list as it was `before` with our songs, once there,
@@ -25935,6 +26023,51 @@ mod tests {
         answer(&mut app, &[c, b]);
         assert_eq!(rows_shown(&app), [b, c, b]);
         assert_eq!(app.manual_queue, [b]);
+        app.backend.shutdown();
+    }
+
+    /// Spotify names a queued song by the release of the listener's country.
+    /// The row of the song as it was queued stayed next to it.
+    #[test]
+    fn a_relinked_song_is_the_one_that_was_queued() {
+        let (_ctx, mut app) = listening_on_soloist("relinked");
+        let (a, x, y, c) = (
+            "spotify:track:a",
+            "spotify:track:x",
+            "spotify:track:here",
+            "spotify:track:c",
+        );
+        let mut here = crate::mixed_playback::item_from_uri(y);
+        let PlayableItem::Track(track) = &mut here else {
+            unreachable!();
+        };
+        track.linked_from = Some(crate::api::models::LinkedTrack {
+            uri: x.into(),
+            ..Default::default()
+        });
+        app.last_now_playing_uri = Some(a.into());
+        app.queue = loaded_queue(a, &[c]);
+        app.queue_one(x.into(), "x".into(), false);
+        app.pending_queue_batches.clear();
+        let mut fetched = loaded_queue(a, &[c]).get().unwrap().clone();
+        fetched.queue.insert(0, here.clone());
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(fetched),
+        });
+        assert_eq!(rows_shown(&app), [y, c]);
+        assert_eq!(app.manual_queue, [y]);
+
+        // The same when it starts before any list named it.
+        app.manual_queue = vec![x.into()];
+        app.queue = loaded_queue(a, &[x, c]);
+        let mut remote = soloist_snapshot(Some(y), false);
+        remote.state.item = Some(here);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.on_now_playing_changed();
+        assert!(app.manual_queue.is_empty());
+        assert_eq!(rows_shown(&app), [c]);
         app.backend.shutdown();
     }
 
