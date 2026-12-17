@@ -128,6 +128,8 @@ const QUEUE_RECHECK: Duration = Duration::from_millis(700);
 /// The same while additions wait for Spotify, which may be holding them back
 /// because it was asked too much already.
 const QUEUE_WRITE_RECHECK: Duration = Duration::from_millis(2500);
+/// For how long an addition on its way keeps answers from changing the rows.
+const QUEUE_WRITE_HOLD: Duration = Duration::from_secs(3);
 /// The longest a skip waits for the queued song it leads to. Spotify can
 /// hold an addition back for minutes, and the press must still do something.
 const SKIP_HOLD: Duration = Duration::from_secs(2);
@@ -10154,10 +10156,15 @@ impl App {
                 }
                 // Partial reads and read failures must preserve optimistic
                 // additions while Spotify is still accepting their writes.
-                let writing_queue = self
-                    .pending_queue_batches
-                    .values()
-                    .any(|target| *target == self.target());
+                // It can take minutes over them, and the list moves on
+                // meanwhile: the additions then wait on top of each answer.
+                let target = self.target();
+                let writing_queue = self.pending_queue_adds.iter().any(|addition| {
+                    addition.at.elapsed() < QUEUE_WRITE_HOLD
+                        && addition.write.is_some_and(|(write, _)| {
+                            self.pending_queue_batches.get(&write) == Some(&target)
+                        })
+                });
                 if writing_queue
                     || result
                         .as_ref()
@@ -26123,6 +26130,35 @@ mod tests {
             result: Ok(()),
         });
         assert_eq!(app.selected_device.as_deref(), Some("own"));
+        app.backend.shutdown();
+    }
+
+    /// While Spotify held an addition back, no answer changed the list: for
+    /// minutes it showed the playlist played before.
+    #[test]
+    fn the_list_moves_on_while_an_addition_waits_for_minutes() {
+        let (_ctx, mut app) = listening_on_soloist("list-moves-on");
+        let (a, x, c, b, d) = (
+            "spotify:track:a",
+            "spotify:track:x",
+            "spotify:track:c",
+            "spotify:track:b",
+            "spotify:track:d",
+        );
+        app.selected_device = Some("own".into());
+        app.queue = loaded_queue(a, &[c]);
+        app.queue_one(x.into(), "x".into(), false);
+        let answer = |app: &mut App, rows: &[&str]| {
+            app.handle_api(ApiResponse::Queue {
+                seq: app.queue_seq,
+                result: Ok(loaded_queue(b, rows).get().unwrap().clone()),
+            });
+        };
+        answer(&mut app, &[d]);
+        assert_eq!(rows_shown(&app), [x, c], "it may land any moment");
+        app.pending_queue_adds[0].at -= QUEUE_WRITE_HOLD;
+        answer(&mut app, &[d]);
+        assert_eq!(rows_shown(&app), [x, d]);
         app.backend.shutdown();
     }
 
