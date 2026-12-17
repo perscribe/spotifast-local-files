@@ -1349,6 +1349,9 @@ pub struct Backend {
     queued_tracks: std::sync::Mutex<Vec<String>>,
     #[cfg(test)]
     player_commands: std::sync::Mutex<Vec<PlayerCommand>>,
+    /// Every request, in order, once a test asked for them.
+    #[cfg(test)]
+    sent_requests: std::sync::Mutex<Option<Vec<ApiRequest>>>,
     #[cfg(test)]
     album_type_requests: std::sync::Mutex<Vec<Vec<String>>>,
     #[cfg(test)]
@@ -1456,6 +1459,8 @@ impl Backend {
             queued_tracks: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             player_commands: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            sent_requests: std::sync::Mutex::new(None),
             #[cfg(test)]
             album_type_requests: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1570,6 +1575,11 @@ impl Backend {
     }
 
     pub fn api(&self, request: ApiRequest) {
+        #[cfg(test)]
+        if let Some(sent) = self.sent_requests.lock().unwrap().as_mut() {
+            sent.push(request.clone());
+            return;
+        }
         #[cfg(test)]
         if matches!(
             request,
@@ -1815,6 +1825,14 @@ impl Backend {
     #[cfg(test)]
     pub(crate) fn take_player_commands(&self) -> Vec<PlayerCommand> {
         std::mem::take(&mut *self.player_commands.lock().unwrap())
+    }
+
+    /// Every request since the last call, in order. The first call starts
+    /// the record, which then takes the requests instead of sending them.
+    #[cfg(test)]
+    pub(crate) fn take_sent_requests(&self) -> Vec<ApiRequest> {
+        let mut sent = self.sent_requests.lock().unwrap();
+        sent.replace(Vec::new()).unwrap_or_default()
     }
 
     pub fn player(&self, command: PlayerCommand) {

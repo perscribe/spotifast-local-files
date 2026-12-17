@@ -144,7 +144,8 @@ not consume a queue row or restore an older queue saved on this computer.
    device cannot have a song taken out of its queue, so it steps down to the
    row with one skip per row. In the local files mod, Soloist run by
    Spotifast jumps straight to the chosen row where its playback session
-   allows (see the mod guide).
+   allows (see the mod guide). A skip to or past a song that is still on its
+   way to Soloist waits for it, so the song is not missed and played late.
 
 6. **Starting a playlist or album keeps your songs.** The rows underneath
    change to the new collection; your songs stay under **Playing next**
