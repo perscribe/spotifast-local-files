@@ -228,9 +228,19 @@ struct AssumedContext {
 /// ignored and a second one settles on what Spotify actually reports.
 struct TrackIntent {
     uri: String,
+    /// The songs shown before it that the player may still name late.
+    passed: Vec<String>,
     position_ms: u32,
     at: Instant,
     confirmation: TrackConfirmation,
+}
+
+/// A start or skip whose queue rows already left the list.
+struct QueueStart {
+    target: Target,
+    at: Instant,
+    /// The song it leads to, when known.
+    uri: Option<String>,
 }
 
 /// The row a song was started from, so a list holding that song more than
@@ -1014,7 +1024,7 @@ pub struct App {
     last_now_playing_sequence: u64,
     /// A requested start whose effect on the manual queue is already applied.
     /// Context loads keep it; explicit skips consume their rows immediately.
-    queue_start_pending: Option<(Target, Instant)>,
+    queue_start_pending: Option<QueueStart>,
     pub playlist_busy: bool,
     pub quit_requested: bool,
     /// Wheel step, Linux touchpad scale and glide, and the axis a gesture
@@ -2502,8 +2512,21 @@ impl App {
                 mismatches: 0,
             },
         };
+        let mut passed: Vec<String> = self
+            .intent_track
+            .take()
+            .filter(|intent| self.intent_held(intent))
+            .map(|intent| {
+                let mut passed = intent.passed;
+                passed.push(intent.uri);
+                passed
+            })
+            .unwrap_or_default();
+        passed.extend(self.now_playing().map(|now| now.uri));
+        passed.retain(|passed| *passed != uri);
         self.intent_track = Some(TrackIntent {
             uri,
+            passed,
             position_ms,
             at: Instant::now(),
             confirmation,
@@ -2524,9 +2547,20 @@ impl App {
                 && self.local.loading_uri.as_deref() == Some(intent.uri.as_str()))
     }
 
+    /// Whether `uri` is a song the listener has moved on from, named late: it
+    /// finished loading after the newer choice was made.
+    fn reported_late(&self, uri: &str) -> bool {
+        self.intent_track.as_ref().is_some_and(|intent| {
+            self.intent_held(intent) && intent.passed.iter().any(|passed| passed == uri)
+        })
+    }
+
     /// The local engine is the playback authority. A real track change wins
     /// even when the queue's optimistic guess named a different track.
     fn reconcile_local_track_intent(&mut self, track_changed: bool, reported: Option<&str>) {
+        if reported.is_some_and(|uri| self.reported_late(uri)) {
+            return;
+        }
         let settled = self.intent_track.as_ref().is_some_and(|intent| {
             matches!(intent.confirmation, TrackConfirmation::Local)
                 && (track_changed || reported == Some(intent.uri.as_str()))
@@ -4950,11 +4984,20 @@ impl App {
         }
         // A new track is a new resume point.
         self.session_dirty = true;
-        let queue_already_updated = self.queue_start_pending.take().is_some_and(|(target, at)| {
-            // A start that changed no song, such as the same one again,
-            // must not speak for the song that follows it.
-            at.elapsed() < QUEUE_START_HOLD && target == self.target()
-        });
+        let late = self.reported_late(&now.uri);
+        let start = if late {
+            None
+        } else {
+            self.queue_start_pending.take()
+        };
+        let queue_already_updated = late
+            || start.is_some_and(|start| {
+                // A start that changed no song, such as the same one again,
+                // must not speak for the song that follows it.
+                start.at.elapsed() < QUEUE_START_HOLD
+                    && start.target == self.target()
+                    && start.uri.is_none_or(|uri| uri == now.uri)
+            });
         let repeating = same_uri && new_occurrence && now.repeat == RepeatMode::Track;
         // Restore the saved queue only when the remembered track resumes.
         if !self.resume_queue.is_empty() && (!self.mixed_resume || now.local) {
@@ -8289,7 +8332,7 @@ impl App {
             }
         }
         self.expect_track(uri.clone(), 0);
-        self.queue_start_pending = Some((self.target(), Instant::now()));
+        self.note_queue_start(Some(uri.clone()));
         self.set_play_pending(vec![uri.clone()]);
         self.optimistic_playing = Some((true, Instant::now()));
         match self.target() {
@@ -8781,8 +8824,17 @@ impl App {
             self.track_cache.entry(id.to_owned()).or_insert(track);
         }
         self.consume_manual_queue_head(&uri);
-        self.queue_start_pending = Some((self.target(), Instant::now()));
+        self.note_queue_start(Some(uri.clone()));
         self.expect_track(uri, 0);
+    }
+
+    /// Notes that the list on show already stands after this start.
+    fn note_queue_start(&mut self, uri: Option<String>) {
+        self.queue_start_pending = Some(QueueStart {
+            target: self.target(),
+            at: Instant::now(),
+            uri,
+        });
     }
 
     /// Consume one queued occurrence, retaining any later copy of this song.
@@ -12484,7 +12536,7 @@ impl App {
             shuffle: shuffle.then_some(true),
             at: Instant::now(),
         });
-        self.queue_start_pending = Some((self.target(), Instant::now()));
+        self.note_queue_start(self.intent_track.as_ref().map(|intent| intent.uri.clone()));
         self.requeue_due = self.targets_own_soloist();
         for addition in &mut self.pending_queue_adds {
             // Counted in the queue that now ends.
@@ -13435,7 +13487,11 @@ impl App {
             if !self.local.is_active() {
                 // Connect transfers the active device's full playback state.
                 // A Web API snapshot may be stale and cannot recreate its queue.
-                self.queue_start_pending = Some((Target::Local, Instant::now()));
+                self.queue_start_pending = Some(QueueStart {
+                    target: Target::Local,
+                    at: Instant::now(),
+                    uri: None,
+                });
                 self.resume_load = None;
                 self.local_transfer_sequence = Some(self.local.track_sequence);
                 self.local_list = None;
@@ -15786,10 +15842,13 @@ impl App {
                 // the row marker stuck on the skipped-to song.
                 self.intent_track = None;
                 // Further into the song Previous only restarts it.
-                self.queue_start_pending = self
+                self.queue_start_pending = None;
+                if self
                     .now_playing()
                     .is_some_and(|now| now.position_ms <= RESTART_BEFORE_PREVIOUS)
-                    .then(|| (self.target(), Instant::now()));
+                {
+                    self.note_queue_start(None);
+                }
                 match self.target() {
                     Target::Local => self.backend.player(PlayerCommand::Previous),
                     Target::Remote(device_id) => self.remote(RemoteAction::Previous, device_id),
@@ -24476,6 +24535,38 @@ mod tests {
         assert!(app.queue_recheck_at.is_some(), "and it is asked for again");
     }
 
+    /// Next pressed while a song loads: that song is still heard of once, and
+    /// brought the skipped row back.
+    #[test]
+    fn a_song_that_finishes_loading_late_does_not_undo_next() {
+        let ctx = egui::Context::default();
+        let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+        let mut app = playing_here("spotify:track:before", &[]);
+        app.expect_track(a.into(), 0);
+        app.queue = loaded_queue(a, &[b, c]);
+        app.apply(Action::Next, &ctx);
+        heard(&mut app, a);
+        assert_eq!(app.current_track_uri().as_deref(), Some(b));
+        assert_eq!(queue_uris(&app).1, [c]);
+        heard(&mut app, b);
+        assert_eq!(app.current_track_uri().as_deref(), Some(b));
+        assert_eq!(queue_uris(&app).1, [c]);
+    }
+
+    /// A queued song ended just as Next was pressed, so Next took the song
+    /// after it. That one stayed in line although it was playing.
+    #[test]
+    fn a_skip_speaks_only_for_the_song_it_named() {
+        let ctx = egui::Context::default();
+        let (x, y, z) = ("spotify:track:x", "spotify:track:y", "spotify:track:z");
+        let mut app = playing_here("spotify:track:a", &[x, y, z]);
+        app.manual_queue = [x, y, z].map(String::from).to_vec();
+        app.apply(Action::Next, &ctx);
+        heard(&mut app, y);
+        assert_eq!(app.manual_queue, [z]);
+        assert_eq!(queue_uris(&app).1, [z]);
+    }
+
     /// Next moves the queue head to the playing row immediately.
     #[test]
     fn next_pops_the_queue_head_into_now_playing() {
@@ -29606,7 +29697,7 @@ mod tests {
     #[test]
     fn a_failed_play_does_not_keep_a_queued_song_in_line() {
         let (_ctx, mut app) = mixed_session_reopened("failed-play");
-        app.queue_start_pending = Some((app.target(), Instant::now()));
+        app.note_queue_start(None);
         app.handle_api(ApiResponse::Remote {
             action: RemoteAction::Play,
             result: Err(crate::api::ApiError::Network("no folder".into())),
@@ -29815,10 +29906,11 @@ mod tests {
         app.resume_queue.clear();
         app.manual_queue = vec!["spotify:track:x".into(), "spotify:track:y".into()];
         app.last_now_playing_uri = Some("spotify:track:song".into());
-        app.queue_start_pending = Some((
-            app.target(),
-            Instant::now() - QUEUE_START_HOLD - Duration::from_secs(1),
-        ));
+        app.queue_start_pending = Some(QueueStart {
+            target: app.target(),
+            at: Instant::now() - QUEUE_START_HOLD - Duration::from_secs(1),
+            uri: None,
+        });
         let mut next = soloist_snapshot(Some("spotify:track:x"), false);
         next.state.is_playing = true;
         app.remote = Some(next);
