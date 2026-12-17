@@ -125,6 +125,9 @@ const REMOTE_RECHECK: Duration = Duration::from_millis(1200);
 const REMOTE_PUSH_SPACING: Duration = Duration::from_secs(1);
 /// Delay before checking the queue after a local change.
 const QUEUE_RECHECK: Duration = Duration::from_millis(700);
+/// The longest a skip waits for the queued song it leads to. Spotify can
+/// hold an addition back for minutes, and the press must still do something.
+const SKIP_HOLD: Duration = Duration::from_secs(2);
 /// The most songs Add to queue takes from one playlist.
 const PLAYLIST_QUEUE_LIMIT: usize = 100;
 /// The queue read after Shuffle queue: a mixed queue has its new order at
@@ -406,6 +409,7 @@ struct JumpTaken {
     next: Vec<PlayableItem>,
 }
 
+#[derive(Clone)]
 struct PendingQueueAdd {
     item: PlayableItem,
     at: Instant,
@@ -413,6 +417,32 @@ struct PendingQueueAdd {
     manual_index: usize,
     /// Remote write and position within it, until Spotify accepts this copy.
     write: Option<(u64, usize)>,
+}
+
+/// A command for our Soloist that waits for the additions ahead of it.
+struct HeldCommand {
+    at: Instant,
+    request: ApiRequest,
+    /// The addition a Next took off the list before the player had it.
+    taken: Option<PendingQueueAdd>,
+}
+
+impl HeldCommand {
+    fn skips(&self) -> bool {
+        match &self.request {
+            ApiRequest::Remote { action, .. } => changes_song(*action),
+            request => matches!(request, ApiRequest::QueueJump { .. }),
+        }
+    }
+
+    fn device(&self) -> Option<&String> {
+        match &self.request {
+            ApiRequest::Remote { device_id, .. }
+            | ApiRequest::QueueJump { device_id, .. }
+            | ApiRequest::AddManyToQueue { device_id, .. } => device_id.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// Song links pasted into a playlist, in clipboard order, while some of
@@ -1132,7 +1162,7 @@ pub struct App {
     jump_taken: Option<JumpTaken>,
     /// Skips to or past a queued song Spotify has yet to accept. Sent first,
     /// they would miss it, and it would join the queue after its turn.
-    skips_after_adds: Vec<ApiRequest>,
+    skips_after_adds: Vec<HeldCommand>,
     album_queue_serial: u64,
     /// The latest `play-search` command. Its answer plays only while this
     /// still names it: a newer search or anything the user started since
@@ -5560,6 +5590,10 @@ impl App {
                 }
             }
             self.send_skips_after_adds();
+            if let Some(held) = self.skips_after_adds.iter().find(|held| held.skips()) {
+                let left = SKIP_HOLD.saturating_sub(held.at.elapsed());
+                ctx.request_repaint_after(left.max(Duration::from_millis(50)));
+            }
             if let Some(due) = self.queue_recheck_at {
                 if Instant::now() >= due {
                     self.queue_recheck_at = None;
@@ -8553,7 +8587,7 @@ impl App {
                     device_id,
                 };
                 if waits || !self.skips_after_adds.is_empty() {
-                    self.skips_after_adds.push(request);
+                    self.hold_command(request, None);
                 } else {
                     self.backend.api(request);
                 }
@@ -11872,6 +11906,10 @@ impl App {
             } => {
                 let target = self.pending_queue_batches.remove(&request);
                 // Answered, whichever device is chosen by now.
+                for held in &mut self.skips_after_adds {
+                    held.taken
+                        .take_if(|taken| taken.write.is_some_and(|(write, _)| write == request));
+                }
                 if result.is_err() {
                     self.remove_failed_queue_adds(request, added);
                 }
@@ -12447,9 +12485,33 @@ impl App {
         };
         if self.skips_after_adds.is_empty() {
             self.backend.api(request);
-        } else {
-            self.skips_after_adds.push(request);
+            return;
         }
+        match action {
+            RemoteAction::Next | RemoteAction::Previous => self.hold_command(request, None),
+            RemoteAction::Pause => {
+                // At once, and again behind the skips, which start a song.
+                self.backend.api(request.clone());
+                self.hold_command(request, None);
+            }
+            _ => {
+                if action == RemoteAction::Play {
+                    self.skips_after_adds.retain(|held| {
+                        let pause = RemoteAction::Pause;
+                        !matches!(&held.request, ApiRequest::Remote { action, .. } if *action == pause)
+                    });
+                }
+                self.backend.api(request);
+            }
+        }
+    }
+
+    fn hold_command(&mut self, request: ApiRequest, taken: Option<PendingQueueAdd>) {
+        self.skips_after_adds.push(HeldCommand {
+            at: Instant::now(),
+            request,
+            taken,
+        });
     }
 
     /// Whether a choice of song still waits for its answer. One never
@@ -12495,8 +12557,12 @@ impl App {
     }
 
     fn send_waiting(&mut self, request: ApiRequest) {
-        if let ApiRequest::AddManyToQueue { request, .. } = &request {
-            self.pending_queue_batches.insert(*request, self.target());
+        if let ApiRequest::AddManyToQueue {
+            request, device_id, ..
+        } = &request
+        {
+            let target = Target::Remote(device_id.clone());
+            self.pending_queue_batches.insert(*request, target);
         }
         self.backend.api(request);
     }
@@ -12512,20 +12578,21 @@ impl App {
             return false;
         };
         let mut found = false;
-        self.skips_after_adds.retain_mut(|waiting| match waiting {
-            ApiRequest::AddManyToQueue {
-                request,
-                uris,
-                items,
-                ..
-            } if *request == write && at < uris.len() => {
-                found = true;
-                uris.remove(at);
-                items.remove(at);
-                !uris.is_empty()
-            }
-            _ => true,
-        });
+        self.skips_after_adds
+            .retain_mut(|held| match &mut held.request {
+                ApiRequest::AddManyToQueue {
+                    request,
+                    uris,
+                    items,
+                    ..
+                } if *request == write && at < uris.len() => {
+                    found = true;
+                    uris.remove(at);
+                    items.remove(at);
+                    !uris.is_empty()
+                }
+                _ => true,
+            });
         if found {
             for addition in &mut self.pending_queue_adds {
                 if let Some((request, index)) = &mut addition.write
@@ -12539,24 +12606,39 @@ impl App {
         found
     }
 
+    /// Sends the commands held back for an addition, in order, up to the first
+    /// skip whose song is still on its way and that has not waited too long.
     fn send_skips_after_adds(&mut self) {
-        if !self.pending_queue_batches.is_empty() || self.skips_after_adds.is_empty() {
-            return;
-        }
-        let mut waiting = std::mem::take(&mut self.skips_after_adds).into_iter();
+        // The newest press that has waited long enough takes those before it.
+        let late = self
+            .skips_after_adds
+            .iter()
+            .rposition(|held| held.skips() && held.at.elapsed() >= SKIP_HOLD);
+        let mut waiting = std::mem::take(&mut self.skips_after_adds)
+            .into_iter()
+            .enumerate();
         let mut skipped = false;
-        while let Some(request) = waiting.next() {
-            let add = matches!(request, ApiRequest::AddManyToQueue { .. });
-            if !add && !self.pending_queue_batches.is_empty() {
-                // This one leads to a song added just now.
-                self.skips_after_adds = std::iter::once(request).chain(waiting).collect();
-                break;
+        let mut back = Vec::new();
+        while let Some((at, held)) = waiting.next() {
+            if held.skips() {
+                let target = Target::Remote(held.device().cloned());
+                let mut batches = self.pending_queue_batches.values();
+                if late.is_none_or(|late| at > late) && batches.any(|batch| *batch == target) {
+                    // This one leads to a song added just now.
+                    let rest = waiting.map(|(_, held)| held);
+                    self.skips_after_adds = std::iter::once(held).chain(rest).collect();
+                    break;
+                }
+                skipped = true;
             }
-            skipped |= !add;
-            self.send_waiting(request);
+            back.extend(held.taken);
+            self.send_waiting(held.request);
         }
         if !skipped {
             return;
+        }
+        if !back.is_empty() {
+            self.take_back_additions(back);
         }
         // The song shown meanwhile is only asked for now.
         self.starts_unanswered.fill(Instant::now());
@@ -12567,6 +12649,30 @@ impl App {
             }
         }
         self.poll_remote_soon();
+    }
+
+    /// Next went out before the player had the songs it was to lead to, so
+    /// it skips to another one. These are still to come: they go back on top.
+    fn take_back_additions(&mut self, additions: Vec<PendingQueueAdd>) {
+        if self.skips_after_adds.is_empty() {
+            self.intent_track = None;
+        }
+        self.queue_start_pending = None;
+        self.queue_started = None;
+        for addition in &mut self.pending_queue_adds {
+            addition.manual_index += additions.len();
+        }
+        for (at, mut addition) in additions.into_iter().enumerate() {
+            addition.manual_index = at;
+            self.manual_queue
+                .insert(at, addition.item.uri().to_string());
+            if let Loadable::Loaded(queue) = &mut self.queue {
+                queue.currently_playing = None;
+                queue.queue.insert(at, addition.item.clone());
+            }
+            self.pending_queue_adds.insert(at, addition);
+        }
+        self.session_dirty = true;
     }
 
     /// Remembers `uri` as the most recently played context, for the
@@ -12978,10 +13084,10 @@ impl App {
         if self.wait_for_liked_songs(&request, shuffle_first) {
             return;
         }
-        for request in std::mem::take(&mut self.skips_after_adds) {
+        for held in std::mem::take(&mut self.skips_after_adds) {
             // The skips lead nowhere now, but the queue outlives this start.
-            if matches!(request, ApiRequest::AddManyToQueue { .. }) {
-                self.send_waiting(request);
+            if matches!(held.request, ApiRequest::AddManyToQueue { .. }) {
+                self.send_waiting(held.request);
             }
         }
         self.resumed = false;
@@ -14986,7 +15092,7 @@ impl App {
             self.backend.api(add);
         } else {
             // Sent ahead of a skip still waiting, it would be skipped too.
-            self.skips_after_adds.push(add);
+            self.hold_command(add, None);
         }
     }
 
@@ -16546,13 +16652,21 @@ impl App {
                 // pop when there is no active playback target.
                 let target = self.target();
                 let waits = self.queue_add_on_its_way(1);
+                let taken = if self.targets_own_soloist() {
+                    let mut additions = self.pending_queue_adds.iter();
+                    additions
+                        .find(|addition| addition.manual_index == 0 && addition.write.is_some())
+                        .cloned()
+                } else {
+                    None
+                };
                 if !matches!(target, Target::Remote(None)) || self.remote_fresh().is_some() {
                     self.pop_queue_head();
                 }
                 match target {
-                    Target::Remote(device_id) if waits => {
+                    Target::Remote(device_id) if waits || !self.skips_after_adds.is_empty() => {
                         self.starts_unanswered.push(Instant::now());
-                        self.skips_after_adds.push(ApiRequest::Remote {
+                        let next = ApiRequest::Remote {
                             action: RemoteAction::Next,
                             device_id,
                             play: None,
@@ -16560,7 +16674,8 @@ impl App {
                             percent: 0,
                             flag: false,
                             repeat: String::new(),
-                        });
+                        };
+                        self.hold_command(next, taken);
                     }
                     Target::Local => self.backend.player(PlayerCommand::Next),
                     Target::Remote(device_id) => self.remote(RemoteAction::Next, device_id),
@@ -25580,6 +25695,51 @@ mod tests {
             ]
         ));
         assert!(app.skips_after_adds.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// Spotify can hold an addition back for minutes. Next waited as long,
+    /// and Pause behind it.
+    #[test]
+    fn a_skip_waits_two_seconds_at_most_and_pause_never() {
+        let (ctx, mut app) = listening_on_soloist("slow-addition");
+        let (a, x, c) = ("spotify:track:a", "spotify:track:x", "spotify:track:c");
+        app.selected_device = Some("own".into());
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[c]);
+        app.queue_one(x.into(), "x".into(), false);
+        app.backend.take_sent_requests();
+        let sent = |app: &App| -> Vec<RemoteAction> {
+            let requests = app.backend.take_sent_requests().into_iter();
+            let action = |request| match request {
+                ApiRequest::Remote { action, .. } => Some(action),
+                _ => None,
+            };
+            requests.filter_map(action).collect()
+        };
+        app.apply(Action::Next, &ctx);
+        app.send_skips_after_adds();
+        assert!(sent(&app).is_empty(), "the song is on its way");
+        app.remote(RemoteAction::Pause, Some("own".into()));
+        assert_eq!(sent(&app), [RemoteAction::Pause], "at once");
+
+        app.skips_after_adds[0].at -= SKIP_HOLD;
+        app.send_skips_after_adds();
+        // Next starts a song, so the pause follows once more.
+        assert_eq!(sent(&app), [RemoteAction::Next, RemoteAction::Pause]);
+        assert!(app.skips_after_adds.is_empty());
+        // The player skipped to another song, and this one is yet to come.
+        assert_eq!(app.manual_queue, [x]);
+        assert_eq!(rows_shown(&app), [x, c]);
+        let request = *app.pending_queue_batches.keys().next().unwrap();
+        app.handle_api(ApiResponse::QueueBatchAdded {
+            request,
+            added: 1,
+            result: Ok(()),
+        });
+        assert_eq!(app.manual_queue, [x]);
         app.backend.shutdown();
     }
 
