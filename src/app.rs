@@ -1085,6 +1085,9 @@ pub struct App {
     resume_load: Option<(String, u32)>,
     /// Manually queued songs restored with the remembered track.
     pub resume_queue: Vec<String>,
+    /// Play started the remembered song, so the saved queue belongs to what
+    /// comes of it, also when that is another song by now.
+    resumed: bool,
     /// How many songs at the end of `resume_queue` were queued since the app
     /// opened. Starting another song drops the saved ones, not these.
     queued_since_open: usize,
@@ -1788,6 +1791,7 @@ impl App {
             resume_position_ms: session.last_position_ms,
             resume_load: None,
             resume_queue: session.last_added_queue.clone(),
+            resumed: false,
             queued_since_open: 0,
             manual_queue: Vec::new(),
             pending_queue_adds: Vec::new(),
@@ -5057,6 +5061,7 @@ impl App {
             });
         let repeating = same_uri && new_occurrence && now.repeat == RepeatMode::Track;
         let mut restored = false;
+        let resumed = std::mem::take(&mut self.resumed);
         // Restore the saved queue only when the remembered track resumes.
         if !self.resume_queue.is_empty() && (!self.mixed_resume || now.local) {
             self.mixed_resume = false;
@@ -5068,7 +5073,7 @@ impl App {
             let soloist = (!now.local && self.targets_own_soloist())
                 .then(|| self.soloist_device_id.clone())
                 .flatten();
-            if self.resume_track.as_deref() != Some(now.uri.as_str()) {
+            if !resumed && self.resume_track.as_deref() != Some(now.uri.as_str()) {
                 let dropped: Vec<String> = queued.drain(..queued.len() - since_open).collect();
                 self.hide_queued_rows(&dropped);
             }
@@ -8416,6 +8421,9 @@ impl App {
         for gone in &consumed {
             if let Some(at) = self.manual_queue.iter().position(|queued| queued == gone) {
                 self.remove_manual_queue_row(at);
+            } else if self.manual_queue.is_empty() && self.resume_queue.first() == Some(gone) {
+                // Resumed a moment ago: the saved songs have yet to go out.
+                self.resume_queue.remove(0);
             }
         }
         self.expect_track(uri.clone(), 0);
@@ -8988,6 +8996,11 @@ impl App {
         if self.manual_queue.first().map(String::as_str) == Some(uri) {
             self.note_queued_song_started(uri);
             self.remove_manual_queue_row(0);
+        } else if self.manual_queue.is_empty()
+            && self.resume_queue.first().map(String::as_str) == Some(uri)
+        {
+            // Resumed a moment ago: the saved songs have yet to go out.
+            self.resume_queue.remove(0);
         }
     }
 
@@ -12667,6 +12680,7 @@ impl App {
             return;
         }
         self.skips_after_adds.clear();
+        self.resumed = false;
         self.queue_remembered = false;
         if request.context_uri != self.mixed_context {
             // Something else plays now; a later song alone is not from there.
@@ -13284,6 +13298,7 @@ impl App {
             .and(request.offset_uri.clone())
             .map(|uri| (uri, request.position_ms));
         self.play_request(request, false);
+        self.resumed = true;
         self.resume_load = expected;
     }
 
@@ -25262,6 +25277,36 @@ mod tests {
             app.reconcile_remote_track_intent(app.remote_poll_seq, Some(a));
         }
         assert_eq!(app.current_track_uri().as_deref(), Some(a), "it stayed");
+        app.backend.shutdown();
+    }
+
+    /// Next and Previous pressed around the first Play, or a song its playlist
+    /// no longer holds, made another song start. The saved queue was dropped.
+    #[test]
+    fn play_keeps_the_saved_queue_whatever_song_comes_of_it() {
+        let ctx = egui::Context::default();
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let mut app = reopened_with(&[x, y], &[x, y, c]);
+        app.apply(Action::TogglePlay, &ctx);
+        heard(&mut app, "spotify:track:other");
+        assert_eq!(app.manual_queue, [x, y]);
+
+        // A row clicked before Soloist reports the song leaves for good.
+        let (ctx, mut app) = mixed_session_reopened("resumed-click");
+        app.queue_remembered = false;
+        app.mixed_resume = false;
+        app.resume_queue = vec![x.into(), y.into()];
+        app.remote = Some(soloist_snapshot(Some("spotify:track:d"), false));
+        app.queue = loaded_queue("spotify:track:d", &[x, y, c]);
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Queue,
+                uri: x.into(),
+                index: 0,
+            },
+            &ctx,
+        );
+        assert_eq!(app.resume_queue, [y]);
         app.backend.shutdown();
     }
 
