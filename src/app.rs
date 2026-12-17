@@ -8627,6 +8627,14 @@ impl App {
         let item = queue.queue.remove(from);
         let uri = item.uri().to_string();
         queue.queue.insert(at, item);
+        if self.manual_queue.is_empty() && from < self.resume_queue.len() {
+            // Saved songs go to the player in the order they have then.
+            let moved = self.resume_queue.remove(from);
+            self.resume_queue
+                .insert(at.min(self.resume_queue.len()), moved);
+            self.session_dirty = true;
+            return;
+        }
         if from < self.manual_queue.len() {
             let moved = self.manual_queue.remove(from);
             let at = at.min(self.manual_queue.len());
@@ -8742,6 +8750,23 @@ impl App {
             .collect();
         rows.sort_unstable();
         rows.dedup();
+        if self.manual_queue.is_empty() {
+            // Saved songs that have yet to reach the player only wait here.
+            let saved = self.resume_queue.len();
+            while let Some((index, _)) = rows.first().filter(|(index, _)| *index < saved) {
+                let at = index + self.resume_queue.len() - saved;
+                self.resume_queue.remove(at);
+                if let Loadable::Loaded(queue) = &mut self.queue {
+                    queue.queue.remove(at);
+                }
+                self.session_dirty = true;
+                rows.remove(0);
+            }
+            if saved > 0 {
+                // The rows below follow once the player has them all.
+                return;
+            }
+        }
         if rows.is_empty() {
             return;
         }
@@ -8853,6 +8878,8 @@ impl App {
             self.session_dirty = true;
         }
         self.manual_queue.clear();
+        // Play may have yet to bring the saved ones back.
+        self.resume_queue.clear();
         self.pending_queue_adds.clear();
         if !cleared.is_empty() {
             self.queue_cleared = Some((cleared, Instant::now()));
@@ -8870,6 +8897,12 @@ impl App {
         let queued = self.queued_rows_len();
         if let Loadable::Loaded(queue) = &mut self.queue {
             queue.queue.drain(..queued);
+        }
+        self.resume_queue.clear();
+        if self.manual_queue.is_empty() {
+            // Saved songs that have yet to reach the player.
+            self.session_dirty = true;
+            return;
         }
         self.manual_queue.clear();
         self.pending_queue_adds.clear();
@@ -25856,6 +25889,58 @@ mod tests {
         app.on_now_playing_changed();
         assert_eq!(app.resume_queue, [x]);
         assert_eq!(rows_shown(&app), [x]);
+        app.backend.shutdown();
+    }
+
+    /// The saved songs had yet to reach a mixed queue that just started, so
+    /// clearing took out none and they came back.
+    #[test]
+    fn clearing_takes_saved_songs_still_on_their_way() {
+        let (ctx, mut app) = mixed_session_reopened("clear-saved");
+        app.queue_remembered = false;
+        app.mixed_playback = true;
+        let (x, c) = ("spotify:track:x", "spotify:track:c");
+        app.resume_queue = vec![x.into()];
+        app.queue = loaded_queue("spotify:track:d", &[x, c]);
+        app.backend.take_sent_requests();
+        app.apply(Action::ClearQueue, &ctx);
+        assert_eq!(rows_shown(&app), [c]);
+        assert!(app.resume_queue.is_empty());
+        let sent = app.backend.take_sent_requests();
+        let removes = |request: &ApiRequest| matches!(request, ApiRequest::RemoveFromQueue { .. });
+        assert!(!sent.iter().any(removes));
+        app.backend.shutdown();
+    }
+
+    /// Saved songs on their way to a mixed queue that just started cannot be
+    /// moved there yet, so the old order came back.
+    #[test]
+    fn moving_a_saved_song_on_its_way_keeps_its_place() {
+        let (_ctx, mut app) = mixed_session_reopened("move-saved");
+        app.queue_remembered = false;
+        app.mixed_playback = true;
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        app.resume_queue = vec![x.into(), y.into()];
+        app.queue = loaded_queue("spotify:track:d", &[x, y, c]);
+        app.move_in_mixed_queue(1, 0);
+        assert_eq!(app.resume_queue, [y, x]);
+        assert_eq!(rows_shown(&app), [y, x, c]);
+        app.backend.shutdown();
+    }
+
+    /// Taking out a saved song still on its way to a mixed queue was refused
+    /// by the player, and the song came back.
+    #[test]
+    fn removing_a_saved_song_on_its_way_takes_it_out() {
+        let (_ctx, mut app) = mixed_session_reopened("remove-saved");
+        app.queue_remembered = false;
+        app.mixed_playback = true;
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        app.resume_queue = vec![x.into(), y.into()];
+        app.queue = loaded_queue("spotify:track:d", &[x, y, c]);
+        app.remove_from_queue(vec![(0, x.into())]);
+        assert_eq!(app.resume_queue, [y]);
+        assert_eq!(rows_shown(&app), [y, c]);
         app.backend.shutdown();
     }
 
