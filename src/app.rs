@@ -5559,6 +5559,7 @@ impl App {
                     );
                 }
             }
+            self.send_skips_after_adds();
             if let Some(due) = self.queue_recheck_at {
                 if Instant::now() >= due {
                     self.queue_recheck_at = None;
@@ -11870,10 +11871,7 @@ impl App {
                 result,
             } => {
                 let target = self.pending_queue_batches.remove(&request);
-                self.send_skips_after_adds();
-                if target.as_ref() != Some(&self.target()) {
-                    return;
-                }
+                // Answered, whichever device is chosen by now.
                 if result.is_err() {
                     self.remove_failed_queue_adds(request, added);
                 }
@@ -11885,6 +11883,7 @@ impl App {
                         addition.at = addition.at.max(before_a_double_click());
                     }
                 }
+                self.send_skips_after_adds();
                 if let Err(error) = result {
                     self.toast_error(
                         // Translators: {error} is an error message.
@@ -11892,7 +11891,9 @@ impl App {
                             .replace("{error}", &error.to_string()),
                     );
                 }
-                self.refresh_queue(true);
+                if target.as_ref() == Some(&self.target()) {
+                    self.refresh_queue(true);
+                }
             }
         }
     }
@@ -12485,10 +12486,12 @@ impl App {
     /// our Soloist.
     fn queue_add_on_its_way(&self, rows: usize) -> bool {
         self.targets_own_soloist()
-            && self
-                .pending_queue_adds
-                .iter()
-                .any(|addition| addition.write.is_some() && addition.manual_index < rows)
+            && self.pending_queue_adds.iter().any(|addition| {
+                addition.manual_index < rows
+                    && addition
+                        .write
+                        .is_some_and(|(write, _)| self.pending_queue_batches.contains_key(&write))
+            })
     }
 
     fn send_waiting(&mut self, request: ApiRequest) {
@@ -25541,6 +25544,43 @@ mod tests {
                 PlayerCommand::AddToQueue(x.into()),
             ]
         );
+    }
+
+    /// A song was queued, another device chosen and the first one chosen
+    /// again. The answer in between was passed over, so the song stayed on
+    /// its way, and every Next and Pause from then on waited for it.
+    #[test]
+    fn an_addition_answered_on_another_device_holds_nothing_back() {
+        let (ctx, mut app) = listening_on_soloist("answered-elsewhere");
+        let (a, x, c) = ("spotify:track:a", "spotify:track:x", "spotify:track:c");
+        app.selected_device = Some("own".into());
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[c]);
+        app.queue_one(x.into(), "x".into(), false);
+        let request = *app.pending_queue_batches.keys().next().unwrap();
+        app.selected_device = Some("phone".into());
+        app.handle_api(ApiResponse::QueueBatchAdded {
+            request,
+            added: 1,
+            result: Ok(()),
+        });
+        app.selected_device = Some("own".into());
+        app.backend.take_sent_requests();
+        app.apply(Action::Next, &ctx);
+        assert!(matches!(
+            &app.backend.take_sent_requests()[..],
+            [
+                ApiRequest::Remote {
+                    action: RemoteAction::Next,
+                    ..
+                },
+                ..
+            ]
+        ));
+        assert!(app.skips_after_adds.is_empty());
+        app.backend.shutdown();
     }
 
     /// Next overtook the song just queued: Spotify skipped to another song,
