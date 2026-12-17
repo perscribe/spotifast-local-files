@@ -151,8 +151,10 @@ not consume a queue row or restore an older queue saved on this computer.
 
 7. **Clear only removes your songs.** The trash button sits beside the
    *Playing next* heading and empties that section; the playlist's rows
-   below stay. It only shows while this computer is the player, because
-   that is the only queue the app can actually clear.
+   below stay. It shows while this computer is the player, or while
+   Spotifast runs a mixed queue on your Soloist, because those are the
+   queues the app can actually clear. **Undo** in the message puts the
+   songs back, behind any you queued since.
 
 8. **Changes appear immediately.** Spotifast updates the queue before Spotify
    confirms the change. For local playback, it updates its own player directly.
@@ -173,6 +175,12 @@ not consume a queue row or restore an older queue saved on this computer.
    A song the playlist no longer holds, such as a recommendation that followed
    its end, plays on its own at its saved position, followed by your queued
    songs and, with Autoplay on, Spotify's recommendations for that song.
+
+   A mixed queue (one holding local files) starts again from its whole
+   playlist. Soloist opens holding only the short list it was last handed;
+   that list is never played on or shuffled. Each queued song comes back
+   once. Before the first **Play**, **Next**, **Shuffle queue** and a click
+   on a row use the rows on show, and **Play** starts with that order.
 
 10. **Old answers from Spotify are ignored.** Queue responses can be a few
     seconds late. Spotifast ignores stale responses and asks again. Your
@@ -222,3 +230,8 @@ counts once, and the notification reports only the rows actually added.
     while the song keeps playing. Shuffle turns on, the player deals its
     fresh order, and the queue is read again to show it. Songs you queued
     yourself stay first.
+
+    A mixed queue shuffles only the songs still ahead, so a song already
+    heard does not come back. The built-in player and an ordinary playlist
+    on Soloist are shuffled by Spotify's player, which deals the whole
+    playlist again.

@@ -1461,6 +1461,10 @@ pub enum Action {
     SetAudioDevice(Option<String>),
     /// Empty Next up of its queued songs, keeping the context's own.
     ClearQueue,
+    /// Undo [`Action::ClearQueue`]: queue these songs, link and title, again.
+    RestoreQueue {
+        songs: Vec<(String, String)>,
+    },
     /// Play what is playing again from where it is, its upcoming songs in a
     /// fresh random order. Spotify cannot reorder a live queue in place.
     ShuffleQueue,

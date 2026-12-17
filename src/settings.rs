@@ -2001,6 +2001,11 @@ pub struct SessionState {
     pub recent_contexts: Vec<String>,
     /// What was playing when the app closed, to resume from a cold start.
     pub last_context: Option<String>,
+    /// The playlist a mixed queue of Spotify songs and local files played.
+    /// Soloist opens again with only the short list it was last handed, so
+    /// this tells that list from the playlist itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_mixed_context: Option<String>,
     pub last_track: Option<String>,
     pub last_position_ms: u32,
     /// Manually queued songs to restore with the remembered track.

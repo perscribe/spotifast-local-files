@@ -81,10 +81,13 @@ impl<T> Queue<T> {
     }
 
     /// Move pending manual occurrences into a replacement context without
-    /// copying metadata or carrying the old context/history along.
+    /// copying metadata or carrying the old context/history along. A song of
+    /// the old context that Previous left waiting stays behind with it.
     pub fn into_manual(mut self) -> Vec<T> {
+        let order = std::mem::take(&mut self.order);
         self.manual
             .into_iter()
+            .filter(|index| !order.contains(index))
             .filter_map(|index| self.items[index].take())
             .collect()
     }
@@ -197,7 +200,35 @@ impl<T> Queue<T> {
             self.manual.push_front(self.current);
         }
         self.current = previous;
+        self.settle_line();
         true
+    }
+
+    /// Keeps every occurrence in one place. A context song that plays again
+    /// after Previous leaves the rows ahead, and one that waits in front is
+    /// not also dealt into them.
+    fn settle_line(&mut self) {
+        let ahead = self.cursor + 1;
+        if let Some(at) = self
+            .order
+            .iter()
+            .skip(ahead)
+            .position(|index| *index == self.current)
+        {
+            let playing = self.order.remove(ahead + at);
+            self.order.insert(self.cursor, playing);
+        }
+        let waiting = &self.order[ahead.min(self.order.len())..];
+        let current = self.current;
+        self.manual
+            .retain(|index| *index != current && !waiting.contains(index));
+    }
+
+    /// Deals the context's remaining rows again, and only those: songs heard
+    /// already do not come back, and songs queued by hand stay first.
+    pub fn deal_ahead(&mut self, deal: impl FnOnce(&mut [usize])) {
+        let ahead = (self.cursor + 1).min(self.order.len());
+        deal(&mut self.order[ahead..]);
     }
 
     /// The caller supplies a permutation, making shuffle deterministic in tests.
@@ -218,6 +249,7 @@ impl<T> Queue<T> {
         };
         self.order = order;
         self.cursor = cursor;
+        self.settle_line();
         true
     }
 
@@ -317,6 +349,172 @@ impl<T> Queue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The occurrences in line, queued by hand first.
+    fn line(queue: &Queue<usize>) -> Vec<usize> {
+        let context = queue.order.iter().skip(queue.cursor + 1);
+        queue.manual.iter().chain(context).copied().collect()
+    }
+
+    /// What must hold after anything a listener can do.
+    fn check(queue: &Queue<usize>, ran: &[String]) {
+        let mut seen = line(queue);
+        assert_eq!(queue.upcoming().count(), seen.len(), "{ran:?}");
+        assert!(!seen.contains(&queue.current), "plays and waits: {ran:?}");
+        let rows = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), rows, "a row is in line twice: {ran:?}");
+        let mut order = queue.order.clone();
+        order.sort_unstable();
+        order.dedup();
+        assert_eq!(order.len(), queue.order.len(), "{ran:?}");
+        for held in seen.iter().chain(&order).chain(&queue.history) {
+            assert!(queue.items[*held].is_some(), "a lost row: {ran:?}");
+        }
+        for free in &queue.free {
+            assert!(queue.items[*free].is_none(), "{ran:?}");
+        }
+    }
+
+    /// Thousands of listeners pressing everything in any order.
+    #[test]
+    fn no_row_is_ever_in_line_twice() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = move |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % limit.max(1) as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let songs = 1 + below(9);
+            let mut queue = Queue::new((0..songs).collect(), below(songs)).unwrap();
+            let mut ran = vec![format!("new {songs} at {}", queue.current)];
+            let mut added = 100;
+            for _ in 0..40 {
+                let waiting = queue.upcoming().count();
+                let manual = queue.manual_len();
+                let before = queue.manual.clone();
+                match below(13) {
+                    0 | 1 => {
+                        ran.push("next".into());
+                        queue.advance(false);
+                    }
+                    2 => {
+                        ran.push("ended".into());
+                        queue.advance(true);
+                    }
+                    3 | 4 => {
+                        ran.push("previous".into());
+                        queue.previous();
+                    }
+                    5 => {
+                        added += 1;
+                        ran.push("add".into());
+                        queue.add(added);
+                        assert_eq!(queue.manual_len(), manual + 1, "{ran:?}");
+                    }
+                    6 => {
+                        let at = below(waiting + 1);
+                        ran.push(format!("remove {at}"));
+                        assert_eq!(queue.remove(at), at < waiting, "{ran:?}");
+                    }
+                    7 => {
+                        let (from, to) = (below(manual + 1), below(manual + 2));
+                        ran.push(format!("move {from} {to}"));
+                        queue.move_manual(from, to);
+                        assert_eq!(queue.manual_len(), manual, "{ran:?}");
+                    }
+                    8 => {
+                        let at = below(waiting + 1);
+                        ran.push(format!("jump {at}"));
+                        let row = line(&queue).get(at).copied();
+                        assert_eq!(queue.jump(at), row.is_some(), "{ran:?}");
+                        assert!(row.is_none_or(|row| row == queue.current), "{ran:?}");
+                    }
+                    9 => {
+                        let mut order = queue.context_order();
+                        for last in (1..order.len()).rev() {
+                            order.swap(last, below(last + 1));
+                        }
+                        if let Some(at) = order.iter().position(|row| *row == queue.anchor()) {
+                            order.swap(0, at);
+                        }
+                        ran.push(format!("shuffle {order:?}"));
+                        assert!(queue.reorder(order), "{ran:?}");
+                        // Songs queued by hand stay, in their order.
+                        let by_hand = |rows: &VecDeque<usize>| -> Vec<usize> {
+                            let rows = rows.iter().copied();
+                            rows.filter(|row| !queue.order.contains(row)).collect()
+                        };
+                        assert_eq!(by_hand(&before), by_hand(&queue.manual), "{ran:?}");
+                    }
+                    10 => {
+                        let ahead = |queue: &Queue<usize>| {
+                            let mut rows = line(queue);
+                            rows.sort_unstable();
+                            rows
+                        };
+                        let rows = ahead(&queue);
+                        ran.push("deal ahead".into());
+                        queue.deal_ahead(|rows| rows.reverse());
+                        assert_eq!(ahead(&queue), rows, "{ran:?}");
+                        assert_eq!(queue.manual, before, "{ran:?}");
+                    }
+                    11 => {
+                        let at = below(waiting + 1);
+                        ran.push(format!("plays {at}"));
+                        let row = line(&queue).get(at).copied();
+                        assert_eq!(queue.play_at(at), row.is_some(), "{ran:?}");
+                        assert!(row.is_none_or(|row| row == queue.current), "{ran:?}");
+                    }
+                    _ => {
+                        queue.repeat = [Repeat::Off, Repeat::Context, Repeat::Track][below(3)];
+                        ran.push(format!("{:?}", queue.repeat));
+                    }
+                }
+                check(&queue, &ran);
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_playlist_song_does_not_follow_into_the_next_playlist() {
+        let mut queue = Queue::new(vec!["a", "b", "c"], 0).unwrap();
+        queue.add("queued");
+        assert!(queue.jump(2));
+        queue.add("later");
+        assert!(queue.previous());
+        assert_eq!(queue.into_manual(), ["later"]);
+    }
+
+    /// Shuffle queue late in a playlist brought back every song heard.
+    #[test]
+    fn dealing_ahead_never_brings_back_a_song_already_heard() {
+        let mut queue = Queue::new((0..10).collect(), 0).unwrap();
+        for _ in 0..6 {
+            assert!(queue.advance(false));
+        }
+        queue.add(50);
+        queue.deal_ahead(|rows| rows.reverse());
+        assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), [50, 9, 8, 7]);
+    }
+
+    /// Jump ahead, go back, then shuffle: the song that was interrupted
+    /// waited in front and was dealt into the new order as well.
+    #[test]
+    fn shuffling_after_previous_keeps_the_interrupted_song_once() {
+        let mut queue = Queue::new(vec!["a", "b", "c", "d"], 0).unwrap();
+        assert!(queue.jump(1));
+        assert!(queue.previous());
+        assert_eq!(queue.current(), &"a");
+        assert!(queue.reorder(vec![0, 3, 2, 1]));
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["d", "c", "b"]
+        );
+    }
 
     #[test]
     fn queue_jump_preserves_occurrences_manual_tail_and_repeat() {

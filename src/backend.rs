@@ -5343,9 +5343,7 @@ impl Worker {
                                     return Some((ApiResponse::Remote { action: RemoteAction::Play, result }, Vec::new()));
                                 }
                                 Err(error) => {
-                                    if mixed.stop_reserved(mixed_ticket).await {
-                                        let _ = mixed_events.send(Event::MixedPlayback(false));
-                                    }
+                                    // Nothing starts, so what plays goes on.
                                     return Some((ApiResponse::Remote { action: RemoteAction::Play, result: Err(error) }, Vec::new()));
                                 }
                                 Ok(None) => {}
@@ -5359,8 +5357,8 @@ impl Worker {
                         }
                         if let ApiRequest::Reshuffle { device_id } = &request {
                             let shuffle = |flag| ApiRequest::Remote { action: RemoteAction::Shuffle, device_id: device_id.clone(), play: None, position_ms: 0, percent: 0, flag, repeat: String::new() };
-                            // A mixed queue reorders itself on every shuffle on.
-                            if let Some(response) = mixed.dispatch(&shuffle(true)).await { return Some((response, Vec::new())); }
+                            // A mixed queue deals its own rows again.
+                            if let Some(response) = mixed.dispatch(&request).await { return Some((response, Vec::new())); }
                             let mut result = Ok(());
                             for flag in [false, true] {
                                 let request = shuffle(flag);
