@@ -1,6 +1,7 @@
 # Follows upstream's stable releases. A release that merges cleanly and passes
 # every check is published by itself; anything else publishes nothing and opens
-# one issue. The repository variable AUTO_PUBLISH=false makes it open a pull
+# one issue. A release must have been out for UPSTREAM_WAIT_DAYS (a repository
+# variable, 2 when unset) before it is taken. The repository variable AUTO_PUBLISH=false makes it open a pull
 # request instead. RELEASING.md describes the whole way.
 #
 # Upstream's code runs only in jobs with a read-only token and no secret.
@@ -10,6 +11,11 @@ on:
   schedule:
     - cron: '23 5 * * *'
   workflow_dispatch:
+    inputs:
+      now:
+        description: Take the newest release without waiting
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -65,8 +71,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.key.outputs.key }}
           SWITCH: ${{ vars.AUTO_PUBLISH }}
+          WAIT_DAYS: ${{ vars.UPSTREAM_WAIT_DAYS }}
+          NOW: ${{ inputs.now && '--now' || '' }}
           MANUAL: ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }}
-        run: python3 "$RUNNER_TEMP/fork/upstream.py" look --repository "$GITHUB_REPOSITORY" --key "$KEY" "--switch=$SWITCH" ${MANUAL:+"$MANUAL"}
+        run: python3 "$RUNNER_TEMP/fork/upstream.py" look --repository "$GITHUB_REPOSITORY" --key "$KEY" "--switch=$SWITCH" "--wait-days=$WAIT_DAYS" ${MANUAL:+"$MANUAL"} ${NOW:+"$NOW"}
       - name: Merge it
         id: merge
         if: steps.look.outputs.action == 'merge'

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -65,6 +66,10 @@ def lock(version, extra=""):
         f'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n{extra}\n'
         f'[[package]]\nname = "spotifast"\nversion = "{version}"\n'
     )
+
+
+def days_ago(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class FakeGitHub:
@@ -221,7 +226,8 @@ class Case(unittest.TestCase):
         run("git", "add", "-A", cwd=self.up)
         run("git", "commit", "-q", "-m", f"Release {tag}", cwd=self.up)
         run("git", "tag", tag, cwd=self.up)
-        self.github.upstream.append({"tag_name": tag, "draft": False, "prerelease": False, **flags})
+        self.github.upstream.append({
+            "tag_name": tag, "draft": False, "prerelease": False, "published_at": days_ago(30), **flags})
 
     def call(self, module, *arguments, fails=False):
         """Runs a command as the workflow does. Returns its outputs."""
@@ -437,10 +443,43 @@ class Upstream(Case):
         self.upstream_release("v0.17.9", {"a": "6"})
         self.assertEqual(self.look(), {"action": "none"})
 
+    def test_a_release_waits_before_it_is_taken(self):
+        self.upstream_release("v0.19.0", {"a": "1"}, published_at=days_ago(1.9))
+        self.assertEqual(self.look(), {"action": "none"})
+        self.assertIn("v0.19.0 waits until it has been out for 2 days", self.log)
+        # Run by hand it waits too, unless told not to.
+        self.assertEqual(self.look("--manual"), {"action": "none"})
+        self.assertEqual(self.look("--manual", "--now")["tag"], "v0.19.0")
+        for setting, taken in (("1", True), ("0", True), (" 1 ", True), ("3", False), ("9" * 5000, False),
+                               ("", False), ("-1", False), ("1.5", False), ("soon", False), ("\u0661", False)):
+            self.assertEqual("tag" in self.look(f"--wait-days={setting}"), taken, setting[:9])
+        self.github.upstream[-1]["published_at"] = days_ago(2.01)
+        self.assertEqual(self.look()["tag"], "v0.19.0")
+        self.assertEqual(self.look("--wait-days=soon")["tag"], "v0.19.0")
+        # The newest that waited long enough, not the newest of all.
+        self.upstream_release("v0.19.1", {"a": "2"}, published_at=days_ago(2.5))
+        self.upstream_release("v0.19.2", {"a": "3"}, published_at=days_ago(0.1))
+        self.assertEqual(self.look()["tag"], "v0.19.1")
+        self.assertEqual(self.look("--now")["tag"], "v0.19.2")
+        # Without a date nobody knows that it waited.
+        for date in (None, "", "yesterday", days_ago(-5)):
+            self.github.upstream[-2]["published_at"] = date
+            self.assertEqual(self.look()["tag"], "v0.19.0")
+
+    def test_a_release_taken_early_is_not_undone(self):
+        self.upstream_release("v0.19.0", {"a": "1"}, published_at=days_ago(5))
+        self.upstream_release("v0.19.1", {"a": "2"}, published_at=days_ago(0.1))
+        found = self.prepare("--now")
+        self.publish("1.0.1", "update", found["head"])
+        run("git", "pull", "-q", "--tags", "origin", "main")
+        self.assertEqual(self.look(), {"action": "none"})
+        self.assertIn("main holds Spotifast v0.19.1", self.log)
+
     def test_hostile_names_go_nowhere(self):
         for tag in ("v9.9.9$(id)", "v9.9.9;id", "v9.9.9`id`", "v9.9.9\naction=merge", "v9.9.9\n", "v9.9", "v09.9.9",
                     "v٩.9.9", "v9.9.9/../x", "--upload-pack=x", "v9999999.0.0"):
-            self.github.upstream.append({"tag_name": tag, "draft": False, "prerelease": False})
+            self.github.upstream.append({
+                "tag_name": tag, "draft": False, "prerelease": False, "published_at": days_ago(30)})
         run("git", "tag", "v9.9.9$(id)", cwd=self.up)
         self.assertEqual(self.look(), {"action": "none"})
         self.call(upstream, "merge", "--tag", "v9.9.9$(id)", fails=True)

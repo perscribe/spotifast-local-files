@@ -23,6 +23,7 @@ import re
 import sys
 import tempfile
 import tomllib
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -33,6 +34,10 @@ from common import (  # noqa: E402
 
 BOT = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+
+# Days a release must have been out before it is taken, so that upstream or its
+# users can find and withdraw a bad one first.
+WAIT_DAYS = 2
 
 # Always ours, whatever upstream does. What we do not have under these paths is
 # dropped when upstream adds it: its workflows, bots and funding links belong to
@@ -75,8 +80,26 @@ def notes_link(tag):
 # --- which release -----------------------------------------------------------
 
 
-def newest_to_merge(stable, head="HEAD"):
-    """(newest release that `head` lacks or None, newest one it holds).
+def wait_days(setting):
+    """The UPSTREAM_WAIT_DAYS repository variable, or the default when it is
+    unset or not a whole number."""
+    setting = setting.strip()
+    if not re.fullmatch("[0-9]+", setting):
+        return WAIT_DAYS
+    return int(setting) if len(setting) < 10 else 10**9
+
+
+def has_waited(release, days, now):
+    """Whether it was published at least `days` ago. No readable date: no."""
+    try:
+        published = datetime.strptime(release.get("published_at") or "", "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return (now - published.replace(tzinfo=timezone.utc)).total_seconds() >= days * 86400
+
+
+def newest_to_merge(stable, ready, head="HEAD"):
+    """(newest of `ready` to merge or None, newest of `stable` that `head` holds).
 
     A release older than one already merged, such as a late fix to an old
     version, is not an update.
@@ -88,8 +111,8 @@ def newest_to_merge(stable, head="HEAD"):
             "This branch holds no upstream release, so there is nothing to merge onto."
             " A squashed or shallow history looks like this."
         )
-    newest = known[-1]
-    return (newest if number(newest) > number(held[-1]) else None), held[-1]
+    newer = [tag for tag in known if tag in ready and number(tag) > number(held[-1])]
+    return (newer[-1] if newer else None), held[-1]
 
 
 MARKER = re.compile(
@@ -146,13 +169,20 @@ def handled(repository, tag, main, upstream, key, manual):
 
 
 def look(args):
-    stable = [
-        release["tag_name"]
+    stable = {
+        release["tag_name"]: release
         for release in gh(f"repos/{UPSTREAM}/releases?per_page=100")
         if not release["draft"] and not release["prerelease"] and number(release["tag_name"])
-    ]
+    }
+    days, now = wait_days(args.wait_days), datetime.now(timezone.utc)
+    ready = {tag for tag, release in stable.items() if args.now or has_waited(release, days, now)}
     git("fetch", "--no-tags", "--quiet", args.upstream_url, f"+refs/tags/v*:{TAG_SPACE}/v*")
-    tag, held = newest_to_merge(stable)
+    tag, held = newest_to_merge(stable, ready)
+    for waiting in sorted(set(stable) - ready, key=number):
+        if number(waiting) > number(tag or held):
+            print(f"Spotifast {waiting} waits until it has been out for {days} days.")
+    if tag is None and any(number(other) > number(held) for other in stable):
+        return output(action="none")
     if tag is None:
         print(f"Up to date: main holds Spotifast {held}.")
         return output(action="none")
@@ -575,6 +605,8 @@ def main(arguments=None):
 
     sub = command(look, "repository", "key", "switch?")
     sub.add_argument("--manual", action="store_true")
+    sub.add_argument("--wait-days", default="", help="the UPSTREAM_WAIT_DAYS variable")
+    sub.add_argument("--now", action="store_true", help="take a release however new it is")
     sub.add_argument("--upstream-url", default=UPSTREAM_URL)
     sub = command(merge, "tag", "commit?")
     sub.add_argument("--dry-run", action="store_true")

@@ -13,7 +13,8 @@ from it. Every workflow below stops and publishes nothing when a check fails.
 ## What happens by itself
 
 **A new upstream release.** Every day the **Upstream** workflow looks for a newer
-stable release of Spotifast. If it merges without conflicts, the workflow raises
+stable release of Spotifast that has been out for at least 2 days, so that a bad
+one can be withdrawn first. If several have, it takes the newest. If it merges without conflicts, the workflow raises
 our patch version, writes the notes and changelog, and then, in this order:
 
 1. runs all checks of **CI** on the merged code, on Windows;
@@ -27,6 +28,11 @@ If anything fails, people keep the last release, and one issue says what failed
 and what to do. The issue closes by itself once a version is out. To skip an
 upstream version, close its issue. To try again, run **Upstream** by hand
 (Actions, Upstream, Run workflow). Reopen a closed issue first.
+
+To wait longer or shorter, set the repository variable `UPSTREAM_WAIT_DAYS` to a
+whole number of days; `0` does not wait, and anything else counts as 2. To take
+one release at once, run **Upstream** by hand and tick **Take the newest release
+without waiting**.
 
 **A new version of our own.** Push a commit to `main` with a new version. When
 **CI** passes, **Release** does steps 2 to 4 and publishes it. Pushes that do not
