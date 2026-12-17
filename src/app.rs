@@ -4439,6 +4439,7 @@ impl App {
         self.new_playlist_context = None;
         self.pending_queue_batches.clear();
         self.skips_after_adds.clear();
+        self.starts_unanswered.clear();
         self.last_album_queue = None;
         self.cover_uploads.clear();
         self.uploaded_covers.clear();
@@ -11752,6 +11753,7 @@ impl App {
                         .replace("{error}", &error.to_string()),
                 ),
             },
+            ApiResponse::StartSuperseded => self.note_start_answered(),
             ApiResponse::Remote { action, result } => {
                 if changes_song(action) {
                     self.note_start_answered();
@@ -25712,6 +25714,25 @@ mod tests {
             ]
         ));
         assert!(app.skips_after_adds.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// A play that a newer one replaced was never answered, so for seconds
+    /// after the newer one the app believed no report and no queue.
+    #[test]
+    fn a_replaced_play_no_longer_waits_for_an_answer() {
+        let (_ctx, mut app) = listening_on_soloist("replaced-play");
+        app.selected_device = Some("own".into());
+        app.play_request(PlayRequest::context("spotify:playlist:one"), false);
+        app.play_request(PlayRequest::context("spotify:playlist:two"), false);
+        assert_eq!(app.starts_unanswered.len(), 2);
+        app.handle_api(ApiResponse::StartSuperseded);
+        assert!(app.start_unanswered());
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Ok(()),
+        });
+        assert!(!app.start_unanswered());
         app.backend.shutdown();
     }
 

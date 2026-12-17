@@ -751,6 +751,8 @@ pub enum ApiResponse {
         action: RemoteAction,
         result: ApiResult<()>,
     },
+    /// A start that a newer one replaced before it reached the player.
+    StartSuperseded,
     Transferred {
         device_id: String,
         result: ApiResult<()>,
@@ -5359,7 +5361,7 @@ impl Worker {
                 _ = session.changed() => return,
                 result = async {
                     if mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
-                        return None;
+                        return superseded_start(&request);
                     }
                     if let Some(soloist) = &soloist {
                         let requested = match &request {
@@ -5374,7 +5376,7 @@ impl Worker {
                         {
                             let prepared = tokio::select! {
                                 biased;
-                                _ = mixed.superseded(mixed_ticket.unwrap_or(0)) => return None,
+                                _ = mixed.superseded(mixed_ticket.unwrap_or(0)) => return superseded_start(&request),
                                 prepared = prepare_mixed(MixedSources {
                                     api: &api, made_for_you: &made_for_you, new_releases: &new_releases,
                                     connect: &connect, engine: engine.as_deref(), background_session: &background_session,
@@ -5398,6 +5400,9 @@ impl Worker {
                                         session: playback_session(&api, engine.as_deref()).ok().cloned(),
                                     }).await
                                         .map_err(|error| ApiError::Network(format!("{error:#}")));
+                                    if result.is_err() && mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
+                                        return superseded_start(&request);
+                                    }
                                     return Some((ApiResponse::Remote { action: RemoteAction::Play, result }, Vec::new()));
                                 }
                                 Err(error) => {
@@ -5411,7 +5416,7 @@ impl Worker {
                             let _ = mixed_events.send(Event::MixedPlayback(false));
                         }
                         if mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
-                            return None;
+                            return superseded_start(&request);
                         }
                         if let ApiRequest::Reshuffle { device_id } = &request {
                             let shuffle = |flag| ApiRequest::Remote { action: RemoteAction::Shuffle, device_id: device_id.clone(), play: None, position_ms: 0, percent: 0, flag, repeat: String::new() };
@@ -5639,6 +5644,14 @@ fn mixed_start_row(rows: &mut Vec<Option<PlayableItem>>, uri: &str) -> usize {
         rows.insert(0, Some(crate::mixed_playback::prepared_item(uri, None)));
         0
     })
+}
+
+/// What the app hears of a start that a newer one replaced. It counts the
+/// starts it asked for and trusts no report until each is answered. Moving
+/// playback to another device is not one of them.
+fn superseded_start<T>(request: &ApiRequest) -> Option<(ApiResponse, Vec<T>)> {
+    (!matches!(request, ApiRequest::Transfer { .. }))
+        .then(|| (ApiResponse::StartSuperseded, Vec::new()))
 }
 
 async fn prepare_mixed(

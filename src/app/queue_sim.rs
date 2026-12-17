@@ -1223,16 +1223,9 @@ impl<'a> Session<'a> {
             .any(|(_, _, due)| matches!(due, Due::Change(ApiRequest::QueueJump { .. })));
         self.due
             .retain(|(_, _, due)| !matches!(due, Due::Change(request) if replaces(request)));
-        if self.mode == Mode::Mixed && self.due.len() < before && self.dice.one_in(2) {
+        for _ in self.due.len()..before {
             let at = self.now + self.delay();
-            let error = "A newer playback choice replaced this request";
-            self.later(
-                at,
-                Due::Answer(Box::new(ApiResponse::Remote {
-                    action: RemoteAction::Play,
-                    result: Err(ApiError::Network(error.into())),
-                })),
-            );
+            self.later(at, Due::Answer(Box::new(ApiResponse::StartSuperseded)));
         }
     }
 
