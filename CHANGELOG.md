@@ -14,6 +14,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 - Hovering a grey local song says why it cannot play.
 - **J** goes to the playing song in its playlist.
 - **Ctrl+Z** undoes removing songs from a playlist while the notice with **Undo** shows.
+- **Playing next** shows how many songs it holds and how long they last.
 
 ## 1.0.0
 

@@ -12327,6 +12327,59 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// Playing next says how many songs it holds and how long they last,
+    /// only how many while one's length is unknown, and Next up says neither.
+    #[test]
+    fn playing_next_shows_its_count_and_length() {
+        let (ctx, mut app) = accessible_app("queue-total");
+        let song = |n: usize, duration_ms: u32| {
+            let mut song = track(n);
+            song.duration_ms = duration_ms;
+            PlayableItem::Track(song)
+        };
+        let totals = |app: &mut App, view: fn(&mut App, &mut egui::Ui)| {
+            view_frame(&ctx, app, vec![], view);
+            let painted = view_frame(&ctx, app, vec![], view);
+            let heading = painted
+                .iter()
+                .find(|(text, _)| text == "Playing next")
+                .expect("the heading")
+                .1;
+            let totals: Vec<_> = painted
+                .into_iter()
+                .filter(|(text, _)| text.contains(" songs"))
+                .collect();
+            for (_, rect) in &totals {
+                assert!(rect.left() > heading.right(), "beside the heading");
+                assert!(
+                    (rect.center().y - heading.center().y).abs() < 4.0,
+                    "{rect:?} {heading:?}"
+                );
+            }
+            totals.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        for (lengths, shown) in [
+            ([60_000, 125_000], "2 songs, 3 min 5 sec"),
+            ([60_000, 0], "2 songs"),
+        ] {
+            let queued = [song(1, lengths[0]), song(2, lengths[1])];
+            app.manual_queue = queued.iter().map(|item| item.uri().to_string()).collect();
+            if let Loadable::Loaded(queue) = &mut app.queue {
+                queue.queue = queued.into_iter().chain([song(3, 200_000)]).collect();
+            }
+            for view in [crate::ui::queue::page, crate::ui::queue::side_panel] {
+                assert_eq!(totals(&mut app, view), [shown]);
+            }
+        }
+        // More songs are queued than the list reaches.
+        app.manual_queue.push("spotify:track:unlisted".into());
+        if let Loadable::Loaded(queue) = &mut app.queue {
+            queue.queue.truncate(2);
+        }
+        assert_eq!(totals(&mut app, crate::ui::queue::page), ["3 songs"]);
+        app.backend.shutdown();
+    }
+
     /// Right-clicking a song under Playing next offers to take it out of
     /// the queue, and doing so removes that row; a Next up row, which
     /// plays from the context, offers no such entry (#721).

@@ -8221,7 +8221,7 @@ impl App {
 
     /// The songs the user queued here. Before resume, the saved manual
     /// queue, which splits the restored rows.
-    fn queued_by_hand(&self) -> &[String] {
+    pub(crate) fn queued_by_hand(&self) -> &[String] {
         if self.manual_queue.is_empty() && self.resume_only() {
             &self.resume_queue
         } else {

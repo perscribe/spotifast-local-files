@@ -516,6 +516,12 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 clear_button(app, ui);
+                // Beside the heading, cut short before the trash.
+                if let Some(total) = queued_total(app, queued_len) {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        theme::text(ui, total, theme::regular(13.0), palette.secondary);
+                    });
+                }
             });
         });
         ui.add_space(4.0);
@@ -626,6 +632,30 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
             queue_row(app, ui, queued_len + index, compact, 0.0);
         });
     }
+}
+
+/// How many songs Playing next holds and how long they last, or only how
+/// many while the length of one is unknown.
+fn queued_total(app: &App, queued_len: usize) -> Option<String> {
+    let queue = &app.queue.get()?.queue;
+    let rows = queue.get(..queued_len)?;
+    let count = u32::try_from(queued_len).ok()?;
+    // A long queue reaches past the rows Spotify lists. The rest still
+    // counts, with no length to add.
+    let queued = app.queued_by_hand().len();
+    if queue.len() == queued_len && queued > queued_len {
+        let queued = u32::try_from(queued).ok()?;
+        return Some(super::collection::song_count(app.locale, queued));
+    }
+    // A song without details yet has no length.
+    let total = rows.iter().try_fold(0u64, |total, item| {
+        let length = u64::from(item.duration_ms());
+        (length > 0).then_some(total + length)
+    });
+    Some(match total {
+        Some(total) => super::collection::songs_and_duration(app.locale, count, total),
+        None => super::collection::song_count(app.locale, count),
+    })
 }
 
 fn queue_is_empty(app: &App) -> bool {
