@@ -730,6 +730,8 @@ pub struct App {
     /// Queued songs that started on the mixed queue, oldest first, and how
     /// many Previous may have put back in line since the last answer.
     mixed_played: (Vec<String>, usize),
+    /// The player refused a move: the next answer has another order.
+    move_refused: bool,
     /// Rows that left the top since the last accepted answer. One that still
     /// leads with them was read before they started.
     queue_started: Option<(Vec<String>, Instant)>,
@@ -1613,6 +1615,7 @@ impl App {
             queue_stale_retries: 0,
             queue_started: None,
             mixed_played: (Vec::new(), 0),
+            move_refused: false,
             queue_cleared: None,
             queue_shuffle_pending: None,
             queue_reorder_pending: None,
@@ -9053,9 +9056,16 @@ impl App {
             return;
         }
         let led_by = |songs: &[String]| {
-            let rows = queue.queue.iter().map(PlayableItem::uri);
-            let waiting = songs.iter().chain(&self.manual_queue);
-            queue.queue.len() >= songs.len() && rows.zip(waiting).all(|(row, song)| row == song)
+            let mut rows = queue.queue.iter().map(PlayableItem::uri);
+            if !songs.iter().all(|song| rows.next() == Some(song)) {
+                return false;
+            }
+            // A move made meanwhile was refused, so any order will do.
+            let mut waiting: Vec<&str> = self.manual_queue.iter().map(String::as_str).collect();
+            rows.take(waiting.len()).all(|row| {
+                let at = waiting.iter().position(|song| *song == row);
+                at.is_some_and(|at| waiting.remove(at) == row)
+            })
         };
         let returned = (1..=back.min(played.len()))
             .rev()
@@ -11705,6 +11715,7 @@ impl App {
             }
             ApiResponse::QueueMoved { result } => {
                 if let Err(error) = result {
+                    self.move_refused = true;
                     self.toast_error(
                         // Translators: {error} is an error message.
                         gettext(self.locale, "Couldn't move in queue: {error}")
@@ -15201,7 +15212,8 @@ impl App {
         let playing = queue.currently_playing.as_ref().map(PlayableItem::uri);
         // Every copy still leads a list whose song is known here already:
         // none started, a move made meanwhile was refused.
-        let reordered = playing == self.last_now_playing_uri.as_deref()
+        let reordered = std::mem::take(&mut self.move_refused)
+            && playing == self.last_now_playing_uri.as_deref()
             && Self::end_of_queued_rows(&queue.queue, manual) == manual.len();
         let mut added = vec![0; manual.len()];
         for (order, addition) in self.pending_queue_adds.iter().enumerate() {
@@ -15218,7 +15230,8 @@ impl App {
             let last = added[from..from + matched].iter().max();
             let passed = last.is_some_and(|last| added[..from].iter().all(|order| order < last))
                 && from > 0
-                && playing == Some(manual[from - 1].as_str());
+                // A single row may be the playlist's own copy.
+                && (matched > 1 || playing == Some(manual[from - 1].as_str()));
             if !passed && waiting[..from].contains(&true) {
                 return None;
             }
@@ -25740,6 +25753,50 @@ mod tests {
         answer_queue(&mut app, d, &[d, d, c]);
         assert_eq!(queue_uris(&app).1, [d, x, c]);
         assert_eq!(app.manual_queue, [d, x]);
+    }
+
+    /// A row moved just after Previous named its old place, so the player
+    /// refused. The whole queue was then listed twice.
+    #[test]
+    fn a_move_refused_after_previous_leaves_the_queue_whole() {
+        let (_ctx, mut app) = mixed_session_reopened("previous-move");
+        app.queue_remembered = false;
+        app.resume_queue.clear();
+        app.mixed_resume = false;
+        app.on_mixed_playback(true);
+        let (a, x, y, z, c) = (
+            "spotify:track:a",
+            "spotify:track:x",
+            "spotify:track:y",
+            "spotify:track:z",
+            "spotify:track:c",
+        );
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.mixed_played = (vec![x.into()], 1);
+        app.queue = loaded_queue(a, &[z, y, c]);
+        app.manual_queue = vec![z.into(), y.into()];
+        answer_queue(&mut app, a, &[x, y, z, c]);
+        assert_eq!(rows_shown(&app), [x, y, z, c]);
+        assert_eq!(app.queued_rows_len(), 3);
+        app.backend.shutdown();
+    }
+
+    /// The move was refused, so the answer had the old order. The song above
+    /// seemed to have started and moved from Playing next to Next up.
+    #[test]
+    fn a_refused_move_leaves_every_queued_song_in_line() {
+        let (_ctx, mut app) = listening_on_soloist("refused-move");
+        let (d, x, y) = ("spotify:track:d", "spotify:track:x", "spotify:track:y");
+        app.last_now_playing_uri = Some(d.into());
+        app.manual_queue = vec![y.into(), x.into()];
+        app.queue = loaded_queue(d, &[x, y]);
+        app.move_refused = true;
+        app.reconcile_pending_queue(None);
+        assert_eq!(app.manual_queue.len(), 2);
+        assert_eq!(app.queued_rows_len(), 2);
+        app.backend.shutdown();
     }
 
     /// Next moves the queue head to the playing row immediately.

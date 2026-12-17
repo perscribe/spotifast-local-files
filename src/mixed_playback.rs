@@ -483,7 +483,12 @@ impl Controller {
                 {
                     Some(*index)
                 } else {
-                    session.queue.upcoming().position(|item| item.uri() == uri)
+                    // The copy that moved up as songs started, not a nearer one.
+                    let line: Vec<&str> = session.queue.upcoming().map(PlayableItem::uri).collect();
+                    crate::mixed_queue::moved_up(&[(*index, uri.clone())], &line)
+                        .first()
+                        .copied()
+                        .or_else(|| line.iter().position(|row| row == uri))
                 };
                 let result = async {
                     let position = position.context("The queue changed. Choose the song again.")?;
