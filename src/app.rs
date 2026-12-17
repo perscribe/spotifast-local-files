@@ -246,6 +246,17 @@ struct TrackIntent {
     confirmation: TrackConfirmation,
 }
 
+/// Whether Spotify lists `queued` as this row, another release of it.
+fn linked_from(row: &PlayableItem, queued: &str) -> bool {
+    match row {
+        PlayableItem::Track(track) => {
+            let mut linked = track.linked_from.iter();
+            linked.any(|linked| linked.uri == queued)
+        }
+        PlayableItem::Episode(_) => false,
+    }
+}
+
 /// When a song the app itself puts back in line counts as added: the listener
 /// asking for it now is not the second half of a double click.
 fn before_a_double_click() -> Instant {
@@ -15655,11 +15666,19 @@ impl App {
                 None => missing.push(at),
             }
         }
+        // The playlist may hold the same recording on another album.
+        let playlist: HashSet<String> = self.queue.get().map_or_else(HashSet::new, |queue| {
+            let rows = queue.queue[self.queued_rows_len()..].iter();
+            rows.map(|item| item.uri().to_string()).collect()
+        });
         for at in missing {
             let queued = &self.manual_queue[at];
             let mut rows = fetched.queue.iter().enumerate();
             let found = rows.find(|(row, item)| {
-                !taken.contains(row) && self.same_recording(queued, item.uri())
+                !taken.contains(row)
+                    && (linked_from(item, queued)
+                        || (!playlist.contains(item.uri())
+                            && self.same_recording(queued, item.uri())))
             });
             if let Some((row, item)) = found {
                 taken.insert(row);
@@ -26215,6 +26234,37 @@ mod tests {
         app.on_now_playing_changed();
         assert!(app.manual_queue.is_empty());
         assert_eq!(rows_shown(&app), [c]);
+        app.backend.shutdown();
+    }
+
+    /// A song of the playlist took the place of the one queued from another
+    /// album, as both are the same recording.
+    #[test]
+    fn another_release_in_the_playlist_does_not_take_over_a_queued_song() {
+        let (a, x, single) = ("spotify:track:a", "spotify:track:x", "spotify:track:single");
+        let (_ctx, mut app) = queued_on_soloist("another-release", &[]);
+        let recorded = |uri: &str| {
+            let PlayableItem::Track(mut track) = queued_song(uri) else {
+                unreachable!();
+            };
+            track.external_ids.isrc = Some("GBUM71029604".into());
+            PlayableItem::Track(track)
+        };
+        for uri in [x, single] {
+            if let PlayableItem::Track(track) = recorded(uri) {
+                app.remember_track_recording(&track);
+            }
+        }
+        app.queue = loaded_queue(a, &[single]);
+        app.queue_one(x.into(), "x".into(), false);
+        app.pending_queue_batches.clear();
+        // Spotify has yet to list the queued one.
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(loaded_queue(a, &[single]).get().unwrap().clone()),
+        });
+        assert_eq!(app.manual_queue, [x]);
+        assert_eq!(rows_shown(&app), [x, single]);
         app.backend.shutdown();
     }
 
