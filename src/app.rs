@@ -3943,22 +3943,14 @@ impl App {
         if songs.is_empty() {
             return;
         }
+        let start = self.pending_queue_adds.len();
         for uri in &songs {
             self.manual_queue.push(uri.clone());
             self.await_queued_song(self.manual_queue.len() - 1);
         }
-        // One request, so they arrive in this order.
-        self.album_queue_serial = self.album_queue_serial.wrapping_add(1);
-        let request = self.album_queue_serial;
-        let device_id = self.soloist_device_id.clone();
-        self.pending_queue_batches
-            .insert(request, Target::Remote(device_id.clone()));
-        self.backend.api(ApiRequest::AddManyToQueue {
-            request,
-            items: songs.iter().map(|uri| self.known_queue_item(uri)).collect(),
-            uris: songs,
-            device_id,
-        });
+        // One request, so they arrive in this order, and a skip to one of
+        // them waits for it.
+        self.write_queue_adds(songs, start);
     }
 
     /// Starts the mixed playlist again over the list Soloist was left with.
@@ -5138,6 +5130,8 @@ impl App {
                 // These wait behind the song that starts, even a copy of it.
                 restored = true;
                 self.hide_queued_rows(&queued);
+                let start = self.pending_queue_adds.len();
+                let mut sent = Vec::new();
                 for uri in queued {
                     let local_file = uri.starts_with(LOCAL_URI_PREFIX);
                     if local_file && soloist.is_some() && !self.mixed_playback {
@@ -5156,12 +5150,11 @@ impl App {
                         }
                         continue;
                     }
-                    self.backend.api(ApiRequest::AddToQueue {
-                        item: self.known_queue_item(&uri).map(Box::new),
-                        uri,
-                        device_id: soloist.clone(),
-                        label: String::new(),
-                    });
+                    sent.push(uri);
+                }
+                if !sent.is_empty() {
+                    // One request, as `requeue_on_soloist` sends.
+                    self.write_queue_adds(sent, start);
                 }
             }
         }
@@ -25796,6 +25789,45 @@ mod tests {
         app.reconcile_pending_queue(None);
         assert_eq!(app.manual_queue.len(), 2);
         assert_eq!(app.queued_rows_len(), 2);
+        app.backend.shutdown();
+    }
+
+    /// The saved songs were still on their way when Next went out, so it
+    /// skipped to the playlist's next song and they queued up too late.
+    #[test]
+    fn next_waits_for_the_saved_queue_to_reach_soloist() {
+        let (ctx, mut app) = mixed_session_reopened("next-after-resume");
+        app.queue_remembered = false;
+        app.mixed_resume = false;
+        let (d, x, y) = ("spotify:track:d", "spotify:track:x", "spotify:track:y");
+        app.resume_track = Some(d.into());
+        app.resume_queue = vec![x.into(), y.into()];
+        app.queue = loaded_queue(d, &[x, y]);
+        app.backend.take_sent_requests();
+        let mut remote = soloist_snapshot(Some(d), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.on_now_playing_changed();
+        app.apply(Action::Next, &ctx);
+        let next = |request: &ApiRequest| {
+            let action = RemoteAction::Next;
+            matches!(request, ApiRequest::Remote { action: sent, .. } if *sent == action)
+        };
+        let sent = app.backend.take_sent_requests();
+        assert!(!sent.iter().any(next));
+        let request = sent.iter().find_map(|request| match request {
+            ApiRequest::AddManyToQueue { request, uris, .. } => {
+                assert_eq!(*uris, [x, y]);
+                Some(*request)
+            }
+            _ => None,
+        });
+        app.handle_api(ApiResponse::QueueBatchAdded {
+            request: request.expect("one request for both"),
+            added: 2,
+            result: Ok(()),
+        });
+        assert!(app.backend.take_sent_requests().iter().any(next));
         app.backend.shutdown();
     }
 
