@@ -78,6 +78,14 @@ const ROOTLIST_REFRESH: Duration = Duration::from_secs(5);
 /// How far into a song Previous restarts it rather than stepping back,
 /// matching what librespot does during playback.
 const RESTART_BEFORE_PREVIOUS: u32 = 3_000;
+/// A second Previous this soon after one finds the song restarted, though
+/// the player may not have said so yet, and steps back.
+const PREVIOUS_AGAIN: Duration = Duration::from_millis(2_500);
+/// How long a device's reported shuffle is trusted for a play sent to it.
+const SHUFFLE_KNOWN_FOR: Duration = Duration::from_secs(20);
+/// How long a song chosen for another device stays on show while Spotify
+/// still names the one before.
+const REMOTE_REVERT_AFTER: Duration = Duration::from_secs(3);
 /// How long a start chosen here may take to show: the queue on screen already
 /// moved for it, so the song that then starts consumes no row.
 const QUEUE_START_HOLD: Duration = Duration::from_secs(15);
@@ -435,6 +443,8 @@ impl RowsTaken {
     /// The earlier jump was made after all.
     fn forget_earlier(&mut self) {
         let (queued, next) = std::mem::take(&mut self.earlier);
+        let queued = queued.min(self.queued.len());
+        let next = next.min(self.next.len());
         self.adds.retain(|addition| addition.manual_index >= queued);
         for addition in &mut self.adds {
             addition.manual_index -= queued;
@@ -442,6 +452,22 @@ impl RowsTaken {
         self.queued.drain(..queued);
         self.next.drain(..next);
         self.saved = self.saved.saturating_sub(queued);
+    }
+
+    /// Takes one queued row back off, with the song waiting to be named for
+    /// it, and keeps the places of the others and of an earlier jump right.
+    fn drop_queued(&mut self, row: usize) {
+        if row >= self.queued.len() {
+            return;
+        }
+        self.queued.remove(row);
+        self.adds.retain(|addition| addition.manual_index != row);
+        for addition in &mut self.adds {
+            addition.manual_index -= usize::from(addition.manual_index > row);
+        }
+        if row < self.earlier.0 {
+            self.earlier.0 -= 1;
+        }
     }
 }
 
@@ -839,6 +865,9 @@ pub struct App {
     /// When a local reorder or positional insert last landed, used to
     /// reject a fetch whose queued rows still show the pre-move order.
     queue_reorder_pending: Option<Instant>,
+    /// When Previous was last pressed: a restart it made shows only later,
+    /// and a second press meanwhile steps back.
+    previous_pressed_at: Option<Instant>,
     /// Songs taken out of Playing next one by one, and when, used to
     /// reject a fetch that still has one right after the queued rows.
     queue_removed: Option<(std::collections::HashSet<String>, Instant)>,
@@ -1726,6 +1755,7 @@ impl App {
             queue_cleared: None,
             queue_shuffle_pending: None,
             queue_reorder_pending: None,
+            previous_pressed_at: None,
             queue_removed: None,
             window_title: String::new(),
             library: Library::default(),
@@ -2750,7 +2780,10 @@ impl App {
             } = &mut intent.confirmation
             && poll > *after_poll
         {
-            if arrived || *mismatches > 0 {
+            // A phone takes a while to start the song and longer to say so:
+            // going back to the old one before then only flickers.
+            let waited = intent.at.elapsed() >= REMOTE_REVERT_AFTER;
+            if arrived || (*mismatches > 0 && waited) {
                 settled = true;
             } else {
                 *after_poll = poll;
@@ -4071,7 +4104,7 @@ impl App {
             for taken in &mut self.rows_taken {
                 let mut queued = taken.queued.iter();
                 if let Some(at) = queued.position(|item| item.uri() == uri) {
-                    taken.queued.remove(at);
+                    taken.drop_queued(at);
                     songs.push(uri);
                     break;
                 }
@@ -12476,11 +12509,11 @@ impl App {
         Some(pushed.max(self.remote_polled_at + REMOTE_PUSH_SPACING))
     }
 
-    /// Makes the next poll due within 700 ms, whatever the interval: it
+    /// Makes the next poll due within 350 ms, whatever the interval: it
     /// counts back from the longest one, so a window hidden meanwhile does
     /// not put a follow-up poll off.
     fn poll_remote_soon(&mut self) {
-        self.remote_polled_at = Instant::now() - REMOTE_POLL_UNSEEN + Duration::from_millis(700);
+        self.remote_polled_at = Instant::now() - REMOTE_POLL_UNSEEN + Duration::from_millis(350);
     }
 
     // ---- navigation ------------------------------------------------------------
@@ -13944,8 +13977,22 @@ impl App {
                             || remote.state.device.as_ref().and_then(|d| d.id.as_deref())
                                 != device_id.as_deref()
                     });
+                // A device that already shuffles, as it said a moment ago,
+                // keeps shuffling: a plain play saves a request, and the song
+                // starts sooner. One chosen song only, so the shuffle's own
+                // pick of a first song is never at stake.
+                let shuffles_already = shuffle
+                    && device_id.is_some()
+                    && self.soloist_device_id != device_id
+                    && (request.offset_uri.is_some() || request.offset_position.is_some())
+                    && self.remote.as_ref().is_some_and(|remote| {
+                        remote.received_at.elapsed() < SHUFFLE_KNOWN_FOR
+                            && remote.state.shuffle_state
+                            && remote.state.device.as_ref().and_then(|d| d.id.as_deref())
+                                == device_id.as_deref()
+                    });
                 self.starts_unanswered.push(Instant::now());
-                if shuffle || soloist_shuffled {
+                if (shuffle && !shuffles_already) || soloist_shuffled {
                     self.backend.api(ApiRequest::ShufflePlay {
                         device_id,
                         play: request,
@@ -15794,9 +15841,13 @@ impl App {
         for taken in &mut self.rows_taken {
             while let Some(at) = taken.adds.iter().position(failed) {
                 let row = taken.adds.remove(at).manual_index;
-                taken.queued.remove(row);
-                for addition in &mut taken.adds {
-                    addition.manual_index -= usize::from(addition.manual_index > row);
+                if row < taken.queued.len() {
+                    taken.drop_queued(row);
+                } else {
+                    // Its row is gone already; the others keep their places.
+                    for addition in &mut taken.adds {
+                        addition.manual_index -= usize::from(addition.manual_index > row);
+                    }
                 }
             }
         }
@@ -17597,9 +17648,14 @@ impl App {
                     .next_back()
                     .filter(|taken| !taken.queued.is_empty() && !self.mixed_playback)
                     .map(|_| Instant::now());
-                let steps_back = self
-                    .now_playing()
-                    .is_some_and(|now| now.position_ms <= RESTART_BEFORE_PREVIOUS);
+                let pressed_again = self
+                    .previous_pressed_at
+                    .is_some_and(|at| at.elapsed() < PREVIOUS_AGAIN);
+                self.previous_pressed_at = Some(Instant::now());
+                let steps_back = pressed_again
+                    || self
+                        .now_playing()
+                        .is_some_and(|now| now.position_ms <= RESTART_BEFORE_PREVIOUS);
                 if steps_back {
                     self.note_queue_start(None);
                 }
@@ -20996,6 +21052,59 @@ mod tests {
     use crate::api::models::{
         Episode, Image, Page as ApiPage, ResumePoint, SavedEpisode, SavedTrack, SearchResults,
     };
+
+    fn taken_rows(queued: &[&str], next: &[&str]) -> RowsTaken {
+        let item = crate::mixed_playback::item_from_uri;
+        RowsTaken {
+            playing: None,
+            chosen: String::new(),
+            queued: queued.iter().map(|uri| item(uri)).collect(),
+            next: next.iter().map(|uri| item(uri)).collect(),
+            adds: Vec::new(),
+            saved: 0,
+            jump: true,
+            earlier: (0, 0),
+            replaced: false,
+        }
+    }
+
+    fn waiting_add(uri: &str, manual_index: usize) -> PendingQueueAdd {
+        PendingQueueAdd {
+            item: crate::mixed_playback::item_from_uri(uri),
+            at: Instant::now(),
+            manual_index,
+            write: Some((1, manual_index)),
+        }
+    }
+
+    #[test]
+    fn a_queued_row_taken_back_keeps_the_rest_in_place() {
+        let mut taken = taken_rows(
+            &["spotify:track:a", "spotify:track:b", "spotify:track:c"],
+            &["spotify:track:x"],
+        );
+        taken.adds = vec![
+            waiting_add("spotify:track:a", 0),
+            waiting_add("spotify:track:b", 1),
+            waiting_add("spotify:track:c", 2),
+        ];
+        taken.earlier = (2, 1);
+        taken.drop_queued(0);
+        let uris: Vec<_> = taken.queued.iter().map(PlayableItem::uri).collect();
+        assert_eq!(uris, ["spotify:track:b", "spotify:track:c"]);
+        let places: Vec<_> = taken.adds.iter().map(|add| add.manual_index).collect();
+        assert_eq!(places, [0, 1]);
+        assert_eq!(taken.earlier, (1, 1));
+        // Out of range changes nothing, and never panics.
+        taken.drop_queued(9);
+        assert_eq!(taken.queued.len(), 2);
+        // An earlier jump that counts more rows than are left drains no more.
+        taken.earlier = (5, 4);
+        taken.forget_earlier();
+        assert!(taken.queued.is_empty());
+        assert!(taken.next.is_empty());
+        assert!(taken.adds.is_empty());
+    }
 
     #[test]
     fn soloist_plays_liked_songs_as_a_list_from_the_chosen_song() {
@@ -27686,6 +27795,9 @@ mod tests {
         assert_eq!(rows_shown(&app), [c], "the song may be there by now");
         // The player skipped to another song, and this one is yet to come.
         app.note_start_answered();
+        if let Some(intent) = &mut app.intent_track {
+            intent.at -= REMOTE_REVERT_AFTER;
+        }
         for _ in 0..2 {
             app.remote_poll_seq += 1;
             app.reconcile_remote_track_intent(app.remote_poll_seq, Some("spotify:track:b"));
@@ -27804,6 +27916,9 @@ mod tests {
             action: RemoteAction::Next,
             result: Ok(()),
         });
+        if let Some(intent) = &mut app.intent_track {
+            intent.at -= REMOTE_REVERT_AFTER;
+        }
         for _ in 0..2 {
             app.remote_poll_seq += 1;
             app.reconcile_remote_track_intent(app.remote_poll_seq, Some(a));
@@ -28693,8 +28808,17 @@ mod tests {
 
         app.reconcile_remote_track_intent(9, Some("spotify:track:actual"));
         assert!(
+            app.intent_track.is_some(),
+            "a phone may still be starting the song: no flicker back"
+        );
+
+        if let Some(intent) = &mut app.intent_track {
+            intent.at -= REMOTE_REVERT_AFTER;
+        }
+        app.reconcile_remote_track_intent(10, Some("spotify:track:actual"));
+        assert!(
             app.intent_track.is_none(),
-            "the second fresh report settles playback"
+            "a later fresh report settles playback"
         );
     }
 
@@ -44333,6 +44457,9 @@ mod tests {
             .uri
             .clone();
         assert_ne!(playing_context, "spotify:playlist:pl0");
+        let mut remote = remote;
+        remote.state.shuffle_state = false;
+        let shuffling = remote.state.clone();
         app.remote = Some(remote);
         click_collection_action(
             &ctx,
@@ -44347,6 +44474,30 @@ mod tests {
             [ApiRequest::ShufflePlay { device_id: Some(device), play, shuffle: true }]
                 if device == "remote1" && play.context_uri.as_deref() == Some("spotify:playlist:pl0")
         ));
+
+        // A device that already shuffles is only asked to play: one request
+        // fewer before the song starts.
+        let mut shuffling = shuffling;
+        shuffling.shuffle_state = true;
+        app.remote = Some(RemoteSnapshot {
+            state: shuffling,
+            received_at: Instant::now(),
+        });
+        click_collection_action(
+            &ctx,
+            &mut app,
+            "spotify:playlist:pl1",
+            egui::pos2(28.0, 28.0),
+        );
+        let requests = app.backend.take_remote_play_requests();
+        assert!(
+            matches!(
+                requests.as_slice(),
+                [ApiRequest::Remote { action: RemoteAction::Play, device_id: Some(device), play: Some(play), .. }]
+                    if device == "remote1" && play.offset_uri.is_some()
+            ),
+            "{requests:?}"
+        );
         app.backend.shutdown();
     }
 
