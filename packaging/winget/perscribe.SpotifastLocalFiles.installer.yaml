@@ -1,0 +1,15 @@
+# Template, not submitted to winget. See README.md.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: perscribe.SpotifastLocalFiles
+PackageVersion: '@VERSION@'
+MinimumOSVersion: 10.0.10240.0
+InstallerType: wix
+Scope: user
+UpgradeBehavior: install
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/perscribe/spotifast-local-files/releases/download/v@VERSION@/spotifast-local-files-v@VERSION@-x86_64-pc-windows-msvc.msi
+  InstallerSha256: '@SHA256@'
+  ProductCode: '@PRODUCT_CODE@'
+ManifestType: installer
+ManifestVersion: 1.10.0

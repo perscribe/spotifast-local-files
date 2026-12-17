@@ -1,0 +1,7 @@
+# Template, not submitted to winget. See README.md.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.10.0.schema.json
+PackageIdentifier: perscribe.SpotifastLocalFiles
+PackageVersion: '@VERSION@'
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.10.0

@@ -1,0 +1,21 @@
+# Template, not submitted to winget. See README.md.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: perscribe.SpotifastLocalFiles
+PackageVersion: '@VERSION@'
+PackageLocale: en-US
+Publisher: perscribe
+PublisherUrl: https://github.com/perscribe
+PublisherSupportUrl: https://github.com/perscribe/spotifast-local-files/issues
+Author: Carmine Paolino (Spotifast), perscribe (local files modification)
+PackageName: Spotifast Local Files
+PackageUrl: https://github.com/perscribe/spotifast-local-files
+License: MIT
+LicenseUrl: https://github.com/perscribe/spotifast-local-files/blob/main/LICENSE
+ShortDescription: Unofficial modification of the Spotifast music client that plays your own music files alongside Spotify.
+Description: >-
+  An unofficial modification of Spotifast by Carmine Paolino. It is not
+  affiliated with or endorsed by Spotify or the Spotifast project. Playing
+  music needs Spotify Premium.
+ReleaseNotesUrl: https://github.com/perscribe/spotifast-local-files/releases/tag/v@VERSION@
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
