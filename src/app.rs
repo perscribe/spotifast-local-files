@@ -415,14 +415,54 @@ struct PendingPlaylistFetch {
     purpose: CollectionUse,
 }
 
-/// The rows a click on a queue row took off the list, the chosen one last,
-/// until our Soloist has made the jump.
-struct JumpTaken {
+impl RowsTaken {
+    /// This jump replaced another one that had yet to be answered, and starts
+    /// from the rows that one left.
+    fn follow(&mut self, before: RowsTaken) {
+        self.forget_earlier();
+        let queued = before.queued.len();
+        self.earlier = (queued, before.next.len());
+        for addition in &mut self.adds {
+            addition.manual_index += queued;
+        }
+        self.adds.splice(0..0, before.adds);
+        self.queued.splice(0..0, before.queued);
+        self.next.splice(0..0, before.next);
+        self.playing = before.playing;
+        self.saved += before.saved;
+    }
+
+    /// The earlier jump was made after all.
+    fn forget_earlier(&mut self) {
+        let (queued, next) = std::mem::take(&mut self.earlier);
+        self.adds.retain(|addition| addition.manual_index >= queued);
+        for addition in &mut self.adds {
+            addition.manual_index -= queued;
+        }
+        self.queued.drain(..queued);
+        self.next.drain(..next);
+        self.saved = self.saved.saturating_sub(queued);
+    }
+}
+
+/// The rows Next or a click on a queue row took off the list, the chosen one
+/// last, until the player has made the skip.
+struct RowsTaken {
     playing: Option<PlayableItem>,
     chosen: String,
     /// Those queued by hand, then those of the playlist.
     queued: Vec<PlayableItem>,
     next: Vec<PlayableItem>,
+    /// The queued ones no answer has named yet, by their place in `queued`.
+    adds: Vec<PendingQueueAdd>,
+    /// How many of them still waited with the songs saved at close.
+    saved: usize,
+    jump: bool,
+    /// How many queued and playlist rows an earlier jump had taken, which this
+    /// one replaced before its answer.
+    earlier: (usize, usize),
+    /// Something else was chosen before the answer, which may replace a jump.
+    replaced: bool,
 }
 
 #[derive(Clone)]
@@ -441,6 +481,8 @@ struct HeldCommand {
     request: ApiRequest,
     /// The addition a Next took off the list before the player had it.
     taken: Option<PendingQueueAdd>,
+    /// Whether it has an entry in `App::rows_taken`.
+    took_rows: bool,
 }
 
 impl HeldCommand {
@@ -1174,14 +1216,20 @@ pub struct App {
     /// The newest state asked for when the last of those was answered. It may
     /// still name the song from before.
     start_answered_poll: Option<u64>,
-    /// What the newest click on a queue row took off the list.
-    jump_taken: Option<JumpTaken>,
+    /// When Previous last went back from a song queued by hand.
+    left_queued_song: Option<Instant>,
+    /// What the skips still without an answer took off the list, in order.
+    rows_taken: Vec<RowsTaken>,
     /// Skips to or past a queued song Spotify has yet to accept. Sent first,
     /// they would miss it, and it would join the queue after its turn.
     skips_after_adds: Vec<HeldCommand>,
     /// The songs such a Next led to when it left before Spotify confirmed
     /// them. They wait again when another song starts.
     skipped_to: Vec<PendingQueueAdd>,
+    /// Songs queued here that a jump passed over while they were still on
+    /// their way: the song, its request, and since when that is answered.
+    /// They count as queued when a list names them after all.
+    jumped_past: Vec<(PendingQueueAdd, Option<Instant>)>,
     album_queue_serial: u64,
     /// The latest `play-search` command. Its answer plays only while this
     /// still names it: a newer search or anything the user started since
@@ -1877,9 +1925,11 @@ impl App {
             pending_queue_batches: HashMap::new(),
             skips_after_adds: Vec::new(),
             skipped_to: Vec::new(),
+            jumped_past: Vec::new(),
             starts_unanswered: Vec::new(),
             start_answered_poll: None,
-            jump_taken: None,
+            left_queued_song: None,
+            rows_taken: Vec::new(),
             album_queue_serial: 0,
             play_search_serial: 0,
             last_album_queue: None,
@@ -2711,6 +2761,7 @@ impl App {
         if settled {
             self.intent_track = None;
             self.settle_skipped_to(reported, arrived);
+            self.settle_rows_taken(reported, arrived);
         } else if recheck {
             self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
         }
@@ -3984,24 +4035,46 @@ impl App {
     /// Puts the songs queued by hand back in line on our Soloist. Spotify's
     /// own queue refuses local files; the mixed one takes them.
     fn requeue_on_soloist(&mut self) {
-        let queued = self.queued_rows_len();
+        let mut queued = self.queued_rows_len();
         if !self.mixed_playback
             && let Loadable::Loaded(queue) = &mut self.queue
         {
             // Local files are not queued again. Their rows would part the
             // songs below from the queue they belong to.
             let mut row = 0;
+            let rows = queue.queue.len();
             queue.queue.retain(|item| {
                 row += 1;
                 row > queued || !item.uri().starts_with(LOCAL_URI_PREFIX)
             });
+            queued -= rows - queue.queue.len();
         }
         let mut songs = Vec::new();
         for uri in std::mem::take(&mut self.mixed_left) {
             // Only a copy still in line: it may have started or been removed.
             if let Some(at) = self.manual_queue.iter().position(|queued| *queued == uri) {
                 self.remove_manual_queue_row(at);
+                // It goes behind the songs queued since, and so does its row.
+                if let Loadable::Loaded(queue) = &mut self.queue
+                    && let rows = &mut queue.queue
+                    && at < queued
+                    && queued <= rows.len()
+                    && rows[at].uri() == uri
+                {
+                    rows[at..queued].rotate_left(1);
+                }
                 songs.push(uri);
+                continue;
+            }
+            // Next took it off the list, but led to another song: this player
+            // never had it.
+            for taken in &mut self.rows_taken {
+                let mut queued = taken.queued.iter();
+                if let Some(at) = queued.position(|item| item.uri() == uri) {
+                    taken.queued.remove(at);
+                    songs.push(uri);
+                    break;
+                }
             }
         }
         songs.append(&mut self.resume_queue);
@@ -4467,6 +4540,8 @@ impl App {
         self.pending_queue_batches.clear();
         self.skips_after_adds.clear();
         self.skipped_to.clear();
+        self.jumped_past.clear();
+        self.rows_taken.clear();
         self.starts_unanswered.clear();
         self.last_album_queue = None;
         self.cover_uploads.clear();
@@ -5153,7 +5228,14 @@ impl App {
         }
         let same_uri = self.last_now_playing_uri.as_deref() == Some(now.uri.as_str());
         if !same_uri {
-            self.jump_taken.take_if(|taken| taken.chosen == now.uri);
+            // The same song can start by itself while a jump is on its way.
+            let unanswered = self.start_unanswered();
+            let started = |taken: &RowsTaken| {
+                !taken.replaced && taken.chosen == now.uri && !(taken.jump && unanswered)
+            };
+            if let Some(started) = self.rows_taken.iter().position(started) {
+                self.rows_taken.drain(..=started);
+            }
         }
         let new_occurrence =
             now.local && self.last_now_playing_sequence != self.local.track_sequence;
@@ -8614,18 +8696,52 @@ impl App {
             return;
         };
         let skips = position + 1;
-        let waits = self.queue_add_on_its_way(skips);
         let own_soloist = self.targets_own_soloist();
+        if !local && !own_soloist {
+            // The Web API cannot take a song out of another device's live
+            // queue (our own Soloist jumps below), so another device steps
+            // down to the row.
+            // With nothing to act on, one call earns the "pick something
+            // first" toast; a skip per row would repeat it.
+            let alone = self.target() == Target::Remote(None) && self.remote_fresh().is_none();
+            for _ in 0..if alone { 1 } else { skips } {
+                self.skip_to_next();
+            }
+            if !alone {
+                self.set_play_pending(vec![uri]);
+                self.optimistic_playing = Some((true, Instant::now()));
+            }
+            return;
+        }
+        let device_id = match self.target() {
+            Target::Local => None,
+            Target::Remote(device_id) => Some(device_id),
+        };
+        self.forget_rows_taken();
+        let waits = self.queue_add_on_its_way(skips);
         let queued = self.queued_rows_len();
         let Loadable::Loaded(queue) = &mut self.queue else {
             return;
         };
-        let taken = (own_soloist && !self.manual_queue.is_empty()).then(|| JumpTaken {
-            playing: queue.currently_playing.clone(),
-            chosen: uri.clone(),
-            queued: queue.queue[..skips.min(queued)].to_vec(),
-            next: queue.queue[skips.min(queued)..skips].to_vec(),
+        let taken = own_soloist.then(|| {
+            let by_hand = skips.min(queued);
+            let adds = self.pending_queue_adds.iter();
+            RowsTaken {
+                playing: queue.currently_playing.clone(),
+                chosen: uri.clone(),
+                queued: queue.queue[..by_hand].to_vec(),
+                next: queue.queue[by_hand..skips].to_vec(),
+                adds: adds
+                    .filter(|addition| addition.manual_index < by_hand)
+                    .cloned()
+                    .collect(),
+                saved: 0,
+                earlier: (0, 0),
+                jump: true,
+                replaced: false,
+            }
         });
+        let saved = self.resume_queue.len();
         let mut items: Vec<_> = queue.queue.drain(..=position).collect();
         let chosen = items.pop().expect("the chosen row was just drained");
         let skipped: Vec<String> = items.iter().map(|item| item.uri().to_string()).collect();
@@ -8643,11 +8759,27 @@ impl App {
         }
         self.expect_track(uri.clone(), 0);
         self.note_queue_start(Some(uri.clone()));
-        self.jump_taken = taken;
+        let mut row = skips - 1;
+        if let Some(mut taken) = taken {
+            taken.saved = saved - self.resume_queue.len();
+            if let Some(before) = self.rows_taken.pop_if(|before| before.jump) {
+                // If that one is held back, its rows go with this one's.
+                let mut held = self.skips_after_adds.iter_mut();
+                if let Some(held) = held.rfind(|held| held.took_rows) {
+                    held.took_rows = false;
+                }
+                taken.follow(before);
+            }
+            // The player still has the rows of a jump it never made. If it
+            // did make it, the song is looked for further up.
+            let (queued, next) = taken.earlier;
+            row += queued + next;
+            self.rows_taken.push(taken);
+        }
         self.set_play_pending(vec![uri.clone()]);
         self.optimistic_playing = Some((true, Instant::now()));
-        match self.target() {
-            Target::Local => {
+        match device_id {
+            None => {
                 // Every Next loads and starts the next song, so a skip per
                 // row played each song in between. The engine drops the
                 // rows above the chosen one from its own queue instead, and
@@ -8658,59 +8790,208 @@ impl App {
                 }
                 self.backend.player(PlayerCommand::Next);
             }
-            Target::Remote(device_id) if self.targets_own_soloist() => {
+            Some(device_id) => {
                 self.starts_unanswered.push(Instant::now());
                 let request = ApiRequest::QueueJump {
-                    index: skips - 1,
+                    index: row,
                     uri,
                     device_id,
                 };
                 if waits || !self.skips_after_adds.is_empty() {
-                    self.hold_command(request, None);
+                    self.hold_command(request, None, true);
                 } else {
                     self.backend.api(request);
-                }
-            }
-            Target::Remote(device_id) => {
-                // The Web API cannot take a song out of another device's
-                // live queue (our own Soloist jumps above), so another
-                // device steps down to the row.
-                // With nothing to act on, one call earns the "pick
-                // something first" toast; a skip per row would repeat it.
-                if device_id.is_none() && self.remote_fresh().is_none() {
-                    self.remote(RemoteAction::Next, None);
-                    return;
-                }
-                for _ in 0..skips {
-                    self.remote(RemoteAction::Next, device_id.clone());
                 }
             }
         }
     }
 
-    /// The player refused the click on a queue row: the rows it took are
-    /// still in line, ahead of any queued since.
-    fn undo_refused_jump(&mut self) {
-        let Some(taken) = self.jump_taken.take() else {
-            return;
+    fn skip_to_next(&mut self) {
+        self.forget_rows_taken();
+        self.resume_load = None;
+        // Move the queue head to the playing row immediately. Do not
+        // pop when there is no active playback target.
+        let target = self.target();
+        let waits = self.queue_add_on_its_way(1);
+        if self.intent_track.is_none() {
+            self.forget_songs_sent();
+        }
+        let taken = if matches!(target, Target::Remote(_)) {
+            let mut additions = self.pending_queue_adds.iter();
+            additions
+                .find(|addition| addition.manual_index == 0 && addition.write.is_some())
+                .cloned()
+        } else {
+            None
         };
+        let queued = match &self.queue {
+            Loadable::Loaded(_) => self.queued_rows_len(),
+            _ => self.manual_queue.len(),
+        };
+        let before = match self.queue.get() {
+            Some(queue) => queue.queue.first().map(|top| {
+                let rows = queue.queue.len();
+                (queue.currently_playing.clone(), top.clone(), rows)
+            }),
+            None => self.manual_queue.first().map(|top| {
+                let top = self.optimistic_queue_item(top, "");
+                (None, top, self.manual_queue.len())
+            }),
+        };
+        let saved = self.resume_queue.len();
+        let adds = self.pending_queue_adds.iter();
+        let adds = adds.filter(|addition| addition.manual_index == 0);
+        let adds: Vec<_> = adds.cloned().collect();
+        let heard = (!matches!(target, Target::Remote(None)) || self.remote_fresh().is_some())
+            && !self.saved_rows_elsewhere();
+        if heard {
+            self.pop_queue_head();
+        }
+        let waiting = self.manual_queue.len();
+        let rows = self.queue.get().map_or(waiting, |queue| queue.queue.len());
+        let before = before.filter(|(_, _, before)| rows < *before);
+        let took_rows = heard && matches!(target, Target::Remote(_));
+        if took_rows {
+            let (playing, top) =
+                before.map_or((None, None), |(playing, top, _)| (playing, Some(top)));
+            // With nothing to take, an empty entry keeps the count.
+            let chosen = top
+                .iter()
+                .map(|top| top.uri().to_string())
+                .next()
+                .unwrap_or_default();
+            let (queued, next) = match queued {
+                0 => (Vec::new(), top.into_iter().collect()),
+                _ => (top.into_iter().collect(), Vec::new()),
+            };
+            let queued: Vec<PlayableItem> = queued;
+            self.rows_taken.push(RowsTaken {
+                playing,
+                chosen,
+                adds: if queued.is_empty() { Vec::new() } else { adds },
+                queued,
+                next,
+                saved: saved - self.resume_queue.len(),
+                earlier: (0, 0),
+                jump: false,
+                replaced: false,
+            });
+        }
+        match target {
+            Target::Remote(device_id) if waits || !self.skips_after_adds.is_empty() => {
+                self.starts_unanswered.push(Instant::now());
+                let next = ApiRequest::Remote {
+                    action: RemoteAction::Next,
+                    device_id,
+                    play: None,
+                    position_ms: 0,
+                    percent: 0,
+                    flag: false,
+                    repeat: String::new(),
+                };
+                self.hold_command(next, taken, took_rows);
+            }
+            Target::Local => self.backend.player(PlayerCommand::Next),
+            Target::Remote(device_id) => self.remote(RemoteAction::Next, device_id),
+        }
+    }
+
+    /// The player never made the skip at `at` in `rows_taken`: the rows it
+    /// took are still in line, ahead of any queued since.
+    fn return_rows(&mut self, at: usize) {
+        let mut taken = self.rows_taken.remove(at);
+        if taken.saved > 0 {
+            self.return_saved(std::mem::take(&mut taken.queued));
+        }
+        let returned = taken.queued.len();
         for addition in &mut self.pending_queue_adds {
-            addition.manual_index += taken.queued.len();
+            addition.manual_index += returned;
+        }
+        for mut addition in taken.adds.into_iter().rev() {
+            if let Some((write, _)) = addition.write {
+                // The same song must not come back a second time.
+                self.skipped_to.retain(|song| song.write != addition.write);
+                if !self.pending_queue_batches.contains_key(&write) {
+                    addition.write = None;
+                    addition.at = addition.at.max(before_a_double_click());
+                }
+            }
+            self.pending_queue_adds.insert(0, addition);
         }
         let songs = taken.queued.iter().map(|item| item.uri().to_string());
         self.manual_queue.splice(0..0, songs);
-        if let Loadable::Loaded(queue) = &mut self.queue
-            && queue.currently_playing.as_ref().map(PlayableItem::uri) == Some(&taken.chosen)
-        {
-            // No answer has brought them back by itself.
-            queue.currently_playing = taken.playing;
-            queue.queue.splice(0..0, taken.queued);
-            let queued = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
-            queue.queue.splice(queued..queued, taken.next);
+        if let Loadable::Loaded(queue) = &mut self.queue {
+            let playing = queue.currently_playing.as_ref().map(PlayableItem::uri);
+            if playing == Some(&taken.chosen) {
+                // No answer has brought them back by itself.
+                queue.currently_playing = taken.playing;
+                queue.queue.splice(0..0, taken.queued);
+                let queued = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
+                queue.queue.splice(queued..queued, taken.next);
+            } else {
+                let rows = queue.queue.iter().map(PlayableItem::uri);
+                let listed = rows.zip(taken.queued.iter().map(PlayableItem::uri));
+                if listed.filter(|(row, song)| row == song).count() < returned {
+                    queue.queue.splice(0..0, taken.queued);
+                }
+            }
         }
+        let chosen = Some(&taken.chosen);
+        self.intent_track
+            .take_if(|intent| Some(&intent.uri) == chosen);
+        self.queue_start_pending
+            .take_if(|start| start.uri.as_ref() == chosen);
         self.queue_started = None;
         self.session_dirty = true;
-        self.refresh_queue(true);
+    }
+
+    /// The skip at `at` was refused, or replaced by a newer choice. Each Next
+    /// pressed after a jump was made, so it took the first of the rows instead.
+    fn return_jump(&mut self, at: usize) {
+        let later = self.rows_taken[at + 1..].iter();
+        let nexts = later.take_while(|taken| !taken.jump).count();
+        for _ in 0..nexts {
+            let next = self.rows_taken.remove(at + 1);
+            let jump = &mut self.rows_taken[at];
+            for mut addition in next.adds {
+                addition.manual_index += jump.queued.len();
+                jump.adds.push(addition);
+            }
+            jump.queued.extend(next.queued);
+            jump.next.extend(next.next);
+            jump.saved += next.saved;
+            // The list on show names this one as the song that plays.
+            jump.chosen = next.chosen;
+        }
+        let jump = &mut self.rows_taken[at];
+        if let Some(last) = nexts.checked_sub(1) {
+            let mut rows = jump.queued.iter().chain(&jump.next);
+            jump.playing = rows.nth(last).cloned();
+        }
+        let queued = nexts.min(jump.queued.len());
+        let next = (nexts - queued).min(jump.next.len());
+        jump.earlier = (queued, next);
+        jump.forget_earlier();
+        self.return_rows(at);
+    }
+
+    /// A skip took these before any player had them.
+    fn return_saved(&mut self, songs: Vec<PlayableItem>) {
+        let uris = songs.iter().map(|item| item.uri().to_string());
+        if self.resume_only() || !self.targets_own_soloist() {
+            self.resume_queue.splice(0..0, uris);
+            self.keep_saved_rows();
+            return;
+        }
+        // Something has started, so they go to it now.
+        let uris: Vec<String> = uris.filter(|uri| self.can_queue(uri)).collect();
+        let start = self.pending_queue_adds.len();
+        for uri in &uris {
+            self.show_queued_song(uri, "");
+        }
+        if !uris.is_empty() {
+            self.write_queue_adds(uris, start);
+        }
     }
 
     /// How many leading rows of Next up are songs the user queued here,
@@ -8819,9 +9100,10 @@ impl App {
         self.queue_seq += 1;
         self.queue_stale_retries = 0;
         self.queue_reorder_pending = Some(Instant::now());
+        let (held, _) = self.rows_held();
         self.backend.api(ApiRequest::MoveInQueue {
-            from,
-            to,
+            from: held + from,
+            to: held + to,
             uri,
             device_id: self.soloist_device_id.clone(),
         });
@@ -8985,9 +9267,17 @@ impl App {
         }
         self.queue_removed = Some((removed, Instant::now()));
         self.queue_seq += 1;
+        let (held, held_next) = self.rows_held();
+        for (index, _) in &mut rows {
+            *index += if *index < queued_len {
+                held
+            } else {
+                held + held_next
+            };
+        }
         self.backend.api(ApiRequest::RemoveFromQueue {
             rows,
-            by_hand: queued_len,
+            by_hand: queued_len + held,
             device_id: self.soloist_device_id.clone(),
         });
     }
@@ -9062,6 +9352,7 @@ impl App {
         // Play may have yet to bring the saved ones back.
         self.forget_saved_queue();
         self.pending_queue_adds.clear();
+        self.rows_taken.clear();
         if !cleared.is_empty() {
             self.queue_cleared = Some((cleared, Instant::now()));
         }
@@ -9106,13 +9397,14 @@ impl App {
         }
         self.queue_removed = Some((removed, Instant::now()));
         self.queue_seq += 1;
+        let (held, _) = self.rows_held();
         self.backend.api(ApiRequest::RemoveFromQueue {
             rows: songs
                 .iter()
                 .enumerate()
-                .map(|(at, (uri, _))| (at, uri.clone()))
+                .map(|(at, (uri, _))| (held + at, uri.clone()))
                 .collect(),
-            by_hand: songs.len(),
+            by_hand: held + songs.len(),
             device_id: self.soloist_device_id.clone(),
         });
     }
@@ -9247,7 +9539,6 @@ impl App {
 
     /// Notes that the list on show already stands after this start.
     fn note_queue_start(&mut self, uri: Option<String>) {
-        self.jump_taken = None;
         self.queue_start_pending = Some(QueueStart {
             target: self.target(),
             at: Instant::now(),
@@ -9393,10 +9684,19 @@ impl App {
         // twice in a row tells this apart from nothing else.
         if let Some((started, at)) = &self.queue_started
             && at.elapsed() < PLAYBACK_HOLD
-            && fetched.currently_playing.as_ref().map(PlayableItem::uri)
+            && (fetched.currently_playing.as_ref().map(PlayableItem::uri)
                 == started.last().map(String::as_str)
+                || self
+                    .left_queued_song
+                    .is_some_and(|at| at.elapsed() < PLAYBACK_HOLD))
             && let Loadable::Loaded(shown) = &self.queue
+            && let queued = self.queued_rows_len()
             && (0..started.len()).any(|from| {
+                // The playlist's rows on show may be those of the one before.
+                let lead = match queued {
+                    0 => fetched.queue.len(),
+                    _ => started.len() - from + queued,
+                };
                 let before = started[from..].iter().map(|uri| (uri.as_str(), false));
                 let rows = shown.queue.iter().enumerate().map(|(row, item)| {
                     // It may have been read before this one was added, too.
@@ -9408,7 +9708,7 @@ impl App {
                 });
                 let mut before = before.chain(rows);
                 fetched.queue.len() >= started.len() - from
-                    && fetched.queue.iter().all(|item| {
+                    && fetched.queue.iter().take(lead).all(|item| {
                         before
                             .by_ref()
                             .find(|(uri, waits)| !waits || *uri == item.uri())
@@ -11866,7 +12166,17 @@ impl App {
                         .replace("{error}", &error.to_string()),
                 ),
             },
-            ApiResponse::StartSuperseded => self.note_start_answered(),
+            ApiResponse::StartSuperseded { jump } => {
+                self.note_start_answered();
+                let mut taken = self.rows_taken.iter();
+                let jump = jump.and_then(|uri| {
+                    taken.position(|taken| taken.jump && taken.replaced && taken.chosen == uri)
+                });
+                if let Some(jump) = jump {
+                    self.return_jump(jump);
+                    self.refresh_queue(true);
+                }
+            }
             ApiResponse::Remote { action, result } => {
                 if changes_song(action) {
                     self.note_start_answered();
@@ -11889,9 +12199,6 @@ impl App {
                 }
                 match result {
                     Ok(()) => {
-                        if action == RemoteAction::Play && !self.start_unanswered() {
-                            self.jump_taken = None;
-                        }
                         // While the mixed queue still runs, this answers an
                         // earlier Play: the one that ends it is to come.
                         if action == RemoteAction::Play
@@ -11911,6 +12218,16 @@ impl App {
                             // nothing else holds, go to Soloist.
                             self.mixed_resume = false;
                             self.requeue_on_soloist();
+                        }
+                        if action == RemoteAction::Play {
+                            if self.start_unanswered() {
+                                // Perhaps a play from before the jump.
+                                let jump = self.rows_taken.iter_mut().rfind(|taken| taken.jump);
+                                jump.into_iter().for_each(RowsTaken::forget_earlier);
+                            } else {
+                                // Those that were not made have said so.
+                                self.rows_taken.retain(|taken| !taken.jump);
+                            }
                         }
                         self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
                         self.remote_command_at = Some(Instant::now());
@@ -11933,7 +12250,18 @@ impl App {
                         }
                         if action == RemoteAction::Play && !replaced {
                             self.requeue_due = false;
-                            self.undo_refused_jump();
+                        }
+                        // One skip fewer was made, so the last row taken is
+                        // still in line.
+                        let mut taken = self.rows_taken.iter();
+                        let refused = match action {
+                            RemoteAction::Play => taken.rposition(|taken| taken.jump),
+                            RemoteAction::Next => taken.rposition(|taken| !taken.jump),
+                            _ => None,
+                        };
+                        if let Some(refused) = refused {
+                            self.return_jump(refused);
+                            self.refresh_queue(true);
                         }
                         if !replaced {
                             self.optimistic_playing = None;
@@ -11950,6 +12278,10 @@ impl App {
                             })
                         {
                             self.intent_track = None;
+                            let playing = self.remote.as_ref();
+                            let playing = playing.and_then(|remote| remote.state.item.as_ref());
+                            let playing = playing.map(|item| item.uri().to_string());
+                            self.settle_skipped_to(playing.as_deref(), false);
                         }
                         let hint = remote_error_hint(
                             error.status(),
@@ -12033,6 +12365,11 @@ impl App {
                 }
                 if result.is_err() {
                     self.remove_failed_queue_adds(request, added);
+                }
+                for taken in &mut self.rows_taken {
+                    for addition in &mut taken.adds {
+                        addition.write.take_if(|(write, _)| *write == request);
+                    }
                 }
                 for addition in &mut self.pending_queue_adds {
                     if addition.write.is_some_and(|(write, _)| write == request) {
@@ -12609,11 +12946,13 @@ impl App {
             return;
         }
         match action {
-            RemoteAction::Next | RemoteAction::Previous => self.hold_command(request, None),
+            RemoteAction::Next | RemoteAction::Previous => {
+                self.hold_command(request, None, false);
+            }
             RemoteAction::Pause => {
                 // At once, and again behind the skips, which start a song.
                 self.backend.api(request.clone());
-                self.hold_command(request, None);
+                self.hold_command(request, None, false);
             }
             _ => {
                 if action == RemoteAction::Play {
@@ -12627,11 +12966,17 @@ impl App {
         }
     }
 
-    fn hold_command(&mut self, request: ApiRequest, taken: Option<PendingQueueAdd>) {
+    fn hold_command(
+        &mut self,
+        request: ApiRequest,
+        taken: Option<PendingQueueAdd>,
+        took_rows: bool,
+    ) {
         self.skips_after_adds.push(HeldCommand {
             at: Instant::now(),
             request,
             taken,
+            took_rows,
         });
     }
 
@@ -12761,11 +13106,24 @@ impl App {
                 }
                 skipped = true;
             }
-            self.skipped_to.extend(held.taken);
+            // With all additions answered the song is there.
+            let open = &self.pending_queue_batches;
+            self.skipped_to.extend(held.taken.filter(|song| {
+                let mut write = song.write.iter();
+                write.any(|(write, _)| open.contains_key(write))
+            }));
+            if matches!(held.request, ApiRequest::QueueJump { .. }) {
+                self.note_songs_jumped_past();
+            }
             self.send_waiting(held.request);
         }
         if !skipped {
             return;
+        }
+        if self.intent_track.is_none() {
+            // Previous came after them.
+            self.forget_songs_sent();
+            self.settle_skipped_to(None, false);
         }
         // The song shown meanwhile is only asked for now.
         self.starts_unanswered.fill(Instant::now());
@@ -12778,28 +13136,54 @@ impl App {
         self.poll_remote_soon();
     }
 
+    /// A jump goes out ahead of songs it passes over. Nothing can take those
+    /// back, so they may play after it all the same.
+    fn note_songs_jumped_past(&mut self) {
+        let Some(taken) = self.rows_taken.iter().rfind(|taken| taken.jump) else {
+            return;
+        };
+        for addition in &taken.adds {
+            let mut write = addition.write.iter();
+            if write.any(|(write, _)| self.pending_queue_batches.contains_key(write)) {
+                self.jumped_past.push((addition.clone(), None));
+            }
+        }
+    }
+
     /// Another start or device was chosen, so the skips held back lead nowhere
     /// now. The songs queued behind them still go where they were queued.
     fn drop_held_skips(&mut self) {
-        // Nothing started the songs still on their way, nor those a Next
-        // that was never sent led to.
-        let mut back = std::mem::take(&mut self.skipped_to);
-        back.retain(|song| {
-            let mut writes = song.write.iter();
-            writes.any(|(write, _)| self.pending_queue_batches.contains_key(write))
-        });
+        let mut held_rows = 0;
         for held in std::mem::take(&mut self.skips_after_adds) {
             if held.skips() {
-                back.extend(held.taken);
+                held_rows += usize::from(held.took_rows);
                 // Never sent, so never answered.
                 self.starts_unanswered.pop();
             } else if matches!(held.request, ApiRequest::AddManyToQueue { .. }) {
                 self.send_waiting(held.request);
             }
         }
-        if !back.is_empty() {
-            self.take_back_additions(back);
+        // What a skip that was never sent took is still in line.
+        for _ in 0..held_rows.min(self.rows_taken.len()) {
+            self.return_rows(self.rows_taken.len() - 1);
         }
+        // Nothing started the songs still on their way either.
+        self.forget_songs_sent();
+        self.settle_skipped_to(None, false);
+        self.forget_rows_taken();
+        for taken in &mut self.rows_taken {
+            taken.replaced = true;
+        }
+    }
+
+    /// Of the songs a Next led to, only those still on their way are sure not
+    /// to have started.
+    fn forget_songs_sent(&mut self) {
+        let open = &self.pending_queue_batches;
+        self.skipped_to.retain(|song| {
+            let mut writes = song.write.iter();
+            writes.any(|(write, _)| open.contains_key(write))
+        });
     }
 
     /// Next went out before the player had the songs it was to lead to, so
@@ -12808,15 +13192,70 @@ impl App {
     /// reached Spotify and still waits.
     fn settle_skipped_to(&mut self, playing: Option<&str>, arrived: bool) {
         let mut songs = std::mem::take(&mut self.skipped_to);
-        if arrived {
-            return;
-        }
         let started = songs.iter().rposition(|song| {
             playing.is_some_and(|playing| self.same_recording(song.item.uri(), playing))
         });
-        songs.drain(..started.map_or(0, |at| at + 1));
+        let passed = if arrived {
+            songs.len()
+        } else {
+            started.map_or(0, |at| at + 1)
+        };
+        for (at, song) in songs.drain(..passed).enumerate() {
+            let open = &self.pending_queue_batches;
+            let late = song
+                .write
+                .is_some_and(|(write, _)| open.contains_key(&write));
+            if late && Some(at) != started {
+                self.jumped_past.push((song, None));
+            }
+        }
         if !songs.is_empty() {
             self.take_back_additions(songs);
+        }
+    }
+
+    /// The skips have led as far as they do. Those beyond the song that plays
+    /// went out before the player had a song for them, and took none.
+    fn settle_rows_taken(&mut self, playing: Option<&str>, arrived: bool) {
+        let mut taken = self.rows_taken.iter();
+        let started = taken.rposition(|taken| {
+            playing.is_some_and(|playing| self.same_recording(&taken.chosen, playing))
+        });
+        // Another copy next in line means that this one is the later of two.
+        let next = self.manual_queue.first().map(String::as_str);
+        let started = started.filter(|started| {
+            let mut later = self.rows_taken[*started..].iter();
+            !arrived && next != playing && later.all(|taken| !taken.jump && !taken.replaced)
+        });
+        if let Some(started) = started {
+            while self.rows_taken.len() > started + 1 {
+                self.return_rows(self.rows_taken.len() - 1);
+            }
+        }
+        // A jump to the song that played already has yet to be answered, and
+        // any Next after it started from there.
+        let unanswered = self.start_unanswered();
+        let taken = self.rows_taken.iter();
+        let before = taken.take_while(|taken| !(taken.jump && unanswered));
+        let before = before.count();
+        self.rows_taken.drain(..before);
+    }
+
+    /// How many queued and playlist rows the skips held back have taken. They
+    /// go out behind an edit of the queue, so the player still has those.
+    fn rows_held(&self) -> (usize, usize) {
+        let held = self.skips_after_adds.iter();
+        let held = held.filter(|held| held.took_rows).count();
+        let taken = self.rows_taken.iter().rev().take(held);
+        taken.fold((0, 0), |(queued, next), taken| {
+            (queued + taken.queued.len(), next + taken.next.len())
+        })
+    }
+
+    /// Skips made earlier have all been answered, and their song plays.
+    fn forget_rows_taken(&mut self) {
+        if self.intent_track.is_none() && !self.start_unanswered() {
+            self.rows_taken.clear();
         }
     }
 
@@ -12826,16 +13265,30 @@ impl App {
         }
         self.queue_start_pending = None;
         self.queue_started = None;
+        // These are back, whatever the skip that took them is answered.
+        self.rows_taken.retain(|taken| {
+            let mut adds = taken.adds.iter();
+            !adds.any(|taken| additions.iter().any(|back| back.write == taken.write))
+        });
         for addition in &mut self.pending_queue_adds {
             addition.manual_index += additions.len();
         }
+        // A list from after the skip may name them already.
+        let listed = self.queue.get().is_some_and(|queue| {
+            let playing = queue.currently_playing.as_ref().map(PlayableItem::uri);
+            let mut back = additions.iter().map(|addition| addition.item.uri());
+            let mut rows = queue.queue.iter().map(PlayableItem::uri);
+            back.all(|uri| playing != Some(uri) && rows.next() == Some(uri))
+        });
         for (at, mut addition) in additions.into_iter().enumerate() {
             addition.manual_index = at;
             self.manual_queue
                 .insert(at, addition.item.uri().to_string());
             if let Loadable::Loaded(queue) = &mut self.queue {
                 queue.currently_playing = None;
-                queue.queue.insert(at, addition.item.clone());
+                if !listed {
+                    queue.queue.insert(at, addition.item.clone());
+                }
             }
             self.pending_queue_adds.insert(at, addition);
         }
@@ -15301,21 +15754,32 @@ impl App {
             self.backend.api(add);
         } else {
             // Sent ahead of a skip still waiting, it would be skipped too.
-            self.hold_command(add, None);
+            self.hold_command(add, None, false);
         }
     }
 
     /// Roll back only the rejected occurrences, leaving accepted songs,
     /// later additions and matching songs in the playing context intact.
     fn remove_failed_queue_adds(&mut self, request: u64, added: usize) {
+        let failed = |addition: &PendingQueueAdd| {
+            let write = addition.write;
+            write.is_some_and(|(write, index)| write == request && index >= added)
+        };
+        // Those a skip took off the list have no place to come back to.
+        self.skipped_to.retain(|song| !failed(song));
+        for taken in &mut self.rows_taken {
+            while let Some(at) = taken.adds.iter().position(failed) {
+                let row = taken.adds.remove(at).manual_index;
+                taken.queued.remove(row);
+                for addition in &mut taken.adds {
+                    addition.manual_index -= usize::from(addition.manual_index > row);
+                }
+            }
+        }
         let mut indexes: Vec<_> = self
             .pending_queue_adds
             .iter()
-            .filter(|addition| {
-                addition
-                    .write
-                    .is_some_and(|(write, index)| write == request && index >= added)
-            })
+            .filter(|addition| failed(addition))
             .map(|addition| addition.manual_index)
             .collect();
         indexes.sort_unstable();
@@ -15860,6 +16324,30 @@ impl App {
         let Loadable::Loaded(queue) = &self.queue else {
             return;
         };
+        if self.manual_queue.is_empty() {
+            let listed = |uri: &str| before.is_some_and(|rows| rows.iter().any(|row| row == uri));
+            for row in &queue.queue {
+                let mut late = self.jumped_past.iter();
+                let at = late.position(|(song, _)| {
+                    let uri = song.item.uri();
+                    linked_from(row, uri) || self.same_recording(uri, row.uri())
+                });
+                let Some(at) = at.filter(|_| !listed(row.uri())) else {
+                    break;
+                };
+                self.manual_queue.push(row.uri().to_string());
+                self.jumped_past.remove(at);
+            }
+        }
+        // A list read before the answer can still come.
+        let open = &self.pending_queue_batches;
+        self.jumped_past.retain_mut(|(song, answered)| {
+            let mut write = song.write.iter();
+            if !write.any(|(write, _)| open.contains_key(write)) && answered.is_none() {
+                *answered = Some(Instant::now());
+            }
+            answered.is_none_or(|at| at.elapsed() < PLAYBACK_HOLD)
+        });
         // An addition without its queued song has played already.
         let manual = &self.manual_queue;
         self.pending_queue_adds.retain(|addition| {
@@ -17055,44 +17543,7 @@ impl App {
                     self.step_resume(true);
                 }
             }
-            Action::Next => {
-                self.resume_load = None;
-                // Move the queue head to the playing row immediately. Do not
-                // pop when there is no active playback target.
-                let target = self.target();
-                let waits = self.queue_add_on_its_way(1);
-                if self.intent_track.is_none() {
-                    self.skipped_to.clear();
-                }
-                let taken = if matches!(target, Target::Remote(_)) {
-                    let mut additions = self.pending_queue_adds.iter();
-                    additions
-                        .find(|addition| addition.manual_index == 0 && addition.write.is_some())
-                        .cloned()
-                } else {
-                    None
-                };
-                if !matches!(target, Target::Remote(None)) || self.remote_fresh().is_some() {
-                    self.pop_queue_head();
-                }
-                match target {
-                    Target::Remote(device_id) if waits || !self.skips_after_adds.is_empty() => {
-                        self.starts_unanswered.push(Instant::now());
-                        let next = ApiRequest::Remote {
-                            action: RemoteAction::Next,
-                            device_id,
-                            play: None,
-                            position_ms: 0,
-                            percent: 0,
-                            flag: false,
-                            repeat: String::new(),
-                        };
-                        self.hold_command(next, taken);
-                    }
-                    Target::Local => self.backend.player(PlayerCommand::Next),
-                    Target::Remote(device_id) => self.remote(RemoteAction::Next, device_id),
-                }
-            }
+            Action::Next => self.skip_to_next(),
             // Previous restarts after three seconds and otherwise steps back,
             // matching librespot.
             Action::Previous if self.resume_only() => {
@@ -17110,8 +17561,18 @@ impl App {
                 // discard that expectation or a quick Next, Previous leaves
                 // the row marker stuck on the skipped-to song.
                 self.intent_track = None;
+                // Nothing else says that such a song still waits.
+                self.forget_songs_sent();
+                self.settle_skipped_to(None, false);
                 // Further into the song Previous only restarts it.
                 self.queue_start_pending = None;
+                // A queued song it leaves does not return to the queue, so a
+                // list that names it is from before.
+                let mut taken = self.rows_taken.iter();
+                self.left_queued_song = taken
+                    .next_back()
+                    .filter(|taken| !taken.queued.is_empty() && !self.mixed_playback)
+                    .map(|_| Instant::now());
                 let steps_back = self
                     .now_playing()
                     .is_some_and(|now| now.position_ms <= RESTART_BEFORE_PREVIOUS);
@@ -26123,6 +26584,11 @@ mod tests {
         (ctx, app)
     }
 
+    fn refused(action: RemoteAction) -> ApiResponse {
+        let result = Err(crate::api::client::ApiError::Network("Try again.".into()));
+        ApiResponse::Remote { action, result }
+    }
+
     /// Opening the app while a phone was paused on some song, perhaps since
     /// days, dropped the saved queue and saved the loss.
     #[test]
@@ -26147,6 +26613,363 @@ mod tests {
         assert!(app.resume_queue.is_empty(), "something else plays now");
     }
 
+    /// A refused Next left its song out of Playing next for good.
+    #[test]
+    fn a_refused_next_puts_its_song_back() {
+        let (a, x, y, c) = (
+            "spotify:track:a",
+            "spotify:track:x",
+            "spotify:track:y",
+            "spotify:track:c",
+        );
+        // The player has both songs.
+        let (ctx, mut app) = queued_on_soloist("refused-next", &[x, y]);
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::Next, &ctx);
+        assert_eq!(rows_shown(&app), [c]);
+        app.handle_api(refused(RemoteAction::Next));
+        assert_eq!(rows_shown(&app), [y, c], "one skip fewer");
+        app.handle_api(refused(RemoteAction::Next));
+        assert_eq!(rows_shown(&app), [x, y, c]);
+        assert_eq!(app.manual_queue, [x, y]);
+        assert_eq!(app.current_track_uri().as_deref(), Some(a));
+        app.backend.shutdown();
+
+        // Spotify has yet to take the song, and the skip went ahead of it.
+        let (ctx, mut app) = queued_on_soloist("refused-next-late", &[]);
+        app.queue_one(x.into(), "x".into(), false);
+        app.apply(Action::Next, &ctx);
+        app.skips_after_adds[0].at -= SKIP_HOLD;
+        app.send_skips_after_adds();
+        assert_eq!(rows_shown(&app), [c]);
+        app.handle_api(refused(RemoteAction::Next));
+        assert_eq!(rows_shown(&app), [x, c]);
+        assert_eq!(app.manual_queue, [x]);
+        assert!(app.skipped_to.is_empty() && app.rows_taken.is_empty());
+
+        // The same, and then Previous before any answer.
+        app.apply(Action::Next, &ctx);
+        app.skips_after_adds[0].at -= SKIP_HOLD;
+        app.send_skips_after_adds();
+        app.apply(Action::Previous, &ctx);
+        assert_eq!(app.manual_queue, [x], "still on its way");
+        app.backend.shutdown();
+    }
+
+    /// The addition itself was refused: nothing is left to come back.
+    #[test]
+    fn a_refused_addition_does_not_come_back_with_a_skip() {
+        let (x, c) = ("spotify:track:x", "spotify:track:c");
+        let (ctx, mut app) = queued_on_soloist("refused-addition", &[]);
+        app.queue_one(x.into(), "x".into(), false);
+        app.apply(Action::Next, &ctx);
+        app.skips_after_adds[0].at -= SKIP_HOLD;
+        app.send_skips_after_adds();
+        let request = *app.pending_queue_batches.keys().next().unwrap();
+        app.handle_api(ApiResponse::QueueBatchAdded {
+            request,
+            added: 0,
+            result: Err(crate::api::client::ApiError::Network("No.".into())),
+        });
+        assert!(app.skipped_to.is_empty());
+        app.handle_api(refused(RemoteAction::Next));
+        assert_eq!(rows_shown(&app), [c]);
+        assert!(app.manual_queue.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// Another device or playlist was chosen before the click on a queue row
+    /// reached the player. The songs it passed over came back under Next up,
+    /// as if nobody had queued them, or not at all.
+    #[test]
+    fn a_click_that_never_reached_the_player_gives_its_songs_back() {
+        let (x, y, z, c) = (
+            "spotify:track:x",
+            "spotify:track:y",
+            "spotify:track:z",
+            "spotify:track:c",
+        );
+        // Held for an addition, and then never sent.
+        let (_ctx, mut app) = queued_on_soloist("dropped-click", &[x, y]);
+        app.queue_one(z.into(), "z".into(), false);
+        app.play_queue_item(2, z.into());
+        assert_eq!(app.skips_after_adds.len(), 1);
+        app.transfer("phone".into());
+        assert_eq!(app.manual_queue, [x, y, z]);
+        assert_eq!(rows_shown(&app), [x, y, z, c]);
+        assert_eq!(app.pending_queue_adds.len(), 1, "z is still on its way");
+        assert!(app.rows_taken.is_empty());
+        app.backend.shutdown();
+
+        // Sent, and replaced on the way.
+        let (_ctx, mut app) = queued_on_soloist("replaced-click", &[x, y]);
+        app.play_queue_item(1, y.into());
+        app.transfer("phone".into());
+        assert!(app.manual_queue.is_empty());
+        app.handle_api(ApiResponse::StartSuperseded {
+            jump: Some(y.into()),
+        });
+        assert_eq!(app.manual_queue, [x, y]);
+        assert_eq!(rows_shown(&app), [x, y, c]);
+        assert!(app.rows_taken.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// The first click's songs were forgotten with the click, or came back
+    /// though the second one had passed them.
+    #[test]
+    fn a_click_that_replaces_another_keeps_its_songs_too() {
+        let (a, x, y, z, c) = (
+            "spotify:track:a",
+            "spotify:track:x",
+            "spotify:track:y",
+            "spotify:track:z",
+            "spotify:track:c",
+        );
+        let twice = |name| {
+            let (_ctx, mut app) = queued_on_soloist(name, &[x, y, z]);
+            app.play_queue_item(0, x.into());
+            app.backend.take_sent_requests();
+            app.play_queue_item(1, z.into());
+            let sent = app.backend.take_sent_requests();
+            let jump =
+                |request: &ApiRequest| matches!(request, ApiRequest::QueueJump { index: 2, .. });
+            assert!(sent.iter().any(jump), "the player still has all three");
+            assert_eq!(rows_shown(&app), [c]);
+            app
+        };
+        let made = || ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Ok(()),
+        };
+        let mut app = twice("two-clicks-refused");
+        app.handle_api(ApiResponse::StartSuperseded {
+            jump: Some(x.into()),
+        });
+        assert_eq!(rows_shown(&app), [c], "the second passes them all");
+        app.handle_api(refused(RemoteAction::Play));
+        assert_eq!(app.manual_queue, [x, y, z]);
+        assert_eq!(rows_shown(&app), [x, y, z, c]);
+        assert_eq!(app.current_track_uri().as_deref(), Some(a));
+        app.backend.shutdown();
+
+        let mut app = twice("first-click-made");
+        app.handle_api(made());
+        app.handle_api(refused(RemoteAction::Play));
+        assert_eq!(app.manual_queue, [y, z]);
+        app.backend.shutdown();
+
+        let mut app = twice("second-click-made");
+        app.handle_api(made());
+        app.handle_api(ApiResponse::StartSuperseded {
+            jump: Some(x.into()),
+        });
+        assert!(app.manual_queue.is_empty());
+        assert_eq!(rows_shown(&app), [c]);
+        app.backend.shutdown();
+    }
+
+    /// With the same song queued before and after it, a skipped song that had
+    /// already ended came back.
+    #[test]
+    fn a_song_that_has_ended_does_not_come_back_before_its_neighbour() {
+        let (x, y) = ("spotify:track:x", "spotify:track:y");
+        let (ctx, mut app) = queued_on_soloist("ended-between-copies", &[x, y, x]);
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::Next, &ctx);
+        assert_eq!(app.manual_queue, [x]);
+        // The other copy plays before anything was heard of y.
+        app.settle_rows_taken(Some(x), false);
+        assert_eq!(app.manual_queue, [x]);
+        app.backend.shutdown();
+    }
+
+    /// The song was in the mixed queue, which had just ended. Next took it off
+    /// the list before the plain player was given it, and it was gone.
+    #[test]
+    fn next_before_the_mixed_queue_is_handed_over_loses_no_song() {
+        let (x, y) = ("spotify:track:x", "spotify:track:y");
+        let (ctx, mut app) = queued_on_soloist("next-at-handover", &[x, y]);
+        app.backend.take_sent_requests();
+        app.mixed_playback = true;
+        app.on_mixed_playback(false);
+        app.requeue_due = true;
+        app.starts_unanswered = vec![Instant::now()];
+        app.apply(Action::Next, &ctx);
+        assert_eq!(app.manual_queue, [y]);
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Ok(()),
+        });
+        let sent = app.backend.take_sent_requests();
+        let added = sent.iter().find_map(|request| match request {
+            ApiRequest::AddManyToQueue { uris, .. } => Some(uris.clone()),
+            _ => None,
+        });
+        assert_eq!(added.unwrap(), [x, y]);
+        assert_eq!(app.manual_queue, [x, y]);
+        app.backend.shutdown();
+    }
+
+    /// Only the list on show said which song the press had taken.
+    #[test]
+    fn a_refused_next_without_a_list_on_show_keeps_its_song() {
+        let (x, y) = ("spotify:track:x", "spotify:track:y");
+        let (ctx, mut app) = queued_on_soloist("refused-next-unlisted", &[x, y]);
+        app.queue = Loadable::NotLoaded;
+        app.apply(Action::Next, &ctx);
+        assert_eq!(app.manual_queue, [y]);
+        app.handle_api(refused(RemoteAction::Next));
+        assert_eq!(app.manual_queue, [x, y]);
+        app.backend.shutdown();
+    }
+
+    /// No player had the song yet, so nothing but this app could bring it back.
+    #[test]
+    fn a_refused_next_gives_a_saved_song_back() {
+        let (a, x, y, c) = (
+            "spotify:track:a",
+            "spotify:track:x",
+            "spotify:track:y",
+            "spotify:track:c",
+        );
+        // Playing already, and the saved songs have yet to go out.
+        let (ctx, mut app) = queued_on_soloist("refused-next-saved", &[]);
+        app.resume_queue = vec![x.into(), y.into()];
+        app.queue = loaded_queue(a, &[x, y, c]);
+        app.apply(Action::Next, &ctx);
+        assert_eq!(app.resume_queue, [y]);
+        app.handle_api(refused(RemoteAction::Next));
+        let kept = [&app.manual_queue[..], &app.resume_queue[..]].concat();
+        let count = |song: &str| kept.iter().filter(|uri| *uri == song).count();
+        assert_eq!((count(x), count(y)), (1, 1), "{kept:?}");
+        app.backend.shutdown();
+    }
+
+    /// The click was dropped for a newer start, so the Next pressed after it
+    /// played the song it was for. That one came back, and the other did not.
+    #[test]
+    fn a_next_after_a_click_that_was_never_made_takes_its_first_song() {
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let (ctx, mut app) = queued_on_soloist("next-after-dropped-click", &[x, y]);
+        app.play_queue_item(0, x.into());
+        app.apply(Action::Next, &ctx);
+        assert_eq!(rows_shown(&app), [c]);
+        app.transfer("phone".into());
+        app.handle_api(ApiResponse::StartSuperseded {
+            jump: Some(x.into()),
+        });
+        assert_eq!(app.manual_queue, [y]);
+        assert_eq!(rows_shown(&app), [y, c]);
+        app.backend.shutdown();
+    }
+
+    /// The player refused the click, and the Next after it led to the first
+    /// song. That one came back while it played.
+    #[test]
+    fn a_next_after_a_refused_click_takes_its_first_song() {
+        let (x, y, z, c) = (
+            "spotify:track:x",
+            "spotify:track:y",
+            "spotify:track:z",
+            "spotify:track:c",
+        );
+        let (ctx, mut app) = queued_on_soloist("next-after-refused-click", &[x, y, z]);
+        app.play_queue_item(1, y.into());
+        app.apply(Action::Next, &ctx);
+        app.handle_api(refused(RemoteAction::Play));
+        assert_eq!(app.manual_queue, [y, z]);
+        assert_eq!(rows_shown(&app), [y, z, c]);
+        app.backend.shutdown();
+    }
+
+    /// The list that named the song came before the report that Next had led
+    /// to another one, and the song got a second row.
+    #[test]
+    fn a_song_next_overtook_comes_back_once() {
+        let (x, c) = ("spotify:track:x", "spotify:track:c");
+        let (ctx, mut app) = queued_on_soloist("overtaken-listed", &[]);
+        app.queue_one(x.into(), "x".into(), false);
+        app.apply(Action::Next, &ctx);
+        app.skips_after_adds[0].at -= SKIP_HOLD;
+        app.send_skips_after_adds();
+        assert_eq!(app.skipped_to.len(), 1);
+        app.queue = loaded_queue(c, &[x]);
+        app.settle_skipped_to(Some(c), false);
+        assert_eq!(app.manual_queue, [x]);
+        assert_eq!(rows_shown(&app), [x]);
+        app.backend.shutdown();
+    }
+
+    /// Another start was dropped, not the click, whose song then played twice.
+    #[test]
+    fn a_click_that_was_made_keeps_its_songs_gone() {
+        let (x, c) = ("spotify:track:x", "spotify:track:c");
+        let (_ctx, mut app) = queued_on_soloist("made-click", &[x]);
+        app.play_request(PlayRequest::context("spotify:playlist:one"), false);
+        app.play_queue_item(0, x.into());
+        app.play_request(PlayRequest::context("spotify:playlist:two"), false);
+        app.handle_api(ApiResponse::StartSuperseded { jump: None });
+        assert!(app.manual_queue.is_empty());
+        for _ in 0..2 {
+            app.handle_api(ApiResponse::Remote {
+                action: RemoteAction::Play,
+                result: Ok(()),
+            });
+        }
+        assert!(app.rows_taken.is_empty());
+        assert!(!rows_shown(&app).contains(&x.to_string()), "{c} is next");
+        app.backend.shutdown();
+    }
+
+    /// Next waits for its song, and the edit goes out ahead of it. The player
+    /// took out another copy, or left one of those cleared.
+    #[test]
+    fn an_edit_behind_a_held_next_names_the_rows_the_player_has() {
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let held = |name| {
+            let (ctx, mut app) = queued_on_soloist(name, &[]);
+            app.mixed_playback = true;
+            app.backend.take_sent_requests();
+            for song in [x, y, x] {
+                app.queue_one(song.into(), song.into(), false);
+            }
+            app.apply(Action::Next, &ctx);
+            assert_eq!(app.skips_after_adds.len(), 1);
+            assert_eq!(rows_shown(&app), [y, x, c]);
+            app.backend.take_sent_requests();
+            app
+        };
+        let mut app = held("remove-behind-next");
+        app.remove_from_mixed_queue(vec![(1, x.into()), (2, c.into())]);
+        let sent = app.backend.take_sent_requests();
+        assert!(
+            matches!(&sent[..], [ApiRequest::RemoveFromQueue { rows, by_hand: 3, .. }]
+                if *rows == [(2, x.to_string()), (3, c.to_string())]),
+            "{sent:?}"
+        );
+        app.backend.shutdown();
+
+        let mut app = held("move-behind-next");
+        app.move_in_mixed_queue(1, 0);
+        let sent = app.backend.take_sent_requests();
+        assert!(
+            matches!(&sent[..], [ApiRequest::MoveInQueue { from: 2, to: 1, .. }]),
+            "{sent:?}"
+        );
+        app.backend.shutdown();
+
+        let mut app = held("clear-behind-next");
+        app.clear_queue();
+        let sent = app.backend.take_sent_requests();
+        assert!(
+            matches!(&sent[..], [ApiRequest::RemoveFromQueue { rows, by_hand: 3, .. }]
+                if *rows == [(1, y.to_string()), (2, x.to_string())]),
+            "{sent:?}"
+        );
+        app.backend.shutdown();
+    }
+
     /// The new song took the top row, and the queued ones showed as songs of
     /// the playlist.
     #[test]
@@ -26160,6 +26983,104 @@ mod tests {
         app.queue_one(y.into(), "y".into(), false);
         assert!(app.resume_queue.is_empty());
         assert_eq!(app.manual_queue, [x, y]);
+        assert_eq!(rows_shown(&app), [x, y, c]);
+        app.backend.shutdown();
+    }
+
+    /// The answer to the newer play made the app forget the click's songs.
+    #[test]
+    fn a_replaced_click_is_told_from_the_play_that_replaced_it() {
+        let (x, y) = ("spotify:track:x", "spotify:track:y");
+        let (_ctx, mut app) = queued_on_soloist("replaced-out-of-order", &[x, y]);
+        app.play_queue_item(1, y.into());
+        assert!(app.manual_queue.is_empty());
+        app.play_request(PlayRequest::context("spotify:playlist:one"), false);
+        // The newer play is answered first.
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Ok(()),
+        });
+        app.handle_api(ApiResponse::StartSuperseded {
+            jump: Some(y.into()),
+        });
+        assert_eq!(app.manual_queue, [x, y]);
+        assert_eq!(rows_shown(&app)[..2], [x, y]);
+        app.backend.shutdown();
+    }
+
+    /// The click went out after two seconds, the addition even later. Its song
+    /// was then listed as one of the playlist's.
+    #[test]
+    fn a_song_a_click_overtook_still_counts_as_queued() {
+        let (a, x, c, d) = (
+            "spotify:track:a",
+            "spotify:track:x",
+            "spotify:track:c",
+            "spotify:track:d",
+        );
+        let (_ctx, mut app) = queued_on_soloist("overtaken", &[]);
+        app.queue = loaded_queue(a, &[c, d]);
+        app.queue_one(x.into(), "x".into(), false);
+        app.play_queue_item(1, c.into());
+        app.skips_after_adds[0].at -= SKIP_HOLD;
+        app.send_skips_after_adds();
+        assert_eq!(rows_shown(&app), [d]);
+        // Spotify takes the song only after the jump.
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Ok(()),
+        });
+        app.remote.as_mut().unwrap().state = soloist_snapshot(Some(c), false).state;
+        app.intent_track = None;
+        answer_queue(&mut app, c, &[x, d]);
+        assert_eq!(rows_shown(&app), [x, d]);
+        assert_eq!(app.manual_queue, [x]);
+        app.backend.shutdown();
+    }
+
+    /// After a start the rows below were the new playlist's, so the old list
+    /// was believed and the songs queued here counted as played.
+    #[test]
+    fn next_right_after_a_start_keeps_the_queued_songs() {
+        let (d, x, y) = ("spotify:track:d", "spotify:track:x", "spotify:track:y");
+        let (ctx, mut app) = queued_on_soloist("next-after-start", &[x, y]);
+        app.apply(Action::Next, &ctx);
+        app.intent_track = None;
+        app.starts_unanswered.clear();
+        app.remote.as_mut().unwrap().state = soloist_snapshot(Some(x), false).state;
+        // Read before the press, with another playlist below.
+        answer_queue(&mut app, x, &[x, y, d]);
+        assert_eq!(app.manual_queue, [y]);
+        assert_eq!(rows_shown(&app)[0], y);
+        app.backend.shutdown();
+    }
+
+    /// The old list starts with that song, which the app took for news.
+    #[test]
+    fn previous_does_not_bring_back_the_queued_song_it_leaves() {
+        let (a, x, c) = ("spotify:track:a", "spotify:track:x", "spotify:track:c");
+        let (ctx, mut app) = queued_on_soloist("previous-from-queued", &[x]);
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::Previous, &ctx);
+        assert_eq!(rows_shown(&app), [c]);
+        // Read before either press.
+        answer_queue(&mut app, a, &[x, c]);
+        assert_eq!(rows_shown(&app), [c]);
+        assert!(app.manual_queue.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// Next took one off the list, though the phone does not have them.
+    #[test]
+    fn next_on_the_phone_takes_no_saved_song() {
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let mut app = reopened_with(&[x, y], &[x, y, c]);
+        app.selected_device = Some("phone".into());
+        let mut remote = soloist_snapshot(Some("spotify:track:d"), false);
+        remote.state.device.as_mut().unwrap().id = Some("phone".into());
+        app.remote = Some(remote);
+        app.skip_to_next();
+        assert_eq!(app.resume_queue, [x, y]);
         assert_eq!(rows_shown(&app), [x, y, c]);
         app.backend.shutdown();
     }
@@ -26557,7 +27478,7 @@ mod tests {
         app.play_request(PlayRequest::context("spotify:playlist:one"), false);
         app.play_request(PlayRequest::context("spotify:playlist:two"), false);
         assert_eq!(app.starts_unanswered.len(), 2);
-        app.handle_api(ApiResponse::StartSuperseded);
+        app.handle_api(ApiResponse::StartSuperseded { jump: None });
         assert!(app.start_unanswered());
         app.handle_api(ApiResponse::Remote {
             action: RemoteAction::Play,

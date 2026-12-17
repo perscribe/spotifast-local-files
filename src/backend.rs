@@ -752,7 +752,10 @@ pub enum ApiResponse {
         result: ApiResult<()>,
     },
     /// A start that a newer one replaced before it reached the player.
-    StartSuperseded,
+    StartSuperseded {
+        /// The song of a click on a queue row, which was never made.
+        jump: Option<String>,
+    },
     Transferred {
         device_id: String,
         result: ApiResult<()>,
@@ -5650,8 +5653,12 @@ fn mixed_start_row(rows: &mut Vec<Option<PlayableItem>>, uri: &str) -> usize {
 /// starts it asked for and trusts no report until each is answered. Moving
 /// playback to another device is not one of them.
 fn superseded_start<T>(request: &ApiRequest) -> Option<(ApiResponse, Vec<T>)> {
-    (!matches!(request, ApiRequest::Transfer { .. }))
-        .then(|| (ApiResponse::StartSuperseded, Vec::new()))
+    let jump = match request {
+        ApiRequest::Transfer { .. } => return None,
+        ApiRequest::QueueJump { uri, .. } => Some(uri.clone()),
+        _ => None,
+    };
+    Some((ApiResponse::StartSuperseded { jump }, Vec::new()))
 }
 
 async fn prepare_mixed(

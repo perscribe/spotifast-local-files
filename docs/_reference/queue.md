@@ -160,7 +160,9 @@ not consume a queue row or restore an older queue saved on this computer.
    way to the device waits for it, so the song is not missed and played late.
    It waits for two seconds at most. After that the player skips to the song
    it has, and the late one returns to the top of the list. Pause never
-   waits. Choosing another device or song drops a skip that still waits.
+   waits. Choosing another device or song drops a skip that still waits, and
+   the songs it took off the list return to where they were. They also return
+   when the player refuses a skip.
 
 6. **Starting a playlist or album keeps your songs.** The rows underneath
    change to the new collection; your songs stay under **Playing next**
@@ -188,6 +190,11 @@ not consume a queue row or restore an older queue saved on this computer.
 
    A song you queue before the first **Play** waits behind the saved ones.
    Starting something else instead drops the saved songs, not the new one.
+   So does music playing on another device. One that is merely paused there
+   changes nothing. With such a device chosen, **Next** asks it for its own
+   next song and takes none of the saved ones, a click on a saved row plays
+   the rows from there on it, and a song you queue goes to it while the saved
+   ones wait for this computer.
 
    A restarted Soloist reports the last song paused but without its playlist
    or queue. Until something plays, the queue saved at close stays on show,

@@ -1445,16 +1445,23 @@ impl<'a> Session<'a> {
 
     /// A newer choice drops the plays still on their way.
     fn supersede(&mut self) {
-        let before = self.due.len();
-        self.unclaimed |= self
-            .due
-            .iter()
-            .any(|(_, _, due)| matches!(due, Due::Change(ApiRequest::QueueJump { .. })));
-        self.due
-            .retain(|(_, _, due)| !matches!(due, Due::Change(request) if replaces(request)));
-        for _ in self.due.len()..before {
+        let mut dropped = Vec::new();
+        self.due.retain(|(_, _, due)| match due {
+            Due::Change(request) if replaces(request) => {
+                dropped.push(match request {
+                    ApiRequest::QueueJump { uri, .. } => Some(uri.clone()),
+                    _ => None,
+                });
+                false
+            }
+            _ => true,
+        });
+        for jump in dropped {
             let at = self.now + self.delay();
-            self.later(at, Due::Answer(Box::new(ApiResponse::StartSuperseded)));
+            self.later(
+                at,
+                Due::Answer(Box::new(ApiResponse::StartSuperseded { jump })),
+            );
         }
     }
 
