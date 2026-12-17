@@ -344,6 +344,25 @@ impl<T> Queue<T> {
     }
 }
 
+/// Where rows named from a list on show wait now. Songs that started since
+/// moved every row up by as many places, and need no more than that: a row
+/// above those has played. Otherwise each row counts only in its own place.
+pub fn moved_up(rows: &[(usize, String)], line: &[&str]) -> Vec<usize> {
+    let places = |started: usize| -> Vec<Option<usize>> {
+        rows.iter()
+            .filter_map(|(index, uri)| {
+                let at = index.checked_sub(started)?;
+                Some((line.get(at) == Some(&uri.as_str())).then_some(at))
+            })
+            .collect()
+    };
+    let last = rows.iter().map(|(index, _)| *index).max().unwrap_or(0);
+    (0..=last)
+        .map(places)
+        .find_map(|places| places.into_iter().collect::<Option<Vec<usize>>>())
+        .unwrap_or_else(|| places(0).into_iter().flatten().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +590,22 @@ mod tests {
             queue.upcoming().copied().collect::<Vec<_>>(),
             ["q", "c", "d"]
         );
+    }
+
+    #[test]
+    fn rows_named_before_a_song_started_are_found_again() {
+        let rows = |rows: &[(usize, &str)]| -> Vec<(usize, String)> {
+            let rows = rows.iter();
+            rows.map(|(at, uri)| (*at, uri.to_string())).collect()
+        };
+        let clear = rows(&[(0, "x"), (1, "m"), (2, "x")]);
+        assert_eq!(moved_up(&clear, &["x", "m", "x", "c"]), [0, 1, 2]);
+        assert_eq!(moved_up(&clear, &["m", "x", "c"]), [0, 1]);
+        assert_eq!(moved_up(&clear, &["x", "c"]), [0]);
+        assert_eq!(moved_up(&rows(&[(2, "m")]), &["b", "m"]), [1]);
+        // Another change: only rows still in place are meant.
+        assert_eq!(moved_up(&rows(&[(0, "x"), (1, "m")]), &["x", "c"]), [0]);
+        assert!(moved_up(&rows(&[(0, "x")]), &["m", "x"]).is_empty());
     }
 
     #[test]

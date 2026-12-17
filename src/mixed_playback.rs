@@ -459,6 +459,21 @@ impl Controller {
                         .collect(),
                 }),
             }),
+            // The top row started by itself before the click arrived. Another
+            // copy further down is not the one chosen.
+            ApiRequest::QueueJump { index: 0, uri, .. }
+                if session.queue.current().uri() == uri
+                    && session
+                        .queue
+                        .upcoming()
+                        .next()
+                        .is_none_or(|item| item.uri() != uri) =>
+            {
+                Some(ApiResponse::Remote {
+                    action: RemoteAction::Play,
+                    result: Ok(()),
+                })
+            }
             ApiRequest::QueueJump { index, uri, .. } => {
                 let position = if session
                     .queue
@@ -1099,15 +1114,11 @@ impl Playing {
         Ok(true)
     }
 
-    /// Takes the named rows of Next up out of line. A row whose index no
-    /// longer holds its song is left alone.
+    /// Takes the named rows of Next up out of line, also when a song started
+    /// meanwhile. A row that no longer waits is left alone.
     async fn remove(&mut self, rows: &[(usize, String)]) -> Result<()> {
         let upcoming: Vec<&str> = self.queue.upcoming().map(PlayableItem::uri).collect();
-        let mut indexes: Vec<usize> = rows
-            .iter()
-            .filter(|(index, uri)| upcoming.get(*index) == Some(&uri.as_str()))
-            .map(|(index, _)| *index)
-            .collect();
+        let mut indexes = crate::mixed_queue::moved_up(rows, &upcoming);
         anyhow::ensure!(
             !indexes.is_empty(),
             "The queue changed. Refresh it and try again."
