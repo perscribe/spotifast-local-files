@@ -125,6 +125,9 @@ const REMOTE_RECHECK: Duration = Duration::from_millis(1200);
 const REMOTE_PUSH_SPACING: Duration = Duration::from_secs(1);
 /// Delay before checking the queue after a local change.
 const QUEUE_RECHECK: Duration = Duration::from_millis(700);
+/// The same while additions wait for Spotify, which may be holding them back
+/// because it was asked too much already.
+const QUEUE_WRITE_RECHECK: Duration = Duration::from_millis(2500);
 /// The longest a skip waits for the queued song it leads to. Spotify can
 /// hold an addition back for minutes, and the press must still do something.
 const SKIP_HOLD: Duration = Duration::from_secs(2);
@@ -5270,10 +5273,7 @@ impl App {
         if let Some(url) = now.art_small.or(now.art_url) {
             self.tint_for(Some(&url));
         }
-        if matches!(self.page(), Page::Queue)
-            || self.show_queue_panel
-            || (self.settings.winamp_window && self.settings.playlist_open)
-        {
+        if self.queue_on_show() {
             self.refresh_queue(true);
         }
         if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
@@ -5562,8 +5562,7 @@ impl App {
                 // queue is the true one from here on.
                 self.queue_remembered = false;
             }
-            let playlist_open = self.settings.winamp_window && self.settings.playlist_open;
-            if (self.show_queue_panel || matches!(self.page(), Page::Queue) || playlist_open)
+            if self.queue_on_show()
                 && !self.queue.is_loading()
                 && self
                     .queue_fetched_at
@@ -8414,6 +8413,13 @@ impl App {
         self.backend.api(ApiRequest::Devices);
     }
 
+    /// Whether any view shows the queue right now.
+    fn queue_on_show(&self) -> bool {
+        self.show_queue_panel
+            || matches!(self.page(), Page::Queue)
+            || (self.settings.winamp_window && self.settings.playlist_open)
+    }
+
     fn refresh_queue(&mut self, force: bool) {
         if !self.is_connected() || !self.network_reachable {
             return;
@@ -10116,13 +10122,15 @@ impl App {
                 {
                     // Keep the optimistic queue and retry after a stale
                     // response. Accept Spotify's state after the retry limit.
-                    if !matches!(self.target(), Target::Local) {
-                        self.poll_remote_soon();
-                    }
+                    let mut recheck = QUEUE_WRITE_RECHECK;
                     if !writing_queue {
+                        if !matches!(self.target(), Target::Local) {
+                            self.poll_remote_soon();
+                        }
                         self.queue_stale_retries = self.queue_stale_retries.saturating_add(1);
+                        recheck = QUEUE_RECHECK;
                     }
-                    self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+                    self.queue_recheck_at = Some(Instant::now() + recheck);
                     return;
                 }
                 if let Err(error) = &result
@@ -12542,7 +12550,9 @@ impl App {
         }
         if self.starts_unanswered.is_empty() {
             self.start_answered_poll = Some(self.remote_poll_seq);
-            self.refresh_queue(true);
+            if self.queue_on_show() {
+                self.refresh_queue(true);
+            }
         }
     }
 
@@ -25714,6 +25724,32 @@ mod tests {
             ]
         ));
         assert!(app.skips_after_adds.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// Every answer during a held back addition asked for the playback state
+    /// and the queue again, and every skip read a queue that nothing showed.
+    #[test]
+    fn a_held_back_addition_does_not_keep_asking_spotify() {
+        let (_ctx, mut app) = listening_on_soloist("quiet-while-writing");
+        let (a, c) = ("spotify:track:a", "spotify:track:c");
+        app.selected_device = Some("own".into());
+        app.queue = loaded_queue(a, &[c]);
+        app.queue_one("spotify:track:x".into(), "x".into(), false);
+        app.remote_polled_at = Instant::now();
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(loaded_queue(a, &[c]).get().unwrap().clone()),
+        });
+        assert!(app.remote_polled_at.elapsed() < Duration::from_millis(500));
+        let due = app.queue_recheck_at.unwrap();
+        assert!(due > Instant::now() + Duration::from_secs(2));
+
+        app.show_queue_panel = false;
+        app.starts_unanswered = vec![Instant::now()];
+        app.backend.take_sent_requests();
+        app.note_start_answered();
+        assert!(app.backend.take_sent_requests().is_empty());
         app.backend.shutdown();
     }
 
