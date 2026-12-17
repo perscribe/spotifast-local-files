@@ -107,6 +107,8 @@ together:
 | `packaging/windows/` | installed name, folder, links |
 | `src/updates.rs` | repository and file names the updater looks for |
 | `README.md`, `packaging/release-notes/`, `packaging/winget/`, this file | links and text |
+| `CHANGELOG.md`, `CONTRIBUTING.md`, `docs/install.md`, `docs/local-files.md`, `.github/SECURITY.md`, the issue and pull request templates | links and text |
+| `.github/assets/logo.svg`, `SOCIAL` in `contrib/perscribe/readme/capture.py` | display name in the pictures |
 
 ## Winget
 
