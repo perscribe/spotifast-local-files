@@ -3,13 +3,14 @@
 Carries the local-files mod forward to the newest upstream Spotifast release.
 
 .DESCRIPTION
-Fetches the tags of the `upstream` remote (crmne/spotifast), finds the newest
-release tag vX.Y.Z that the current branch does not contain yet, creates the
+Fetches the tags of the `upstream` remote (crmne/spotifast) into
+refs/upstream-tags, apart from this fork's own vX.Y.Z tags, finds the newest
+release that the current branch does not contain yet, creates the
 branch update/<tag> from the current branch and merges the tag into it with a
 real merge commit, so the mod's history stays intact.
 
 On a conflict it stops, lists the conflicted files and leaves update/<tag>
-checked out with the merge in progress for a person (or Claude) to resolve.
+checked out with the merge in progress for a person to resolve.
 On a clean merge it runs cargo fmt, clippy and the test suite and reports each
 result. It never pushes, and never moves or rewrites the branch it started
 from: that branch stays where it was, and `git switch <branch>` returns to it.
@@ -53,6 +54,10 @@ param(
 # lines on stderr into errors under Windows PowerShell 5.1.
 $ErrorActionPreference = 'Continue'
 
+# This fork numbers its own releases vX.Y.Z too, so upstream's tags are kept
+# apart: one name may stand for two different releases.
+$TagSpace = 'refs/upstream-tags'
+
 function Write-Step([string]$Text) {
     Write-Host "==> $Text"
 }
@@ -68,7 +73,7 @@ function Stop-Script([int]$Code, [string]$Text) {
 
 function Get-ReleaseTags {
     $tags = @()
-    foreach ($name in (git tag --list 'v*')) {
+    foreach ($name in (git for-each-ref '--format=%(refname:lstrip=2)' $TagSpace)) {
         if ($name -match '^v(\d+)\.(\d+)\.(\d+)$') {
             $tags += [pscustomobject]@{
                 Name    = $name
@@ -80,7 +85,7 @@ function Get-ReleaseTags {
 }
 
 function Test-Contains([string]$Tag) {
-    git merge-base --is-ancestor $Tag HEAD
+    git merge-base --is-ancestor "$TagSpace/$Tag" HEAD
     return ($LASTEXITCODE -eq 0)
 }
 
@@ -105,7 +110,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Step "Fetching tags from $Remote"
-git fetch --tags --quiet $Remote
+git fetch --no-tags --quiet $Remote "+refs/tags/v*:$TagSpace/v*"
 if ($LASTEXITCODE -ne 0) {
     Stop-Script 1 "git fetch from $Remote failed."
 }
@@ -143,12 +148,13 @@ if ($null -eq $newest) {
     Stop-Script 0 "Up to date at $currentName."
 }
 $tag = $newest.Name
+$tagRef = "$TagSpace/$tag"
 Write-Host "Newest upstream release: $tag."
 
 if ($DryRun) {
     # --write-tree touches neither the index nor the working tree; exit 1
     # means conflicts, listed after the tree id until the first blank line.
-    $output = @(git merge-tree --write-tree --name-only --no-messages HEAD $tag)
+    $output = @(git merge-tree --write-tree --name-only --no-messages HEAD $tagRef)
     $code = $LASTEXITCODE
     if ($code -eq 0) {
         Stop-Script 0 "Dry run: merging $tag into $branch is clean."
@@ -188,7 +194,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Step "Merging $tag"
-git merge --no-ff --no-edit -m "Merge Spotifast $tag into $branch" $tag
+git merge --no-ff --no-edit -m "Merge Spotifast $tag into $branch" $tagRef
 if ($LASTEXITCODE -ne 0) {
     $conflicts = @(git diff --name-only --diff-filter=U)
     if ($conflicts.Count -eq 0) {

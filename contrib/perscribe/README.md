@@ -13,7 +13,9 @@ powershell -ExecutionPolicy Bypass -File contrib\perscribe\update-upstream.ps1
 
 The script:
 
-1. fetches the tags of the `upstream` remote (`-Remote` picks another);
+1. fetches the tags of the `upstream` remote (`-Remote` picks another) into
+   `refs/upstream-tags/`, because this fork numbers its own releases `vX.Y.Z`
+   too;
 2. finds the newest `vX.Y.Z` tag the current branch does not contain yet
    (`git merge-base --is-ancestor`), or says the branch is up to date;
 3. refuses to run with uncommitted changes or a detached HEAD;
@@ -41,13 +43,34 @@ prerequisites of MilkDrop and native Soloist audio capture, add
 
 Keep both sides: upstream's change and the mod's behaviour. Read each
 upstream commit that touches the same code as the mod (`git log
-<old-tag>..<new-tag> -- <file>`) before choosing. The mod's code lives mostly
+upstream-tags/<old-tag>..upstream-tags/<new-tag> -- <file>`) before choosing. The mod's code lives mostly
 in `src/mixed_playback.rs`, `src/mixed_queue.rs`, `src/local_library.rs`,
 `src/session_reads.rs` and marked parts of `src/app.rs` and `src/backend.rs`.
 Then commit the merge and rerun the three checks above.
 
-After merging, also:
+### Workflows
 
+Upstream's workflows sign with upstream's accounts and publish to upstream's
+website, package repositories and issue tracker, so none of them is kept here.
+This fork has its own two, under names upstream does not use:
+`local-files-ci.yml` and `local-files-release.yml`. `renovate.json` is gone too.
+
+When upstream changes one of its workflows, the merge reports it as changed
+there and deleted here. Delete it again, along with any workflow that is new
+upstream (a new one merges without a conflict):
+
+```sh
+git rm $(git ls-files -- .github/workflows | grep -v local-files- | sort -u)
+git rm --ignore-unmatch renovate.json
+```
+
+Read upstream's changes to `ci.yml` and `release.yml` first
+(`git diff upstream-tags/<old-tag> upstream-tags/<new-tag> -- .github/workflows`)
+and carry over what applies to Windows x64.
+
+### After merging
+
+- check that `.github/workflows` holds only the two `local-files-` files;
 - check that `INSTALLS_ON_ITS_OWN` in `src/updates.rs` is still `false`, and
   that upstream has not added another path that installs a release by
   itself, which would replace the mod with the plain upstream build;
