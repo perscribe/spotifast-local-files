@@ -1,0 +1,110 @@
+# The checks for this fork. Upstream's workflows are deliberately absent (see
+# contrib/perscribe/README.md, "Workflows"): they use upstream's signing
+# accounts, website, package repositories and issue tracker.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: &no-build
+      - '**/*.md'
+      - 'docs/**'
+      - 'packaging/winget/**'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/workflows/local-files-release.yml'
+  pull_request:
+    paths-ignore: *no-build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Cheap checks on Linux first, so a formatting slip never spends Windows
+  # minutes, which a private repository pays double for.
+  quick:
+    name: Formatting and source checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # With no name, rustup installs what rust-toolchain.toml pins.
+      - name: Pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Dependency sources
+        run: python3 .github/scripts/check-dependency-sources.py
+      - name: No review evidence in the tree
+        run: python3 .github/scripts/check-review-evidence.py
+      - name: New settings need approval
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$BASE"
+          python3 .github/scripts/check-new-settings.py --base "$BASE"
+
+  windows:
+    name: Windows checks
+    needs: quick
+    runs-on: windows-latest
+    # A cold build compiles projectM and every crate for four feature and
+    # profile combinations; a warm one takes far less.
+    timeout-minutes: 90
+    env:
+      # projectm-sys asks CMake for a Visual Studio generator the runner image
+      # no longer satisfies; Ninja in the MSVC environment does the same job.
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # First, while nothing has been built: it takes seconds.
+      - name: install.ps1 against a stand-in server
+        run: python packaging/test-install-ps1.py -v
+      - name: Pinned Rust toolchain
+        run: rustup toolchain install
+      - name: GLEW for libprojectM
+        run: vcpkg install glew:x64-windows-static
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      # Only main saves, so branches do not evict its entry. projectM's cached
+      # CMake build remembers the compiler's full path, so the key follows it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-checks-msvc-${{ env.VCToolsVersion }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Tests (default features)
+        run: cargo test --locked --all-targets
+      - name: Tests and render checks (all features)
+        run: cargo test --locked --all-targets --all-features
+      - name: Documentation tests
+        run: cargo test --locked --all-features --doc
+      - name: Documentation warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --all-features --no-deps
+      # The debug build answers this as well as a release build does, without
+      # the long optimised compile. The release workflow checks the real one.
+      - name: Standalone Windows runtime
+        shell: pwsh
+        run: |
+          cargo build --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $imports = dumpbin /dependents target\debug\spotifast.exe | Out-String
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin failed' }
+          if ($imports -match 'MSVCP[0-9_]*\.dll|VCRUNTIME[0-9_]*\.dll') { throw "Expected the static C++ runtime:`n$imports" }
