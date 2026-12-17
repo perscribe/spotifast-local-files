@@ -13384,6 +13384,8 @@ impl App {
             let rows: Vec<String> = queue
                 .queue
                 .iter()
+                // Those queued by hand come back on their own.
+                .skip(self.resume_queue.len())
                 .take(MAX_PLAYED_URIS - 1)
                 .map(|item| item.uri().to_string())
                 .collect();
@@ -13391,7 +13393,6 @@ impl App {
             let mut request = PlayRequest::tracks(uris).starting_at_index(0);
             request.position_ms = self.resume_position_ms;
             request.upcoming = Some(Arc::new(rows));
-            self.resume_queue.clear();
             self.play_resumed(request);
             self.mixed_resume = true;
             return true;
@@ -31476,7 +31477,8 @@ mod tests {
     }
 
     /// A song queued by hand is not in its playlist, which could not start
-    /// at it: it carries on with the rows on show.
+    /// at it: it carries on with the rows on show. Those queued by hand were
+    /// among them and no longer counted as queued.
     #[test]
     fn a_soloist_restart_under_a_hand_queued_song_keeps_the_rows() {
         let (_ctx, mut app) =
@@ -31492,17 +31494,9 @@ mod tests {
         let play = only_play(&app);
         assert_eq!(play.context_uri, None);
         assert_eq!(play.offset_position, Some(0));
-        assert_eq!(
-            play.uris,
-            [
-                "spotify:track:song",
-                MIXED_QUEUED[0],
-                MIXED_QUEUED[1],
-                "spotify:track:later"
-            ]
-        );
+        assert_eq!(play.uris, ["spotify:track:song", "spotify:track:later"]);
         app.on_mixed_playback(true);
-        assert!(queued_songs(&app).is_empty(), "already among the rows");
+        assert_eq!(queued_songs(&app), MIXED_QUEUED);
         app.backend.shutdown();
     }
 
