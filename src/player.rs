@@ -38,7 +38,7 @@ use librespot_playback::{
     player::{Player, PlayerEvent},
 };
 use librespot_protocol::connect::{Cluster, ClusterUpdate};
-use librespot_protocol::player::PlayerState;
+use librespot_protocol::player::{PlayerState, ProvidedTrack};
 use sha1::{Digest, Sha1};
 
 use crate::api::models::ArtistRef;
@@ -561,9 +561,7 @@ pub struct Engine {
     /// session left it, until something is loaded through this one.
     carrying: std::sync::atomic::AtomicBool,
     watch: Arc<Mutex<Watch>>,
-    /// The queued songs as Previous last put them back in front. librespot
-    /// takes a moment to report them all.
-    requeued: Mutex<Option<(Instant, Vec<String>)>>,
+    follower: Mutex<QueueFollower>,
     notify: Notify,
 }
 
@@ -703,6 +701,9 @@ impl Engine {
             initial_volume: config.initial_volume,
             disable_volume: false,
             volume_steps: 64,
+            // Without it a changed queue is only reported with the next song,
+            // and Previous would put an old one back.
+            emit_set_queue_events: true,
             ..ConnectConfig::default()
         };
         let (spirc, spirc_task) = Spirc::new(
@@ -795,7 +796,7 @@ impl Engine {
             closing,
             audio,
             carrying: std::sync::atomic::AtomicBool::new(carrying),
-            requeued: Mutex::new(None),
+            follower: Mutex::default(),
             watch,
             notify: held_notify,
         })
@@ -1147,44 +1148,32 @@ impl Engine {
     }
 
     fn send_command(&self, command: PlayerCommand) -> Result<()> {
-        let spirc = &self.spirc;
-        let mut requeued = lock(&self.requeued);
-        requeued.take_if(|(at, _)| at.elapsed() > REQUEUE_SETTLE);
-        if let Some((_, queued)) = &mut *requeued {
-            follow_queue(queued, &command);
+        let reported = self.spirc.watch_player_state();
+        let reported = Option::as_ref(&*reported.borrow())
+            .map(QueueLine::of)
+            .unwrap_or_default();
+        let position_ms = {
+            let state = lock(&self.state);
+            // A song still loading has yet to say where it is.
+            if state.loading {
+                0
+            } else {
+                state.position_now()
+            }
+        };
+        let mut follower = lock(&self.follower);
+        for command in follower.send(command, reported, position_ms, Instant::now()) {
+            self.run_command(command)?;
         }
+        Ok(())
+    }
+
+    fn run_command(&self, command: PlayerCommand) -> Result<()> {
+        let spirc = &self.spirc;
         match command {
             PlayerCommand::Toggle => spirc.play_pause()?,
             PlayerCommand::Next => spirc.next()?,
-            PlayerCommand::Previous => {
-                let state = spirc.watch_player_state();
-                let state = state.borrow();
-                if Option::as_ref(&*state).is_some_and(at_first_song) {
-                    // librespot stops when it has no song to go back to;
-                    // Spotify's own players restart the song and play on.
-                    spirc.set_position_ms(0)?;
-                } else {
-                    // Further into the song librespot only restarts it.
-                    let steps_back = lock(&self.state).position_now() < STEPS_BACK_BEFORE;
-                    let queued = Option::as_ref(&*state)
-                        .filter(|_| steps_back)
-                        .map(queued_behind_previous)
-                        .unwrap_or_default();
-                    spirc.prev()?;
-                    let queued = match requeued.take() {
-                        Some((_, held)) if steps_back => held,
-                        _ => queued,
-                    };
-                    if !queued.is_empty() {
-                        // Every queued song, also from another client.
-                        spirc.clear_queue()?;
-                        for uri in &queued {
-                            spirc.add_to_queue(SpotifyUri::from_uri(uri)?)?;
-                        }
-                        *requeued = Some((Instant::now(), queued));
-                    }
-                }
-            }
+            PlayerCommand::Previous => spirc.prev()?,
             PlayerCommand::ClearQueue => spirc.clear_queue()?,
             PlayerCommand::AddToQueue(uri) => spirc.add_to_queue(SpotifyUri::from_uri(&uri)?)?,
             PlayerCommand::RemoveNextTrack { index, uri } => {
@@ -1280,55 +1269,196 @@ fn session_ended(state: &mut LocalState, shut_down: bool, load_known: bool) {
     }
 }
 
-/// Whether librespot's Previous has no song to go back to. Like librespot,
-/// it steps over the delimiter that marks where the context's songs ended.
-fn at_first_song(state: &PlayerState) -> bool {
-    let mut before = state.prev_tracks.iter().rev();
-    match before.next() {
-        Some(last) if last.uid.starts_with("delimiter") => before.next().is_none(),
-        last => last.is_none(),
-    }
-}
-
-/// How long librespot may take to report songs queued again.
-const REQUEUE_SETTLE: Duration = Duration::from_secs(1);
+/// How long librespot may take to report the last of some commands.
+const QUEUE_SETTLE: Duration = Duration::from_secs(1);
+/// After this long a report that fits none of the commands sent is newer than
+/// them: another client changed the queue, or a song ended.
+const QUEUE_REPORT: Duration = Duration::from_millis(300);
 /// librespot's Previous steps back in the first three seconds. A little more
 /// is safe here: putting the queue back when it stood right changes nothing.
 const STEPS_BACK_BEFORE: u32 = 3_500;
+/// librespot keeps this many songs before the playing one.
+const KEPT_BEFORE: usize = 10;
 
-/// The queued songs a step back would leave behind a song of the playlist:
-/// librespot puts the one it leaves in front of them. A queued song it
-/// leaves is gone, and the others stay in front.
-fn queued_behind_previous(state: &PlayerState) -> Vec<String> {
-    const QUEUE: &str = "queue";
-    let lap = state
-        .prev_tracks
-        .last()
-        .is_some_and(|last| last.uid.starts_with("delimiter"));
-    if state.track.provider == QUEUE && !lap {
-        return Vec::new();
-    }
-    let queued = state
-        .next_tracks
-        .iter()
-        .filter(|track| track.provider == QUEUE);
-    queued.map(|track| track.uri.clone()).collect()
+/// What decides where librespot's Previous goes and what it does to the queue.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct QueueLine {
+    /// How many songs come before the playing one. The delimiters that mark
+    /// where the context's songs ended are none: librespot steps over them.
+    pub(crate) before: usize,
+    /// A delimiter comes right before the playing song.
+    pub(crate) lap: bool,
+    /// The playing song was queued.
+    pub(crate) from_queue: bool,
+    pub(crate) queued: Vec<String>,
 }
 
-/// What a command makes of the queued songs.
-fn follow_queue(queued: &mut Vec<String>, command: &PlayerCommand) {
-    match command {
-        PlayerCommand::AddToQueue(uri) => queued.push(uri.clone()),
-        PlayerCommand::ClearQueue => queued.clear(),
-        PlayerCommand::Next if !queued.is_empty() => {
-            queued.remove(0);
+impl QueueLine {
+    fn of(state: &PlayerState) -> Self {
+        const QUEUE: &str = "queue";
+        let delimiter = |track: &&ProvidedTrack| track.uid.starts_with("delimiter");
+        let before = state.prev_tracks.iter();
+        let queued = state
+            .next_tracks
+            .iter()
+            .filter(|track| track.provider == QUEUE);
+        Self {
+            before: before
+                .filter(|track| !delimiter(track))
+                .count()
+                .min(KEPT_BEFORE),
+            lap: state.prev_tracks.last().as_ref().is_some_and(delimiter),
+            from_queue: state.track.provider == QUEUE,
+            queued: queued.map(|track| track.uri.clone()).collect(),
         }
-        PlayerCommand::RemoveNextTrack { uri, .. } => {
-            if let Some(at) = queued.iter().position(|held| held == uri) {
-                queued.remove(at);
+    }
+
+    /// The queued songs a step back would leave behind a song of the
+    /// playlist: librespot puts the one it leaves in front of them. A queued
+    /// song it leaves is gone, and the others stay in front.
+    fn behind_previous(&self) -> Vec<String> {
+        if self.from_queue && !self.lap {
+            return Vec::new();
+        }
+        self.queued.clone()
+    }
+
+    /// What librespot makes of it when it runs `command`.
+    fn follow(&mut self, command: &PlayerCommand) {
+        match command {
+            PlayerCommand::AddToQueue(uri) => self.queued.push(uri.clone()),
+            PlayerCommand::ClearQueue => self.queued.clear(),
+            PlayerCommand::RemoveNextTrack { index, uri }
+                if self.queued.get(*index) == Some(uri) =>
+            {
+                self.queued.remove(*index);
+            }
+            PlayerCommand::Next => {
+                if !self.from_queue {
+                    self.before = (self.before + 1).min(KEPT_BEFORE);
+                    self.lap = false;
+                }
+                self.from_queue = !self.queued.is_empty();
+                if self.from_queue {
+                    self.queued.remove(0);
+                }
+            }
+            PlayerCommand::Previous => {
+                self.before = self.before.saturating_sub(1);
+                self.lap = false;
+                self.from_queue = false;
+            }
+            PlayerCommand::Load(_) | PlayerCommand::Shuffle(true) => {
+                // Where a list starts shows only in the next report.
+                self.before = 0;
+                self.lap = false;
+                self.from_queue &= matches!(command, PlayerCommand::Shuffle(_));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Knows the queue ahead of librespot's reports. They come some time after a
+/// command, so one read right after it is from before it.
+#[derive(Debug, Default)]
+pub(crate) struct QueueFollower {
+    /// The queue before and after each of the last commands.
+    lines: Vec<QueueLine>,
+    sent: Vec<(Instant, PlayerCommand)>,
+}
+
+impl QueueFollower {
+    /// The queue librespot has once it has run every command sent.
+    fn line(&mut self, reported: QueueLine, now: Instant) -> QueueLine {
+        let since = |at: &Instant| now.saturating_duration_since(*at);
+        let settled = self
+            .sent
+            .last()
+            .is_none_or(|(at, _)| since(at) > QUEUE_SETTLE);
+        if settled {
+            self.sent.clear();
+        } else if let Some(last) = self.lines.last() {
+            if self.lines.contains(&reported) {
+                return last.clone();
+            }
+            // It can say where a list started, which no command does.
+            let run = self.lines.iter().rposition(|line| {
+                line.queued == reported.queued && line.from_queue == reported.from_queue
+            });
+            if let Some(run) = run {
+                self.sent.drain(..run);
+            } else {
+                self.sent.retain(|(at, _)| since(at) <= QUEUE_REPORT);
+            }
+        } else {
+            self.sent.retain(|(at, _)| since(at) <= QUEUE_REPORT);
+        }
+        self.lines = vec![reported];
+        for at in 0..self.sent.len() {
+            self.push(at);
+        }
+        self.lines.last().cloned().unwrap_or_default()
+    }
+
+    fn push(&mut self, at: usize) {
+        let mut line = self.lines.last().cloned().unwrap_or_default();
+        line.follow(&self.sent[at].1);
+        self.lines.push(line);
+    }
+
+    /// Notes a command, and gives the ones to send for it: Previous restarts
+    /// the first song, and keeps the queued songs first in line.
+    pub(crate) fn send(
+        &mut self,
+        command: PlayerCommand,
+        reported: QueueLine,
+        position_ms: u32,
+        now: Instant,
+    ) -> Vec<PlayerCommand> {
+        let line = self.line(reported, now);
+        let mut send = vec![command];
+        if send[0] == PlayerCommand::Previous {
+            let moved = |(_, command): &(Instant, PlayerCommand)| {
+                use PlayerCommand::{Load, Next, Previous, Seek};
+                matches!(command, Next | Previous | Seek(_) | Load(_))
+            };
+            if line.before == 0 {
+                // librespot stops when it has no song to go back to;
+                // Spotify's own players restart the song and play on.
+                return vec![PlayerCommand::Seek(0)];
+            }
+            // Further into the song librespot only restarts it.
+            if position_ms >= STEPS_BACK_BEFORE && !self.sent.iter().any(moved) {
+                self.sent.push((now, PlayerCommand::Seek(0)));
+                self.push(self.sent.len() - 1);
+                return send;
+            }
+            let queued = line.behind_previous();
+            if !queued.is_empty() {
+                // Every queued song, also from another client.
+                send.push(PlayerCommand::ClearQueue);
+                send.extend(queued.into_iter().map(PlayerCommand::AddToQueue));
             }
         }
-        _ => {}
+        for command in &send {
+            let changes = matches!(
+                command,
+                PlayerCommand::AddToQueue(_)
+                    | PlayerCommand::ClearQueue
+                    | PlayerCommand::RemoveNextTrack { .. }
+                    | PlayerCommand::Next
+                    | PlayerCommand::Previous
+                    | PlayerCommand::Seek(_)
+                    | PlayerCommand::Shuffle(true)
+                    | PlayerCommand::Load(_)
+            );
+            if changes {
+                self.sent.push((now, command.clone()));
+                self.push(self.sent.len() - 1);
+            }
+        }
+        send
     }
 }
 
@@ -2700,33 +2830,30 @@ mod tests {
     /// delimiter alone is not a song: librespot steps over it.
     #[test]
     fn previous_restarts_the_first_song_rather_than_stopping() {
-        use librespot_protocol::player::ProvidedTrack;
-        let state = |before: &[(&str, &str)]| {
+        let sent = |before: &[(&str, &str)]| {
             let mut state = PlayerState::new();
-            state.prev_tracks = before
-                .iter()
-                .map(|(uri, uid)| ProvidedTrack {
-                    uri: (*uri).into(),
-                    uid: (*uid).into(),
-                    ..Default::default()
-                })
-                .collect();
-            state
+            let tracks = before.iter().map(|(uri, uid)| ProvidedTrack {
+                uri: (*uri).into(),
+                uid: (*uid).into(),
+                ..Default::default()
+            });
+            state.prev_tracks = tracks.collect();
+            let line = QueueLine::of(&state);
+            QueueFollower::default().send(PlayerCommand::Previous, line, 0, Instant::now())
         };
 
         let song = ("spotify:track:a", "a");
         let delimiter = ("spotify:delimiter", "delimiter0");
-        assert!(at_first_song(&state(&[])), "the playlist's first song");
-        assert!(at_first_song(&state(&[delimiter])));
-        assert!(!at_first_song(&state(&[song])));
-        assert!(!at_first_song(&state(&[song, delimiter])));
+        assert_eq!(sent(&[]), [PlayerCommand::Seek(0)], "the first song");
+        assert_eq!(sent(&[delimiter]), [PlayerCommand::Seek(0)]);
+        assert_eq!(sent(&[song]), [PlayerCommand::Previous]);
+        assert_eq!(sent(&[song, delimiter]), [PlayerCommand::Previous]);
     }
 
     /// The app put back only the songs it had queued itself, whatever
     /// Previous did, and those from another client were gone.
     #[test]
     fn previous_puts_every_queued_song_back_in_front() {
-        use librespot_protocol::player::ProvidedTrack;
         let track = |uri: &str, provider: &str| ProvidedTrack {
             uri: uri.into(),
             provider: provider.into(),
@@ -2740,15 +2867,78 @@ mod tests {
             track("phone", "queue"),
             track("c", "context"),
         ];
-        assert_eq!(queued_behind_previous(&state), ["ours", "phone"]);
+        assert_eq!(QueueLine::of(&state).behind_previous(), ["ours", "phone"]);
         // A queued song is not put back, so the others still lead.
         state.track = Some(track("x", "queue")).into();
-        assert!(queued_behind_previous(&state).is_empty());
+        assert!(QueueLine::of(&state).behind_previous().is_empty());
+    }
 
-        let mut queued = vec!["ours".to_string(), "phone".to_string()];
-        follow_queue(&mut queued, &PlayerCommand::AddToQueue("new".into()));
-        follow_queue(&mut queued, &PlayerCommand::Next);
-        assert_eq!(queued, ["phone", "new"]);
+    /// librespot reports a command a moment after it, so Previous put back
+    /// the queue from before: the newest song was gone, a removed one back.
+    #[test]
+    fn previous_knows_the_commands_not_reported_yet() {
+        use PlayerCommand::{AddToQueue, ClearQueue, Next, Previous};
+        let add = |uri: &str| AddToQueue(uri.into());
+        let reported = QueueLine {
+            before: 2,
+            queued: vec!["x".into()],
+            ..QueueLine::default()
+        };
+        let start = Instant::now();
+        let after = |commands: &[PlayerCommand]| {
+            let mut follower = QueueFollower::default();
+            for command in commands {
+                follower.send(command.clone(), reported.clone(), 0, start);
+            }
+            follower.send(Previous, reported.clone(), 0, start)
+        };
+        let back = |songs: &[&str]| {
+            let mut sent = vec![Previous, ClearQueue];
+            sent.extend(songs.iter().map(|uri| add(uri)));
+            sent
+        };
+        assert_eq!(after(&[add("y")]), back(&["x", "y"]));
+        let remove = PlayerCommand::RemoveNextTrack {
+            index: 0,
+            uri: "x".into(),
+        };
+        assert_eq!(after(&[add("y"), remove]), back(&["y"]));
+        assert_eq!(after(&[ClearQueue]), [Previous]);
+        // `x` plays, and leaves for good.
+        assert_eq!(after(&[add("y"), Next]), [Previous]);
+        assert_eq!(after(&[add("y"), Next, Next]), [Previous]);
+        assert_eq!(after(&[add("y"), Next, Next, Next]), [Previous]);
+        // Twice in a row, past the first song.
+        assert_eq!(after(&[Previous]), back(&["x"]));
+        assert_eq!(after(&[Previous, Previous]), [PlayerCommand::Seek(0)]);
+
+        // The album starts at its second song, which only a report says, and
+        // this one names the first of the two songs queued since.
+        let mut follower = QueueFollower::default();
+        let load = PlayerCommand::Load(LoadSpec::default());
+        for command in [load, add("y"), add("z")] {
+            follower.send(command, reported.clone(), 0, start);
+        }
+        let mut one = QueueLine {
+            before: 1,
+            ..QueueLine::default()
+        };
+        one.queued = vec!["x".into(), "y".into()];
+        assert_eq!(
+            follower.send(Previous, one, 0, start),
+            back(&["x", "y", "z"])
+        );
+
+        // A report that fits nothing sent is another client's doing.
+        let mut follower = QueueFollower::default();
+        follower.send(add("y"), reported.clone(), 0, start);
+        let mut phone = reported.clone();
+        phone.queued = vec!["x".into(), "y".into(), "p".into()];
+        let later = start + Duration::from_millis(500);
+        assert_eq!(
+            follower.send(Previous, phone, 0, later),
+            back(&["x", "y", "p"])
+        );
     }
 
     /// Spotify making this Connect device inactive must not be mistaken for
