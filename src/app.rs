@@ -12609,6 +12609,14 @@ impl App {
     /// Sends the commands held back for an addition, in order, up to the first
     /// skip whose song is still on its way and that has not waited too long.
     fn send_skips_after_adds(&mut self) {
+        let target = self.target();
+        let mut skips = self.skips_after_adds.iter().filter(|held| held.skips());
+        if skips.any(|held| Target::Remote(held.device().cloned()) != target) {
+            self.drop_held_skips();
+            self.intent_track = None;
+            self.queue_start_pending = None;
+            return;
+        }
         // The newest press that has waited long enough takes those before it.
         let late = self
             .skips_after_adds
@@ -12649,6 +12657,19 @@ impl App {
             }
         }
         self.poll_remote_soon();
+    }
+
+    /// Another start or device was chosen, so the skips held back lead nowhere
+    /// now. The songs queued behind them still go where they were queued.
+    fn drop_held_skips(&mut self) {
+        for held in std::mem::take(&mut self.skips_after_adds) {
+            if held.skips() {
+                // Never sent, so never answered.
+                self.starts_unanswered.pop();
+            } else if matches!(held.request, ApiRequest::AddManyToQueue { .. }) {
+                self.send_waiting(held.request);
+            }
+        }
     }
 
     /// Next went out before the player had the songs it was to lead to, so
@@ -13084,12 +13105,7 @@ impl App {
         if self.wait_for_liked_songs(&request, shuffle_first) {
             return;
         }
-        for held in std::mem::take(&mut self.skips_after_adds) {
-            // The skips lead nowhere now, but the queue outlives this start.
-            if matches!(held.request, ApiRequest::AddManyToQueue { .. }) {
-                self.send_waiting(held.request);
-            }
-        }
+        self.drop_held_skips();
         self.resumed = false;
         self.queue_remembered = false;
         if request.context_uri != self.mixed_context {
@@ -14145,6 +14161,7 @@ impl App {
     }
 
     fn transfer(&mut self, device_id: String) {
+        self.drop_held_skips();
         let play = self.now_playing().is_some_and(|now| now.playing);
         if self.drop_held_mixed_play() {
             // This device was chosen after Soloist began to restart.
@@ -25695,6 +25712,39 @@ mod tests {
             ]
         ));
         assert!(app.skips_after_adds.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// Next still waited for its song when another device was chosen, and
+    /// then skipped a song on the one left behind.
+    #[test]
+    fn a_held_skip_is_dropped_with_its_device() {
+        let (ctx, mut app) = listening_on_soloist("held-skip-device");
+        let (a, x, y) = ("spotify:track:a", "spotify:track:x", "spotify:track:y");
+        app.selected_device = Some("own".into());
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[]);
+        app.queue_one(x.into(), "x".into(), false);
+        app.apply(Action::Next, &ctx);
+        app.queue_one(y.into(), "y".into(), false);
+        app.backend.take_sent_requests();
+        app.transfer("phone".into());
+        let sent = app.backend.take_sent_requests();
+        assert!(
+            matches!(
+                &sent[..],
+                [
+                    ApiRequest::AddManyToQueue { uris, device_id, .. },
+                    ApiRequest::Transfer { .. }
+                ] if *uris == [y] && device_id.as_deref() == Some("own")
+            ),
+            "{sent:?}"
+        );
+        assert!(app.starts_unanswered.is_empty());
+        let own = Target::Remote(Some("own".into()));
+        assert!(app.pending_queue_batches.values().all(|at| *at == own));
         app.backend.shutdown();
     }
 
