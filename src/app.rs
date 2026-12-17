@@ -10229,6 +10229,11 @@ impl App {
                     return;
                 }
                 self.queue_stale_retries = 0;
+                let dealt = self.queue_shuffle_pending.is_some()
+                    || self
+                        .queue
+                        .get()
+                        .is_some_and(|queue| queue.currently_playing.is_none());
                 if result.is_ok() {
                     self.queue_cleared = None;
                     self.queue_shuffle_pending = None;
@@ -10241,7 +10246,7 @@ impl App {
                 if let Some(by_hand) = self.mixed_by_hand {
                     self.take_mixed_queue(by_hand);
                 } else {
-                    self.reconcile_pending_queue(before.as_deref());
+                    self.reconcile_pending_queue(before.as_deref(), dealt);
                 }
                 if let Some(queue) = self.queue.get() {
                     let uris: Vec<String> = queue
@@ -15705,12 +15710,36 @@ impl App {
         self.session_dirty = true;
     }
 
+    /// Whether the playlist or album that plays is known to be without a song.
+    fn not_in_context(&self, uri: &str) -> bool {
+        let other = |item: &str| !self.same_recording(item, uri);
+        let Some(context) = self.playing_context_uri() else {
+            return false;
+        };
+        if let Some(id) = context.strip_prefix("spotify:playlist:") {
+            self.playlist_pages.get(id).is_some_and(|page| {
+                let mut songs = page.items.items.iter().filter_map(PlaylistItem::playable);
+                page.items.is_complete() && songs.all(|song| other(song.uri()))
+            })
+        } else if let Some(id) = context.strip_prefix("spotify:album:") {
+            self.album_pages.get(id).is_some_and(|page| {
+                page.tracks.is_complete() && page.tracks.items.iter().all(|song| other(&song.uri))
+            })
+        } else {
+            false
+        }
+    }
+
     /// The songs queued here together with those another client queued among
     /// or ahead of them, and where each of ours is in that list now. The
     /// answer must be the list as it was `before` with our songs, once there,
     /// and a few new rows: a playlist's own copy of a queued song does not
     /// look like that.
-    fn queued_elsewhere_too(&self, before: &[String]) -> Option<(Vec<String>, Vec<usize>)> {
+    fn queued_elsewhere_too(
+        &self,
+        before: &[String],
+        dealt: bool,
+    ) -> Option<(Vec<String>, Vec<usize>)> {
         let rows = &self.queue.get()?.queue;
         let rows: Vec<&str> = rows.iter().map(|item| item.uri()).collect();
         if rows.len() <= before.len() && rows.iter().zip(before).all(|(row, held)| row == held) {
@@ -15755,8 +15784,25 @@ impl App {
                 let mut theirs = theirs.iter();
                 known.iter().all(|song| theirs.any(|row| row == song))
                     && below.iter().zip(rest).all(|(row, held)| row == held)
-                    && (below.len() == rest.len() || full)
+                    && (below.len() == rest.len() || (full && !rest.is_empty()))
             });
+            // After a start or a shuffle the playlist's rows are others. What
+            // was on top before and still is was queued, unless ours is
+            // really the playlist's own copy.
+            let goes_on = (goes_on
+                && !dealt
+                // With nothing below them, only that tells them apart.
+                && (!rest.is_empty() || theirs.iter().all(|row| self.not_in_context(row))))
+                || (dealt
+                    && rest.iter().zip(&theirs).filter(|(a, b)| a == b).count() == theirs.len()
+                    && found.iter().all(|row| self.not_in_context(rows[*row])));
+            // So does a song of ours that the playlist never had: nothing but
+            // queued songs can be ahead of it.
+            let goes_on = goes_on
+                || found.iter().all(|row| {
+                    let row = rows[*row];
+                    self.not_in_context(row) && !rest.iter().any(|held| held == row)
+                });
             if !ours && goes_on {
                 let mut all: Vec<String> =
                     rows[..=last].iter().map(|row| row.to_string()).collect();
@@ -15773,9 +15819,13 @@ impl App {
     /// Lines the queued songs up with an accepted answer. An addition it does
     /// not know yet keeps its row. Any other song missing from the answer has
     /// started, or was taken out elsewhere, and no longer waits here.
-    fn reconcile_pending_queue(&mut self, before: Option<&[String]>) {
+    ///
+    /// `before` are the rows on show without the additions, and `dealt` says
+    /// that a start or a shuffle has changed the playlist's rows since.
+    fn reconcile_pending_queue(&mut self, before: Option<&[String]>, dealt: bool) {
         self.expire_pending_queue_adds();
-        if let Some((all, places)) = before.and_then(|before| self.queued_elsewhere_too(before)) {
+        let elsewhere = before.and_then(|before| self.queued_elsewhere_too(before, dealt));
+        if let Some((all, places)) = elsewhere {
             // Spotify plays queued songs before the playlist's, so these were
             // queued as well.
             self.manual_queue = all;
@@ -15840,7 +15890,12 @@ impl App {
                 landed[at] = !waits;
             }
             lead = landed.iter().filter(|landed| **landed).count();
-        } else if let Some((from, to)) = (0..manual.len()).find_map(run) {
+        } else if let Some((from, to)) = (0..manual.len())
+            .filter_map(run)
+            // The longest, and the first of those: a song queued twice also
+            // matches from its other copy.
+            .min_by_key(|(from, to)| from + manual.len() - to)
+        {
             // Those ahead of it have started, even ones no answer named.
             waiting[..from].fill(false);
             landed[from..to].fill(true);
@@ -26086,6 +26141,50 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// With Repeat on, Spotify lists the playlist several times over. A song
+    /// queued from that playlist was looked for in there, and every song
+    /// above it then counted as queued, too.
+    #[test]
+    fn a_repeated_playlist_is_not_taken_for_queued_songs() {
+        let (_ctx, mut app) = queued_on_soloist("repeated-list", &[]);
+        let songs: Vec<String> = (0..7).map(|at| format!("spotify:track:l{at}")).collect();
+        let round: Vec<&str> = songs.iter().map(String::as_str).collect();
+        app.queue = loaded_queue("spotify:track:a", &round[..3]);
+        app.queue_one(round[5].into(), "l5".into(), false);
+        app.pending_queue_batches.clear();
+        let listed: Vec<&str> = round.iter().copied().cycle().take(20).collect();
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(loaded_queue("spotify:track:a", &listed)
+                .get()
+                .unwrap()
+                .clone()),
+        });
+        assert_eq!(app.manual_queue, [round[5]]);
+        app.backend.shutdown();
+    }
+
+    /// Two queued songs had played before the app heard of it. The one queued
+    /// twice was found at its first place, and everything listed again.
+    #[test]
+    fn a_song_queued_twice_is_found_at_its_second_place() {
+        let (b, d, x) = ("spotify:track:b", "spotify:track:d", "spotify:track:x");
+        let (_ctx, mut app) = queued_on_soloist("second-copy", &[]);
+        for uri in [b, d, b, x] {
+            app.queue_one(uri.into(), "song".into(), false);
+        }
+        app.pending_queue_batches.clear();
+        app.remote.as_mut().unwrap().state.item = Some(queued_song(d));
+        app.last_now_playing_uri = Some(d.into());
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(loaded_queue(d, &[b, x]).get().unwrap().clone()),
+        });
+        assert_eq!(rows_shown(&app), [b, x]);
+        assert_eq!(app.manual_queue, [b, x]);
+        app.backend.shutdown();
+    }
+
     /// Every answer during a held back addition asked for the playback state
     /// and the queue again, and every skip read a queue that nothing showed.
     #[test]
@@ -26176,11 +26275,11 @@ mod tests {
         answer(&mut app, &[a, c, b, p, a, c, b, p]);
         assert_eq!(app.manual_queue, [b]);
         let before = [b, a, c, b, p, a, c, b].map(String::from);
-        assert_eq!(app.queued_elsewhere_too(&before), None);
+        assert_eq!(app.queued_elsewhere_too(&before, false), None);
         app.queue = loaded_queue(p, &[&[c; 17][..], &[b, c, c]].concat());
         let before = [&[c; 17][..], &[b, c]].concat();
         let before: Vec<String> = before.into_iter().map(String::from).collect();
-        assert_eq!(app.queued_elsewhere_too(&before), None);
+        assert_eq!(app.queued_elsewhere_too(&before, false), None);
         // The playlist's own copy is none of ours.
         app.manual_queue.clear();
         app.pending_queue_adds.clear();
@@ -27725,7 +27824,7 @@ mod tests {
         });
         app.local.playback = Playback::Playing;
         app.queue = loaded_queue("spotify:track:b", &["spotify:track:c"]);
-        app.reconcile_pending_queue(None);
+        app.reconcile_pending_queue(None, false);
         let (_, next) = queue_uris(&app);
         assert_eq!(next, vec!["spotify:track:c"], "no resurrected row on top");
         assert!(
@@ -29181,7 +29280,7 @@ mod tests {
             "spotify:track:a",
             &["spotify:track:b", "spotify:track:ctx1"],
         );
-        app.reconcile_pending_queue(None);
+        app.reconcile_pending_queue(None, false);
         let (_, next) = queue_uris(&app);
         assert_eq!(
             next,
@@ -32657,11 +32756,11 @@ mod tests {
         assert_eq!(rows_shown(&app), [x, a, x]);
         let before = app.rows_before_pending_adds();
         app.queue = Loadable::Loaded(answer(&[a, x]));
-        app.reconcile_pending_queue(before.as_deref());
+        app.reconcile_pending_queue(before.as_deref(), false);
         assert_eq!(rows_shown(&app), [x, a, x], "still from before the add");
         let before = app.rows_before_pending_adds();
         app.queue = Loadable::Loaded(answer(&[x, a, x]));
-        app.reconcile_pending_queue(before.as_deref());
+        app.reconcile_pending_queue(before.as_deref(), false);
         assert_eq!(rows_shown(&app), [x, a, x], "landed, and not added again");
         assert!(app.pending_queue_adds.is_empty());
         app.backend.shutdown();
