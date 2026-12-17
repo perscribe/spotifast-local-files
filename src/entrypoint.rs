@@ -756,7 +756,7 @@ pub(crate) fn run() -> eframe::Result<()> {
             }))
         }));
         fastframe_graphics::Graphics::new("Spotifast")
-            .help(spotifast::window::DOWNLOAD_PAGE)
+            .help(spotifast::window::GRAPHICS_HELP)
             .dialog(move |trouble| spotifast::window::no_window_dialog(locale, trouble))
             .run_native(
                 || options.take().expect("one try opens the window"),

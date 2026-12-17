@@ -4599,14 +4599,12 @@ impl Worker {
             let result = usable.and_then(|()| {
                 (|| {
                     let updater = crate::updates::updater(&proxy)?.with_source(source);
-                    // Only a release whose signed checksums verify is
-                    // announced, whether or not this copy can install it.
+                    // A newer release is always announced; only one whose
+                    // signed checksums verify can be installed.
                     let Some(release) = updater.check()? else {
                         return Ok(None);
                     };
-                    let support = crate::updates::support(&updater, &release).map_err(|error| {
-                        anyhow::anyhow!("Couldn't verify version {}: {error:#}", release.version)
-                    })?;
+                    let support = crate::updates::support(&updater, &release);
                     Ok(Some((release, support)))
                 })()
                 .map_err(|error: anyhow::Error| format!("{error:#}"))

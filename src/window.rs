@@ -13,14 +13,15 @@ pub fn on_top_unavailable(locale: crate::i18n::Locale) -> std::borrow::Cow<'stat
     )
 }
 
-/// The download guide, which documents the OpenGL 2.0 requirement and is
-/// the help page the no-window dialog offers.
-pub const DOWNLOAD_PAGE: &str = "https://spotifast.rocks/download/";
+/// Upstream's guide to Windows, the one page that explains the OpenGL 2.0
+/// requirement: the help page the no-window dialog opens. Its downloads are
+/// upstream's, so the dialog also says where the mod's are.
+pub const GRAPHICS_HELP: &str = "https://spotifast.rocks/download/#windows";
 
 /// The dialog fastframe-graphics shows when no window could open, in the
 /// interface language: Windows on ARM is pointed at Microsoft's
 /// compatibility pack, where its OpenGL comes from; anything else at the
-/// graphics driver and the download guide.
+/// graphics driver and upstream's guide.
 pub fn no_window_dialog(
     locale: crate::i18n::Locale,
     trouble: &fastframe_graphics::Trouble<'_>,
@@ -57,7 +58,12 @@ fn no_window_body(
             // of the Spotifast download page.
             "Spotifast needs a graphics driver with OpenGL 2.0 or newer, and this PC or virtual machine does not provide one. Install the graphics driver, or turn on GPU acceleration for the virtual machine. Open {url} to read more?",
         )
-        .replace("{url}", help_url.unwrap_or(DOWNLOAD_PAGE)),
+        .replace("{url}", help_url.unwrap_or(GRAPHICS_HELP))
+            + &format!(
+                "\n\n{} downloads: {}",
+                crate::updates::NAME,
+                crate::updates::RELEASES
+            ),
         _ => return None,
     })
 }
@@ -236,7 +242,7 @@ mod tests {
                 "Spotifast",
                 Cause::WindowsOnArm,
                 details,
-                Some(DOWNLOAD_PAGE),
+                Some(GRAPHICS_HELP),
             ),
         );
         assert!(arm.body.contains("Compatibility Pack"));
@@ -252,14 +258,18 @@ mod tests {
                 "Spotifast",
                 Cause::NoGraphicsDriver,
                 details,
-                Some(DOWNLOAD_PAGE),
+                Some(GRAPHICS_HELP),
             ),
         );
         assert_eq!(x64.title, "Spotifast cannot open its window");
-        assert_eq!(x64.link.as_deref(), Some(DOWNLOAD_PAGE));
+        assert_eq!(x64.link.as_deref(), Some(GRAPHICS_HELP));
         assert!(x64.body.contains("OpenGL 2.0"));
         assert!(x64.body.contains("virtual machine"));
-        assert!(x64.body.contains(DOWNLOAD_PAGE));
+        assert!(x64.body.contains(GRAPHICS_HELP));
+        assert!(x64.body.ends_with(&format!(
+            "Spotifast Local Files downloads: {}/releases",
+            env!("CARGO_PKG_REPOSITORY")
+        )));
         assert!(!x64.body.contains("{url}"));
         assert_eq!(
             (x64.open_label.as_str(), x64.close_label.as_str()),

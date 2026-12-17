@@ -296,10 +296,16 @@ song whose audio does not arrive is skipped as before.
   api.github.com once a day for updates. You can turn off automatic checks in
   Settings, or request one there at any time. On macOS, **Check for Updates**
   is also in the application menu. On a connection the system reports as
-  metered (Windows), the daily check, automatic downloads, and the large cover
+  metered (Windows), the daily check and the large cover
   the media controls show wait for one that is not; a check by hand still
-  runs. On macOS, the daily check and automatic downloads also wait while the
+  runs. On macOS, the daily check also waits while the
   system reports no internet connection.
+
+  The local-files mod asks for the releases of its own repository, never
+  upstream's. A newer one is announced with a link to its page, where you
+  download it yourself. Nothing is downloaded or installed in the app, because
+  the mod has no release signing key yet. The rest of this section describes
+  what a build with a key in `assets/update-public-key.hex` does.
 
   On Windows, macOS, and Linux, downloading an update fetches release metadata and
   `checksums.txt` and `checksums.txt.sig` from the project's GitHub release. It
@@ -311,20 +317,24 @@ song whose audio does not arrive is skipped as before.
   connections. Applying proxy settings replaces that client, even when the
   policy is unchanged, so System resolves the current proxy again;
   an invalid replacement blocks requests instead of using the previous route.
-  Automatic downloads are optional; installation always waits for your click.
+  Nothing downloads by itself; downloading and installing both wait for your click.
   Checks and downloads do not open the update popup. The green update pill opens
   it on request; closing the popup does not cancel a download.
   No Spotify credential is sent. Missing or invalid publisher signatures are
-  rejected; the updater does not fall back to trusting unsigned checksums.
+  rejected; the updater does not fall back to trusting unsigned checksums. Such
+  a release is only announced, with a link to its page.
 
-  Updates stage their files in a private `.spotifast-update-*` directory beside
+  Updates stage their files in a private `.spotifast-local-files-update-*` directory beside
   the application so replacement stays on the same filesystem. The directory
   retains the previous executable or Mac app bundle and `result.txt` for recovery and diagnosis.
   Helper startup errors are retained in `helper.log`. On macOS the helper runs
   from a copy of the whole signed bundle in that directory, so replacing or
   restoring the installed app never moves the helper's own code.
-  Settings, caches and credential stores are not replaced. Package-manager
-  installs keep their package-manager update path. Mac updates verify the bundle
+  Directories named `.spotifast-update-*` are upstream's, or left by the mod
+  before 1.0.0. The app leaves them alone; uninstalling the Windows package
+  removes them from a folder named `Spotifast-local-files`, which only the mod
+  uses.
+  Settings, caches and credential stores are not replaced. Mac updates verify the bundle
   identifier, version and code signature before replacing the whole app bundle.
   A Developer ID installation also requires the same signing team and a passing
   macOS security assessment. Apps running from a disk image or an App Translocation

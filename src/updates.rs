@@ -30,7 +30,7 @@ pub use fastframe_update::{
     Unsupported, Updater,
 };
 use fastframe_update::{MacConfig, ManagedUpdate, ReqwestTransport, UpdateConfig};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// The version this build is.
@@ -45,6 +45,26 @@ pub const NAME: &str = "Spotifast Local Files";
 /// then on a release whose `checksums.txt.sig` verifies with it can be
 /// downloaded and installed in the app. Never upstream's key.
 const SIGNING_KEY: &str = include_str!("../assets/update-public-key.hex");
+
+/// Whether `text` is empty or a key as fastframe-update reads one: 64
+/// hexadecimal digits, with nothing but ASCII white space around them.
+const fn empty_or_key(text: &str) -> bool {
+    let digits = text.trim_ascii().as_bytes();
+    let mut index = 0;
+    while index < digits.len() {
+        if !digits[index].is_ascii_hexdigit() {
+            return false;
+        }
+        index += 1;
+    }
+    digits.is_empty() || digits.len() == 64
+}
+
+// A mistake in the file would otherwise build and refuse every release.
+const _: () = assert!(
+    empty_or_key(SIGNING_KEY),
+    "assets/update-public-key.hex must be empty or exactly 64 hexadecimal digits"
+);
 
 /// Whether the app can download and install a release itself. Without a
 /// signing key nothing could tell who published one, so a newer release is
@@ -67,8 +87,17 @@ const IN_PACKAGE_MANAGERS: bool = false;
 const ANNOUNCED: &str =
     "This copy can't install updates itself. Download the new version from its release page.";
 
+/// `text` with the mod's name for "Spotifast", for the translated sentences
+/// that announce the mod's releases.
+pub fn named(text: &str) -> String {
+    text.replace("Spotifast", NAME)
+}
+
 /// The repository's address, which `Cargo.toml` names.
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// Where a person downloads a release.
+pub const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 
 /// Where the release files are.
 const DOWNLOADS: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download");
@@ -152,12 +181,73 @@ pub fn download(
     progress: impl FnMut(u64, u64),
 ) -> anyhow::Result<Prepared> {
     anyhow::ensure!(INSTALLS_IN_APP, ANNOUNCED);
+    if cfg!(windows)
+        && let Ok(installation) = updater.installation()
+    {
+        anyhow::ensure!(is_ours(&installation), ANNOUNCED);
+    }
     updater.download(release, progress)
+}
+
+/// Whether an update may replace `installation`. Upstream's package leaves
+/// the same marker file as the mod's, so a copy of the mod put in upstream's
+/// folder looks installed there. Only the folder the mod's own package
+/// recorded counts as its installation.
+fn is_ours(installation: &Installation) -> bool {
+    installation.kind != Kind::WindowsInstaller
+        || recorded_folder().is_some_and(|folder| is_in(&installation.executable, &folder))
+}
+
+/// Whether `executable` is directly in `folder`, however either is spelled.
+fn is_in(executable: &Path, folder: &Path) -> bool {
+    let parent = executable
+        .parent()
+        .and_then(|path| path.canonicalize().ok());
+    parent.is_some() && parent == folder.canonicalize().ok()
+}
+
+/// Where the mod's Windows package says it installed
+/// (`packaging/windows/spotifast.wxs`).
+#[cfg(windows)]
+fn recorded_folder() -> Option<PathBuf> {
+    let key = format!(r"Software\{}\Installer", CONFIG.app_name);
+    current_user_text(&key, "InstallFolder").map(PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn recorded_folder() -> Option<PathBuf> {
+    None
+}
+
+/// A text value under `HKEY_CURRENT_USER`.
+#[cfg(windows)]
+fn current_user_text(key: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(key), wide(name));
+    // The longest path Windows has.
+    let mut text = vec![0_u16; 32 * 1024];
+    let mut bytes = (text.len() * size_of::<u16>()) as u32;
+    // SAFETY: the names end in NUL, and `bytes` is the buffer's size.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    let end = text.iter().position(|unit| *unit == 0)?;
+    (read == 0 && end > 0).then(|| String::from_utf16_lossy(&text[..end]))
 }
 
 /// How `release` reaches a copy that can install it: on its own
 /// ([`Offer::Automatic`]) or when the person asks. `newest_run` is the
-/// newest version that ran here ([`Settings::newest_run`](crate::settings::Settings::newest_run)).
+/// newest version of the mod that ran here
+/// ([`Settings::local_files_newest_run`](crate::settings::Settings::local_files_newest_run)).
 pub fn offer(release: &str, automatic: bool, newest_run: Option<&str>) -> Offer {
     let automatic = automatic && INSTALLS_ON_ITS_OWN;
     policy::offer(VERSION, release, automatic, Ok(()), newest_run)
@@ -174,6 +264,9 @@ pub fn install_kept(automatic: bool, newest_run: Option<&str>, arguments: Vec<St
     }
     let automatic = automatic && INSTALLS_ON_ITS_OWN;
     let updater = Updater::new(CONFIG, NoNetwork);
+    if !updater.installation().is_ok_and(|copy| is_ours(&copy)) {
+        return false;
+    }
     let prepared = match updater.kept() {
         Ok(Some(prepared)) => prepared,
         Ok(None) => return false,
@@ -274,19 +367,31 @@ impl Route {
     }
 }
 
-/// Whether this copy can install `release`. Only a release whose
-/// `checksums.txt` verifies with the key compiled in, and lists a download
-/// of that version for this computer, is announced at all: a failure here
-/// is the check's failure. Without a signing key nothing can be checked, and
-/// the release is announced as one to download from its page.
-pub fn support(updater: &Updater, release: &Release) -> anyhow::Result<Support> {
+/// Whether this copy can install `release`: only when its `checksums.txt`
+/// verifies with the key compiled in and lists a download of that version
+/// for this copy. Any other release is announced as one to download from its
+/// page: a mistake in signing one must not keep it from people.
+pub fn support(updater: &Updater, release: &Release) -> Support {
     if !INSTALLS_IN_APP {
-        return Ok(Err(Notice::failed(ANNOUNCED)));
+        return Err(Notice::failed(ANNOUNCED));
     }
-    let verified = updater.verify(release)?;
-    Ok(updater
+    verified_support(updater, release)
+}
+
+fn verified_support(updater: &Updater, release: &Release) -> Support {
+    let version = &release.version;
+    let verified = updater.verify(release).map_err(|error| {
+        log::warn!("update {version} did not verify, so it is only announced: {error:#}");
+        Notice::failed(ANNOUNCED)
+    })?;
+    let installation = updater
         .installable(&verified)
-        .map_err(|reason| notice(updater, &reason, &release.version)))
+        .map_err(|reason| notice(updater, &reason, version))?;
+    if !is_ours(&installation) {
+        log::warn!("update {version} is only announced: the mod's package did not install this");
+        return Err(Notice::failed(ANNOUNCED));
+    }
+    Ok(installation)
 }
 
 /// The notice for a copy that can't install `version`, for `reason`.
@@ -593,6 +698,89 @@ mod tests {
         }
     }
 
+    /// The file is the whole switch, so what can be wrong with it stops the
+    /// build.
+    #[test]
+    fn only_an_empty_file_or_a_whole_key_builds() {
+        let key = "0123456789abcdefABCDEF0123456789".repeat(2);
+        for good in ["", "\n", &key, &format!("{key}\r\n")] {
+            assert!(empty_or_key(good), "{good:?}");
+        }
+        for bad in [
+            &key[1..],
+            &format!("{key}0"),
+            &format!("\u{feff}{key}"),
+            "\u{feff}",
+            &format!("# ours\n{key}"),
+            &format!("{key} ours"),
+            &key.replace('0', "g"),
+            &format!("{}\n{}", &key[..32], &key[32..]),
+        ] {
+            assert!(!empty_or_key(bad), "{bad:?}");
+        }
+    }
+
+    /// Once there is a key, a release it did not sign is still announced,
+    /// with its page and nothing to install.
+    #[test]
+    fn a_release_that_does_not_verify_is_still_announced() {
+        use ring::signature::KeyPair;
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public: String = key
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let config = UpdateConfig {
+            publisher_key: Some(public.leak()),
+            ..CONFIG
+        };
+        let updater = Updater::new(config, Published::new("999.0.0"));
+        let release = updater.check().unwrap().unwrap();
+        assert!(updater.verify(&release).is_err());
+        assert_eq!(
+            verified_support(&updater, &release),
+            Err(Notice::failed(ANNOUNCED))
+        );
+    }
+
+    /// Upstream's folder has the same marker file, so a copy of the mod in
+    /// it must not take upstream's installation for its own.
+    #[cfg(windows)]
+    #[test]
+    fn only_the_folder_the_package_recorded_is_the_mods_installation() {
+        let root =
+            std::env::temp_dir().join(format!("spotifast-folder-{:016x}", rand::random::<u64>()));
+        let (ours, upstreams) = (root.join("Ours"), root.join("Upstream"));
+        for folder in [&ours, &upstreams] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        // As the package writes it: a closing backslash, any case.
+        let recorded = PathBuf::from(format!("{}\\", ours.display()).to_uppercase());
+        let found = [&ours, &upstreams, &root]
+            .map(|folder| is_in(&folder.join("spotifast.exe"), &recorded));
+        let missing = is_in(&root.join("gone/spotifast.exe"), &root.join("gone"));
+        let mut copy = Installation {
+            executable: upstreams.join("spotifast.exe"),
+            kind: Kind::WindowsInstaller,
+        };
+        let installed = is_ours(&copy);
+        copy.kind = Kind::Portable;
+        let portable = is_ours(&copy);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [true, false, false]);
+        assert!(!missing);
+        assert!(!installed);
+        assert!(portable);
+        // The registry is read as the package writes it. Every Windows
+        // account has this value.
+        let shell = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
+        let local = current_user_text(shell, "Local AppData").unwrap();
+        assert!(Path::new(&local).is_dir(), "{local}");
+        assert_eq!(current_user_text(shell, "No such value"), None);
+    }
+
     /// The names the updater looks for are the ones the release workflow
     /// gives the downloads. Signed with a key made up here, so this is
     /// checked before the mod has a real one.
@@ -693,7 +881,7 @@ mod tests {
         let release = updater.check().unwrap().unwrap();
         asked.lock().unwrap().clear();
         assert_eq!(
-            support(&updater, &release).unwrap(),
+            support(&updater, &release),
             Err(Notice {
                 reason: ANNOUNCED.into(),
                 route: None

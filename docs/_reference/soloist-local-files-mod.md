@@ -52,17 +52,27 @@ the app, because the mod has no release signing key yet.
 Putting the mod's own Ed25519 public key (64 hexadecimal digits) in
 `assets/update-public-key.hex` turns installing in the app on, for releases
 whose `checksums.txt` is signed with it (`checksums.txt.sig`, the raw 64-byte
-signature). Copies released before that still need one download by hand. Even
+signature). Anything else in the file stops the build. A release that does
+not verify is still announced, with its page. Only a copy in the folder the
+mod's Windows package recorded counts as installed by it, so one put in
+upstream's folder never replaces upstream's installation.
+Copies released before that still need one download by hand. Even
 then no release installs by itself (`INSTALLS_ON_ITS_OWN` in
 `src/updates.rs`), and Settings hides **Update automatically**.
 
 The Windows package installs beside an upstream Spotifast, in
 `%LOCALAPPDATA%\Programs\Spotifast-local-files`, and neither updates or
 removes the other. They share one set of settings and one sign-in, so only one
-runs at a time, and `spotify:` links open in whichever was installed last.
-Uninstalling the one that has the links leaves them unset until another app is
-installed again or chosen in Windows' default apps. **Start with the computer**
-is also one entry for both.
+runs at a time. The package refuses upstream's folder. It takes `spotify:`
+links only when no other program has them, and gives up only its own when
+uninstalled; **Settings → Apps → Default apps** in Windows can hand them to it.
+**Start with the computer** is one entry for both.
+
+What only the mod knows has fields of its own in the shared files, which
+upstream ignores and drops when it saves: `local_files_newest_run` in
+`settings.json`, so that upstream never takes the mod's version for one of its
+own, and `artist_sorts` in `session.json`, because a sort by artist among the
+others would make upstream drop the whole session.
 
 Playback reuses complete, current playlist rows already in the interface.
 For a partially loaded playlist, the same-account Spotify access session can

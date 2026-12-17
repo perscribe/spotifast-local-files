@@ -3548,8 +3548,11 @@ impl App {
                             if manual || self.update.as_ref() != Some(&notice) {
                                 self.toast(
                                     // Translators: {version} is a version number such as 1.4.0.
-                                    gettext(self.locale, "Spotifast {version} is available")
-                                        .replace("{version}", &notice.version.to_string()),
+                                    crate::updates::named(&gettext(
+                                        self.locale,
+                                        "Spotifast {version} is available",
+                                    ))
+                                    .replace("{version}", &notice.version.to_string()),
                                 );
                             }
                             // Whether it can be downloaded follows in
@@ -3559,7 +3562,10 @@ impl App {
                         Ok(None) => {
                             self.update = None;
                             if manual {
-                                self.toast(gettext(self.locale, "Spotifast is up to date"));
+                                self.toast(crate::updates::named(&gettext(
+                                    self.locale,
+                                    "Spotifast is up to date",
+                                )));
                             } else {
                                 log::debug!("this is the newest release");
                             }
@@ -34929,7 +34935,7 @@ mod tests {
         assert_eq!(app.update, None);
         assert_eq!(
             app.toasts.last().map(|toast| toast.message.as_str()),
-            Some("Spotifast is up to date")
+            Some("Spotifast Local Files is up to date")
         );
 
         app.toasts.clear();
@@ -35152,7 +35158,7 @@ mod tests {
         );
         assert_eq!(
             app.toasts.last().map(|toast| toast.message.as_str()),
-            Some("Spotifast 1.2.3 is available")
+            Some("Spotifast Local Files 1.2.3 is available")
         );
     }
 
