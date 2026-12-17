@@ -5093,6 +5093,18 @@ impl App {
         } else {
             self.queue_start_pending.take()
         };
+        // With the same song next in the playlist, a queued one still on its
+        // way to the player is not the one that plays.
+        let on_its_way = !now.local
+            && self
+                .queue
+                .get()
+                .and_then(|queue| queue.queue.get(self.queued_rows_len()))
+                .is_some_and(|item| item.uri() == now.uri)
+            && self
+                .pending_queue_adds
+                .iter()
+                .any(|addition| addition.manual_index == 0 && addition.write.is_some());
         let queue_already_updated = late
             || start.is_some_and(|start| {
                 // A start that changed no song, such as the same one again,
@@ -5153,7 +5165,7 @@ impl App {
         // A context load can start the same song as the manual queue's head
         // without consuming that queued copy. Explicit skips have already
         // consumed their rows; only an unrequested advance consumes one here.
-        if !queue_already_updated && !repeating && !restored {
+        if !queue_already_updated && !repeating && !restored && !on_its_way {
             self.consume_manual_queue_head(&now.uri);
         }
         if !queue_already_updated
@@ -9135,13 +9147,23 @@ impl App {
                 == started.last().map(String::as_str)
             && let Loadable::Loaded(shown) = &self.queue
             && (0..started.len()).any(|from| {
-                let before = started[from..].iter().map(String::as_str);
-                let mut before = before.chain(shown.queue.iter().map(PlayableItem::uri));
+                let before = started[from..].iter().map(|uri| (uri.as_str(), false));
+                let rows = shown.queue.iter().enumerate().map(|(row, item)| {
+                    // It may have been read before this one was added, too.
+                    let mut waiting = self.pending_queue_adds.iter();
+                    (
+                        item.uri(),
+                        waiting.any(|addition| addition.manual_index == row),
+                    )
+                });
+                let mut before = before.chain(rows);
                 fetched.queue.len() >= started.len() - from
-                    && fetched
-                        .queue
-                        .iter()
-                        .all(|item| before.next() == Some(item.uri()))
+                    && fetched.queue.iter().all(|item| {
+                        before
+                            .by_ref()
+                            .find(|(uri, waits)| !waits || *uri == item.uri())
+                            .is_some_and(|(uri, _)| uri == item.uri())
+                    })
             })
         {
             return true;
@@ -15176,15 +15198,30 @@ impl App {
         });
         // Songs land and leave in order: the answer leads with a run of them,
         // after those that started and before those still on their way.
+        let playing = queue.currently_playing.as_ref().map(PlayableItem::uri);
+        // Every copy still leads a list whose song is known here already:
+        // none started, a move made meanwhile was refused.
+        let reordered = playing == self.last_now_playing_uri.as_deref()
+            && Self::end_of_queued_rows(&queue.queue, manual) == manual.len();
+        let mut added = vec![0; manual.len()];
+        for (order, addition) in self.pending_queue_adds.iter().enumerate() {
+            added[addition.manual_index] = order + 1;
+        }
         let run = |from: usize| {
-            if waiting[..from].contains(&true) {
-                return None;
-            }
             let matched = manual[from..]
                 .iter()
                 .zip(&rows)
                 .take_while(|(queued, row)| queued == *row)
                 .count();
+            // One that waits has not started, unless it plays now and one
+            // added later is here.
+            let last = added[from..from + matched].iter().max();
+            let passed = last.is_some_and(|last| added[..from].iter().all(|order| order < last))
+                && from > 0
+                && playing == Some(manual[from - 1].as_str());
+            if !passed && waiting[..from].contains(&true) {
+                return None;
+            }
             let rest = &waiting[from + matched..];
             (matched > 0 && (rest.iter().all(|waits| *waits) || (full && matched == rows.len())))
                 .then_some((from, from + matched))
@@ -15196,7 +15233,12 @@ impl App {
                 landed[at] = !waits;
             }
             lead = landed.iter().filter(|landed| **landed).count();
-        } else if let Some((from, to)) = (0..manual.len()).find_map(run) {
+        } else if let Some((from, to)) = (0..manual.len())
+            .take(if reordered { 1 } else { manual.len() })
+            .find_map(run)
+        {
+            // Those ahead of it have started, even ones no answer named.
+            waiting[..from].fill(false);
             landed[from..to].fill(true);
             lead = to - from;
         } else {
@@ -25668,6 +25710,36 @@ mod tests {
             [ApiRequest::QueueJump { index: 0, .. }]
         ));
         app.backend.shutdown();
+    }
+
+    /// The first of several queued songs started before the app saw any of
+    /// them in an answer. It stayed in line behind the ones after it.
+    #[test]
+    fn a_later_song_in_the_answer_tells_that_the_first_has_started() {
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let mut app = playing_here("spotify:track:d", &[c]);
+        for uri in [x, y, x] {
+            app.show_queued_song(uri, "");
+        }
+        app.local.track.as_mut().unwrap().uri = x.into();
+        answer_queue(&mut app, x, &[y, x, c]);
+        assert_eq!(app.manual_queue, [y, x]);
+        assert_eq!(queue_uris(&app).1, [y, x, c]);
+    }
+
+    /// The same with a song added just before Next: the answer read before
+    /// either one was believed.
+    #[test]
+    fn an_answer_from_before_next_is_stale_without_the_newest_song_too() {
+        let ctx = egui::Context::default();
+        let (d, x, c) = ("spotify:track:d", "spotify:track:x", "spotify:track:c");
+        let mut app = playing_here(d, &[d, d, c]);
+        app.manual_queue = vec![d.into(), d.into()];
+        app.queue_one(x.into(), "x".into(), false);
+        app.apply(Action::Next, &ctx);
+        answer_queue(&mut app, d, &[d, d, c]);
+        assert_eq!(queue_uris(&app).1, [d, x, c]);
+        assert_eq!(app.manual_queue, [d, x]);
     }
 
     /// Next moves the queue head to the playing row immediately.
