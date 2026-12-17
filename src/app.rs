@@ -9251,11 +9251,33 @@ impl App {
         // A long queue is only partly listed.
         let unsent = |addition: &PendingQueueAdd| addition.write.is_some();
         let pending = self.pending_queue_adds.iter();
-        let waiting = pending.filter(|addition| unsent(addition)).count();
-        let held = self.manual_queue.len().saturating_sub(waiting);
-        let beyond = held.min(by_hand) - held.min(listed);
-        manual.extend(self.manual_queue[held - beyond..held].iter().cloned());
+        let pending = pending.filter(|addition| unsent(addition));
+        let waiting: Vec<usize> = pending.map(|addition| addition.manual_index).collect();
+        // The player lists those it has before it confirms them, and may
+        // confirm a later one first.
+        let holds = |landed: usize| {
+            let songs = self.manual_queue.iter().enumerate();
+            let there = songs.filter(|(at, _)| !waiting[landed..].contains(at));
+            there.map(|(_, uri)| uri).collect::<Vec<_>>()
+        };
+        let landed = (0..=waiting.len())
+            .find(|landed| {
+                let mut songs = holds(*landed);
+                songs.len() >= by_hand && {
+                    songs.drain(..songs.len() - by_hand);
+                    songs.iter().zip(&manual).all(|(song, row)| *song == row)
+                }
+            })
+            .unwrap_or_else(|| {
+                let confirmed = self.manual_queue.len().saturating_sub(waiting.len());
+                by_hand.saturating_sub(confirmed).min(waiting.len())
+            });
+        let held = holds(landed);
+        let beyond = held.len().min(by_hand) - held.len().min(listed);
+        let rest = held[held.len() - beyond..].iter();
+        manual.extend(rest.map(|uri| uri.to_string()));
         self.pending_queue_adds.retain(unsent);
+        self.pending_queue_adds.drain(..landed);
         for (at, addition) in self.pending_queue_adds.iter_mut().enumerate() {
             addition.manual_index = manual.len();
             manual.push(addition.item.uri().to_string());
@@ -26159,6 +26181,55 @@ mod tests {
         app.pending_queue_adds[0].at -= QUEUE_WRITE_HOLD;
         answer(&mut app, &[d]);
         assert_eq!(rows_shown(&app), [x, d]);
+        app.backend.shutdown();
+    }
+
+    /// A queued song on the mixed queue was listed twice when its list came
+    /// before the confirmation.
+    #[test]
+    fn a_mixed_answer_that_lists_an_unconfirmed_song_lists_it_once() {
+        let (_ctx, mut app) = mixed_session_reopened("mixed-unconfirmed");
+        app.queue_remembered = false;
+        app.resume_queue.clear();
+        app.mixed_resume = false;
+        app.on_mixed_playback(true);
+        let (a, x, y, c) = (
+            "spotify:track:a",
+            "spotify:track:x",
+            "spotify:track:y",
+            "spotify:track:c",
+        );
+        app.manual_queue = vec![x.into()];
+        app.queue = loaded_queue(a, &[x, c]);
+        app.queue_one(y.into(), "y".into(), false);
+        app.queue_one(x.into(), "x".into(), false);
+        for addition in &mut app.pending_queue_adds {
+            assert!(addition.write.is_some());
+            addition.at -= QUEUE_WRITE_HOLD;
+        }
+        for (by_hand, rows) in [(2, &[x, y, c][..]), (3, &[x, y, x, c])] {
+            app.handle_api(ApiResponse::MixedQueue {
+                seq: app.queue_seq,
+                by_hand,
+                queue: loaded_queue(a, rows).get().unwrap().clone(),
+            });
+            assert_eq!(app.manual_queue, [x, y, x]);
+            assert_eq!(rows_shown(&app), [x, y, x, c]);
+        }
+        // The last one can be confirmed first.
+        app.manual_queue = vec![x.into()];
+        app.pending_queue_adds.clear();
+        app.queue = loaded_queue(a, &[x, c]);
+        app.queue_one(y.into(), "y".into(), false);
+        app.queue_one(x.into(), "x".into(), false);
+        app.pending_queue_adds[0].at -= QUEUE_WRITE_HOLD;
+        app.pending_queue_adds[1].write = None;
+        app.handle_api(ApiResponse::MixedQueue {
+            seq: app.queue_seq,
+            by_hand: 3,
+            queue: loaded_queue(a, &[x, y, x, c]).get().unwrap().clone(),
+        });
+        assert_eq!(rows_shown(&app), [x, y, x, c]);
         app.backend.shutdown();
     }
 
