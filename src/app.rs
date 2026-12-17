@@ -8941,6 +8941,15 @@ impl App {
         // fetched, but must not be used to guess where Next will land.
         let current = self.current_track_uri();
         let Loadable::Loaded(queue) = &mut self.queue else {
+            // No list yet, but the songs queued here come first.
+            if (matches!(self.target(), Target::Local) || self.targets_own_soloist())
+                && let Some(uri) = self.manual_queue.first().cloned()
+            {
+                self.note_started_rows(std::slice::from_ref(&uri));
+                self.consume_manual_queue_head(&uri);
+                self.note_queue_start(Some(uri.clone()));
+                self.expect_track(uri, 0);
+            }
             return;
         };
         // Right after a start only the queued songs are sure to be next.
@@ -25427,6 +25436,24 @@ mod tests {
         });
         assert_eq!(rows_shown(&app), [x, x, c]);
         assert_eq!(app.queued_rows_len(), 2);
+        app.backend.shutdown();
+    }
+
+    /// Next before the list had loaded left the queued song it led to in
+    /// line, where a list play replaced at once brought it back.
+    #[test]
+    fn next_takes_the_queued_song_before_the_list_has_loaded() {
+        let (ctx, mut app) = mixed_session_reopened("next-no-list");
+        app.queue_remembered = false;
+        app.mixed_resume = false;
+        app.resume_queue.clear();
+        heard(&mut app, "spotify:track:a");
+        let (x, y) = ("spotify:track:x", "spotify:track:y");
+        app.manual_queue = vec![x.into(), y.into()];
+        app.queue = Loadable::Loading;
+        app.apply(Action::Next, &ctx);
+        assert_eq!(app.manual_queue, [y]);
+        assert_eq!(app.current_track_uri().as_deref(), Some(x));
         app.backend.shutdown();
     }
 
