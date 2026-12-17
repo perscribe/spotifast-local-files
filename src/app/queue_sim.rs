@@ -51,6 +51,9 @@ use crate::player::{LocalTrack, QueueFollower, QueueLine};
 type Song = &'static str;
 
 const LENGTH_MS: u32 = 180_000;
+/// The least time librespot takes over one command: it waits for Spotify
+/// to take each before the next.
+const ENGINE_MS: u64 = 60;
 /// How many rows Spotify lists.
 const LISTED: usize = 20;
 /// librespot holds this many songs ahead, and this many behind.
@@ -993,6 +996,9 @@ fn script(seed: u64) -> Vec<Step> {
 enum Due {
     /// A command reaches the built-in player.
     Engine(PlayerCommand),
+    /// The built-in player has run a command: librespot takes its time over
+    /// each, waiting for Spotify's answer before the next.
+    Run(PlayerCommand),
     /// The built-in player is heard playing the song of this load.
     Heard(u64),
     /// A request that changes something reaches Spotify or the mixed queue.
@@ -1018,6 +1024,8 @@ struct Session<'a> {
     /// When the last command of each lane lands: the player's own commands,
     /// and the Web API's queue writes.
     commands_until: u64,
+    /// When the built-in player is through with the commands it was given.
+    engine_until: u64,
     writes_until: u64,
     local_until: u64,
     /// What the player would have said, and when.
@@ -1125,6 +1133,7 @@ impl<'a> Session<'a> {
             order: 0,
             due: Vec::new(),
             commands_until: 0,
+            engine_until: 0,
             writes_until: 0,
             local_until: 0,
             past: vec![(0, Told::default(), 0)],
@@ -1282,7 +1291,9 @@ impl<'a> Session<'a> {
             }
         }
         let mut due = self.due.iter();
-        if self.unsure && !due.any(|(_, _, due)| matches!(due, Due::Change(_) | Due::Engine(_))) {
+        if self.unsure
+            && !due.any(|(_, _, due)| matches!(due, Due::Change(_) | Due::Engine(_) | Due::Run(_)))
+        {
             let told = self.player.told();
             self.unsure = self.playing_shown() != told.current || rows != told.listed();
         }
@@ -1681,8 +1692,14 @@ impl<'a> Session<'a> {
                 let position = self.player.position(self.now);
                 let now = self.epoch + Duration::from_millis(self.now);
                 for command in self.follower.send(command, reported, position, now) {
-                    self.engine(command);
+                    let at =
+                        self.engine_until.max(self.now) + ENGINE_MS + self.dice.below(80) as u64;
+                    self.engine_until = at;
+                    self.later(at, Due::Run(command));
                 }
+            }
+            Due::Run(command) => {
+                self.engine(command);
                 self.remember();
             }
             Due::Heard(load) if load == self.load => {
@@ -2827,6 +2844,7 @@ impl<'a> Session<'a> {
         self.app = open(self.mode, self.root);
         self.due.clear();
         self.commands_until = self.now;
+        self.engine_until = self.now;
         self.writes_until = self.now;
         self.local_until = self.now;
         self.load += 1;

@@ -1269,8 +1269,12 @@ fn session_ended(state: &mut LocalState, shut_down: bool, load_known: bool) {
     }
 }
 
-/// How long librespot may take to report the last of some commands.
+/// How long librespot may take to report the last of some commands, at the
+/// least. It waits for Spotify to take each command before the next, so more
+/// time is allowed for each one sent, up to the most.
 const QUEUE_SETTLE: Duration = Duration::from_secs(1);
+const QUEUE_SETTLE_EACH: Duration = Duration::from_millis(300);
+const QUEUE_SETTLE_MOST: Duration = Duration::from_secs(20);
 /// After this long a report that fits none of the commands sent is newer than
 /// them: another client changed the queue, or a song ended.
 const QUEUE_REPORT: Duration = Duration::from_millis(300);
@@ -1372,10 +1376,17 @@ impl QueueFollower {
     /// The queue librespot has once it has run every command sent.
     fn line(&mut self, reported: QueueLine, now: Instant) -> QueueLine {
         let since = |at: &Instant| now.saturating_duration_since(*at);
-        let settled = self
-            .sent
-            .last()
-            .is_none_or(|(at, _)| since(at) > QUEUE_SETTLE);
+        // Only the queue after the last command fits the report, so every
+        // command has run. One fitting an earlier line too says nothing.
+        let last = self.lines.len().checked_sub(1);
+        let caught_up = !self.sent.is_empty()
+            && last.is_some()
+            && self.lines.iter().position(|line| *line == reported) == last;
+        let count = u32::try_from(self.sent.len()).unwrap_or(u32::MAX);
+        let limit = QUEUE_SETTLE
+            .saturating_add(QUEUE_SETTLE_EACH.saturating_mul(count))
+            .min(QUEUE_SETTLE_MOST);
+        let settled = caught_up || self.sent.last().is_none_or(|(at, _)| since(at) > limit);
         if settled {
             self.sent.clear();
         } else if let Some(last) = self.lines.last() {
@@ -2939,6 +2950,50 @@ mod tests {
             follower.send(Previous, phone, 0, later),
             back(&["x", "y", "p"])
         );
+    }
+
+    /// librespot waits for Spotify after each command, so Previous with many
+    /// songs queued takes seconds to put them all back. A second Previous in
+    /// that time read the half-rebuilt queue and put back only that half.
+    #[test]
+    fn previous_waits_for_a_slow_rebuild_of_the_queue() {
+        use PlayerCommand::{AddToQueue, ClearQueue, Previous};
+        let songs: Vec<String> = (0..20).map(|n| format!("q{n}")).collect();
+        let reported = QueueLine {
+            before: 5,
+            queued: songs.clone(),
+            ..QueueLine::default()
+        };
+        let start = Instant::now();
+        let mut follower = QueueFollower::default();
+        let first = follower.send(Previous, reported.clone(), 0, start);
+        assert_eq!(first.len(), 22, "Previous, Clear and 20 songs");
+        // Two seconds on, librespot has put back only half of them.
+        let half = QueueLine {
+            before: 4,
+            queued: songs[..10].to_vec(),
+            ..QueueLine::default()
+        };
+        let later = start + Duration::from_secs(2);
+        let mut again = vec![Previous, ClearQueue];
+        again.extend(songs.iter().cloned().map(AddToQueue));
+        assert_eq!(follower.send(Previous, half, 0, later), again);
+
+        // A song queued from the phone once the queue is back counts too.
+        let mut follower = QueueFollower::default();
+        follower.send(Previous, reported.clone(), 0, start);
+        let done = QueueLine {
+            before: 4,
+            queued: songs.clone(),
+            ..QueueLine::default()
+        };
+        let soon = start + Duration::from_millis(1500);
+        follower.send(PlayerCommand::Toggle, done.clone(), 0, soon);
+        let mut phone = done;
+        phone.queued.push("p".into());
+        let mut with_phone = vec![Previous, ClearQueue];
+        with_phone.extend(phone.queued.iter().cloned().map(AddToQueue));
+        assert_eq!(follower.send(Previous, phone, 0, soon), with_phone);
     }
 
     /// Spotify making this Connect device inactive must not be mistaken for
