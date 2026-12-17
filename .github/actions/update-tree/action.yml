@@ -1,0 +1,27 @@
+# Switches a full checkout of main to an upstream update that is not on main
+# yet. The commit id pins every byte, whatever the artifact holds.
+name: Check out an upstream update
+description: Replaces the checked out tree with a prepared upstream update.
+inputs:
+  tag:
+    description: The upstream release
+    required: true
+  head:
+    description: The commit to check out
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: upstream-update
+        path: ${{ runner.temp }}/upstream-update
+    - shell: bash
+      env:
+        TAG: ${{ inputs.tag }}
+        HEAD: ${{ inputs.head }}
+        BUNDLE: ${{ runner.temp }}/upstream-update/update.bundle
+      run: |
+        git fetch --no-tags --quiet "$BUNDLE" "+refs/heads/update/$TAG:refs/update/head"
+        test "$(git rev-parse refs/update/head)" = "$HEAD"
+        git checkout --quiet --detach "$HEAD"
