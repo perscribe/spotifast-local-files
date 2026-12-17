@@ -15181,18 +15181,45 @@ mod tests {
                             .is_some_and(|bounds| bounds.y1 as f32 <= heading_top)
                 });
                 assert!(play, "{size:?} light={light}: a compact Play is pinned");
-                let _ = drawn_frame(
-                    &ctx,
-                    &mut app,
-                    size,
-                    pointer_click(pinned_title, egui::PointerButton::Primary),
-                );
-                assert!(
+                // A screen reader finds the pinned heading by its name and
+                // role, and activates it.
+                let heading = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        node.role() == egui::accesskit::Role::ColumnHeader
+                            && node.label() == Some("TITLE")
+                            && node.bounds().is_some()
+                            && node_rect(node).contains(pinned_title)
+                    })
+                    .expect("a named pinned heading")
+                    .0;
+                let sorted = |app: &App| {
                     app.table_sorts
                         .get(&page)
-                        .is_some_and(|sort| sort.column == crate::model::SortColumn::Title),
-                    "{size:?} light={light}: the pinned heading sorts"
-                );
+                        .map(|sort| (sort.column, sort.ascending))
+                };
+                for (events, ascending) in [
+                    (
+                        vec![accessible_action(
+                            heading,
+                            egui::accesskit::Action::Click,
+                            None,
+                        )],
+                        true,
+                    ),
+                    (
+                        pointer_click(pinned_title, egui::PointerButton::Primary),
+                        false,
+                    ),
+                ] {
+                    let _ = drawn_frame(&ctx, &mut app, size, events);
+                    assert_eq!(
+                        sorted(&app),
+                        Some((crate::model::SortColumn::Title, ascending)),
+                        "{size:?} light={light}: the pinned heading sorts"
+                    );
+                }
                 app.backend.shutdown();
             }
         }
