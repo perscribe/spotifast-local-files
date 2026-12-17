@@ -202,9 +202,11 @@ pub enum ApiRequest {
         device_id: Option<String>,
     },
     /// Take these upcoming rows, each named by its index and song, out of
-    /// a queue Spotifast owns. Only the mixed queue answers it.
+    /// a queue Spotifast owns. The first `by_hand` rows on show were queued
+    /// by hand. Only the mixed queue answers it.
     RemoveFromQueue {
         rows: Vec<(usize, String)>,
+        by_hand: usize,
         device_id: Option<String>,
     },
     /// Move the queued row at `from`, which holds `uri`, to before the
@@ -748,6 +750,11 @@ pub enum ApiResponse {
     Remote {
         action: RemoteAction,
         result: ApiResult<()>,
+    },
+    /// A start that a newer one replaced before it reached the player.
+    StartSuperseded {
+        /// The song of a click on a queue row, which was never made.
+        jump: Option<String>,
     },
     Transferred {
         device_id: String,
@@ -5357,7 +5364,7 @@ impl Worker {
                 _ = session.changed() => return,
                 result = async {
                     if mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
-                        return None;
+                        return superseded_start(&request);
                     }
                     if let Some(soloist) = &soloist {
                         let requested = match &request {
@@ -5372,7 +5379,7 @@ impl Worker {
                         {
                             let prepared = tokio::select! {
                                 biased;
-                                _ = mixed.superseded(mixed_ticket.unwrap_or(0)) => return None,
+                                _ = mixed.superseded(mixed_ticket.unwrap_or(0)) => return superseded_start(&request),
                                 prepared = prepare_mixed(MixedSources {
                                     api: &api, made_for_you: &made_for_you, new_releases: &new_releases,
                                     connect: &connect, engine: engine.as_deref(), background_session: &background_session,
@@ -5396,6 +5403,9 @@ impl Worker {
                                         session: playback_session(&api, engine.as_deref()).ok().cloned(),
                                     }).await
                                         .map_err(|error| ApiError::Network(format!("{error:#}")));
+                                    if result.is_err() && mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
+                                        return superseded_start(&request);
+                                    }
                                     return Some((ApiResponse::Remote { action: RemoteAction::Play, result }, Vec::new()));
                                 }
                                 Err(error) => {
@@ -5409,7 +5419,7 @@ impl Worker {
                             let _ = mixed_events.send(Event::MixedPlayback(false));
                         }
                         if mixed_ticket.is_some_and(|ticket| !mixed.current(ticket)) {
-                            return None;
+                            return superseded_start(&request);
                         }
                         if let ApiRequest::Reshuffle { device_id } = &request {
                             let shuffle = |flag| ApiRequest::Remote { action: RemoteAction::Shuffle, device_id: device_id.clone(), play: None, position_ms: 0, percent: 0, flag, repeat: String::new() };
@@ -5639,6 +5649,18 @@ fn mixed_start_row(rows: &mut Vec<Option<PlayableItem>>, uri: &str) -> usize {
     })
 }
 
+/// What the app hears of a start that a newer one replaced. It counts the
+/// starts it asked for and trusts no report until each is answered. Moving
+/// playback to another device is not one of them.
+fn superseded_start<T>(request: &ApiRequest) -> Option<(ApiResponse, Vec<T>)> {
+    let jump = match request {
+        ApiRequest::Transfer { .. } => return None,
+        ApiRequest::QueueJump { uri, .. } => Some(uri.clone()),
+        _ => None,
+    };
+    Some((ApiResponse::StartSuperseded { jump }, Vec::new()))
+}
+
 async fn prepare_mixed(
     sources: MixedSources<'_>,
     play: &PlayRequest,
@@ -5665,12 +5687,14 @@ async fn prepare_mixed(
             .context_uri
             .as_ref()
             .is_some_and(|uri| uri.starts_with("spotify:local:"));
-    if playlist.is_none() && !explicit_local {
+    let wanted = play.mixed && (playlist.is_some() || !play.uris.is_empty());
+    if playlist.is_none() && !explicit_local && !wanted {
         return Ok(None);
     }
     let mut rows;
     if playlist.is_some()
         && let Some(cached) = &play.local_playlist
+        && !(wanted && cached.is_empty())
     {
         rows = cached.as_ref().clone();
     } else if let Some(id) = playlist {
@@ -5698,7 +5722,7 @@ async fn prepare_mixed(
             let compact = async {
                 tokio::time::timeout(
                     Duration::from_secs(3),
-                    session_reads::mixed_playlist_items(session, id),
+                    session_reads::mixed_playlist_items(session, id, wanted),
                 )
                 .await
                 .map_err(|_| ApiError::Network("Compact playlist read timed out".into()))?
@@ -5737,10 +5761,11 @@ async fn prepare_mixed(
             })
             .collect();
     }
-    if !rows
-        .iter()
-        .flatten()
-        .any(|item| item.uri().starts_with("spotify:local:"))
+    if !wanted
+        && !rows
+            .iter()
+            .flatten()
+            .any(|item| item.uri().starts_with("spotify:local:"))
     {
         return Ok(None);
     }
@@ -10880,7 +10905,7 @@ mod session_tests {
             crate::eq::shared(),
         );
         let file = "spotify:local:A:B:C:180";
-        for case in 0..3 {
+        for case in 0..4 {
             let has_files = case > 0;
             let mut play = PlayRequest::context("spotify:playlist:uncached").starting_at_index(2);
             play.local_playlist = Some(Arc::new(if has_files {
@@ -10917,6 +10942,11 @@ mod session_tests {
                     Some(detailed.clone()),
                 ]));
             }
+            if case == 3 {
+                // Only a file queued by hand waits for this one.
+                play.mixed = true;
+                play.local_playlist = Some(Arc::new(vec![Some(detailed.clone()); 3]));
+            }
             let result = prepare_mixed(
                 MixedSources {
                     api: &api,
@@ -10946,6 +10976,9 @@ mod session_tests {
                             detailed
                         ]
                     );
+                    assert_eq!(selected.offset_position, Some(2));
+                } else if case == 3 {
+                    assert_eq!(items.len(), 3);
                     assert_eq!(selected.offset_position, Some(2));
                 } else {
                     assert_eq!(items.len(), 2);

@@ -90,10 +90,15 @@ fn queue_jump_command(queue: &Value, index: usize, uri: &str) -> Result<Value> {
         .copied()
         .filter(|entry| entry["item"]["uri"] == uri)
         .or_else(|| {
-            entries
+            // The copy that moved up as songs started, not a nearer one.
+            let line: Vec<_> = entries
                 .iter()
-                .copied()
-                .find(|entry| entry["item"]["uri"] == uri)
+                .map(|entry| entry["item"]["uri"].as_str().unwrap_or_default())
+                .collect();
+            let moved = crate::mixed_queue::moved_up(&[(index, uri)], &line);
+            let at = moved.first().copied();
+            let at = at.or_else(|| line.iter().position(|row| *row == uri));
+            at.map(|at| entries[at])
         })
         .context("The queue changed. Choose the song again.")?;
     let uid = entry["uid"]
@@ -642,6 +647,11 @@ mod tests {
         assert_eq!(
             queue_jump_command(&queue, 2, "spotify:track:same").unwrap(),
             json!({"command":{"endpoint":"skip_next","track":{"uri":"spotify:track:same","uid":"second"}}})
+        );
+        // One song has started since the click, so the row is one up.
+        assert_eq!(
+            queue_jump_command(&queue, 3, "spotify:track:same").unwrap()["command"]["track"]["uid"],
+            "second"
         );
         assert_eq!(
             queue_jump_command(&queue, 8, "spotify:episode:middle").unwrap()["command"]["track"]["uid"],

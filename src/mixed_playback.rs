@@ -486,7 +486,7 @@ impl Controller {
                 } else {
                     // The copy that moved up as songs started, not a nearer one.
                     let line: Vec<&str> = session.queue.upcoming().map(PlayableItem::uri).collect();
-                    crate::mixed_queue::moved_up(&[(*index, uri.clone())], &line)
+                    crate::mixed_queue::moved_up(&[(*index, uri.as_str())], &line)
                         .first()
                         .copied()
                         .or_else(|| line.iter().position(|row| row == uri))
@@ -535,8 +535,8 @@ impl Controller {
                     result: session.sync_hold().await.map_err(failure),
                 })
             }
-            ApiRequest::RemoveFromQueue { rows, .. } => {
-                let result = session.remove(rows).await.map_err(failure);
+            ApiRequest::RemoveFromQueue { rows, by_hand, .. } => {
+                let result = session.remove(rows, *by_hand).await.map_err(failure);
                 Some(ApiResponse::QueueRemoved { result })
             }
             ApiRequest::MoveInQueue { from, to, uri, .. } => {
@@ -1122,9 +1122,10 @@ impl Playing {
 
     /// Takes the named rows of Next up out of line, also when a song started
     /// meanwhile. A row that no longer waits is left alone.
-    async fn remove(&mut self, rows: &[(usize, String)]) -> Result<()> {
+    async fn remove(&mut self, rows: &[(usize, String)], by_hand: usize) -> Result<()> {
         let upcoming: Vec<&str> = self.queue.upcoming().map(PlayableItem::uri).collect();
-        let mut indexes = crate::mixed_queue::moved_up(rows, &upcoming);
+        let queued = self.queue.end_of_hand_queued();
+        let mut indexes = crate::mixed_queue::rows_to_remove(rows, by_hand, &upcoming, queued);
         anyhow::ensure!(
             !indexes.is_empty(),
             "The queue changed. Refresh it and try again."
@@ -2542,6 +2543,7 @@ mod tests {
         let Some(ApiResponse::QueueRemoved { result: Ok(()) }) = controller
             .dispatch(&ApiRequest::RemoveFromQueue {
                 rows: vec![(0, songs[3].clone())],
+                by_hand: 0,
                 device_id: Some("test".into()),
             })
             .await
@@ -2558,6 +2560,7 @@ mod tests {
         let Some(ApiResponse::QueueRemoved { result: Err(_) }) = controller
             .dispatch(&ApiRequest::RemoveFromQueue {
                 rows: vec![(0, songs[3].clone())],
+                by_hand: 0,
                 device_id: Some("test".into()),
             })
             .await

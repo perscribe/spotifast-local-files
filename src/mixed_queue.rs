@@ -83,9 +83,13 @@ impl<T> Queue<T> {
     /// Songs queued by hand come first. A playlist's song that Previous left
     /// may wait behind them.
     pub fn end_of_hand_queued(&self) -> usize {
+        if self.manual.is_empty() {
+            return 0;
+        }
+        let order: std::collections::HashSet<usize> = self.order.iter().copied().collect();
         let mut manual = self.manual.iter();
         manual
-            .position(|index| self.order.contains(index))
+            .position(|index| order.contains(index))
             .unwrap_or(self.manual.len())
     }
 
@@ -362,12 +366,12 @@ impl<T> Queue<T> {
 /// Where rows named from a list on show wait now. Songs that started since
 /// moved every row up by as many places, and need no more than that: a row
 /// above those has played. Otherwise each row counts only in its own place.
-pub fn moved_up(rows: &[(usize, String)], line: &[&str]) -> Vec<usize> {
+pub fn moved_up<T: PartialEq>(rows: &[(usize, T)], line: &[T]) -> Vec<usize> {
     let places = |started: usize| -> Vec<Option<usize>> {
         rows.iter()
-            .filter_map(|(index, uri)| {
+            .filter_map(|(index, song)| {
                 let at = index.checked_sub(started)?;
-                Some((line.get(at) == Some(&uri.as_str())).then_some(at))
+                Some((line.get(at) == Some(song)).then_some(at))
             })
             .collect()
     };
@@ -376,6 +380,27 @@ pub fn moved_up(rows: &[(usize, String)], line: &[&str]) -> Vec<usize> {
         .map(places)
         .find_map(|places| places.into_iter().collect::<Option<Vec<usize>>>())
         .unwrap_or_else(|| places(0).into_iter().flatten().collect())
+}
+
+/// Where the rows to take out wait now. The list on show had `by_hand` songs
+/// queued by hand on top and `line` has `queued` of them: a playlist's row
+/// never stands for a queued copy of its song, nor the other way round.
+pub fn rows_to_remove(
+    rows: &[(usize, String)],
+    by_hand: usize,
+    line: &[&str],
+    queued: usize,
+) -> Vec<usize> {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(index, uri)| (*index, (*index < by_hand, uri.as_str())))
+        .collect();
+    let line: Vec<_> = line
+        .iter()
+        .enumerate()
+        .map(|(at, uri)| (at < queued, *uri))
+        .collect();
+    moved_up(&rows, &line)
 }
 
 #[cfg(test)]
@@ -627,18 +652,28 @@ mod tests {
 
     #[test]
     fn rows_named_before_a_song_started_are_found_again() {
-        let rows = |rows: &[(usize, &str)]| -> Vec<(usize, String)> {
-            let rows = rows.iter();
-            rows.map(|(at, uri)| (*at, uri.to_string())).collect()
-        };
-        let clear = rows(&[(0, "x"), (1, "m"), (2, "x")]);
+        let clear = [(0, "x"), (1, "m"), (2, "x")];
         assert_eq!(moved_up(&clear, &["x", "m", "x", "c"]), [0, 1, 2]);
         assert_eq!(moved_up(&clear, &["m", "x", "c"]), [0, 1]);
         assert_eq!(moved_up(&clear, &["x", "c"]), [0]);
-        assert_eq!(moved_up(&rows(&[(2, "m")]), &["b", "m"]), [1]);
+        assert_eq!(moved_up(&[(2, "m")], &["b", "m"]), [1]);
         // Another change: only rows still in place are meant.
-        assert_eq!(moved_up(&rows(&[(0, "x"), (1, "m")]), &["x", "c"]), [0]);
-        assert!(moved_up(&rows(&[(0, "x")]), &["m", "x"]).is_empty());
+        assert_eq!(moved_up(&[(0, "x"), (1, "m")], &["x", "c"]), [0]);
+        assert!(moved_up(&[(0, "x")], &["m", "x"]).is_empty());
+    }
+
+    /// The playlist's row was named from a list before a reshuffle, and the
+    /// copy queued by hand went in its place.
+    #[test]
+    fn removing_a_playlist_row_spares_the_queued_copy() {
+        let next = [(1, "x".to_string())];
+        assert!(rows_to_remove(&next, 1, &["x", "b", "x"], 1).is_empty());
+        assert_eq!(rows_to_remove(&next, 1, &["x", "x", "b"], 1), [1]);
+        // The queued song above it started meanwhile.
+        assert_eq!(rows_to_remove(&next, 1, &["x", "b"], 0), [0]);
+        // Nor does a queued row that has started take the playlist's.
+        let queued = [(0, "x".to_string())];
+        assert!(rows_to_remove(&queued, 1, &["x", "b"], 0).is_empty());
     }
 
     #[test]
