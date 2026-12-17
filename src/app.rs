@@ -5131,6 +5131,7 @@ impl App {
         }
         if !now.local
             && !now.playing
+            && self.targets_own_soloist()
             && !self.resumed
             && !self.resume_queue.is_empty()
             && self.resume_track.as_ref() != Some(&now.uri)
@@ -5181,11 +5182,17 @@ impl App {
             let soloist = (!now.local && self.targets_own_soloist())
                 .then(|| self.soloist_device_id.clone())
                 .flatten();
-            if !resumed && self.resume_track.as_deref() != Some(now.uri.as_str()) {
+            let elsewhere = !now.local && soloist.is_none();
+            if elsewhere {
+                // The saved songs stay here. Those queued since, before any
+                // device was known, go to the one that plays.
+                let dropped: Vec<String> = queued.drain(..queued.len() - since_open).collect();
+                self.hide_queued_rows(&dropped);
+            } else if !resumed && self.resume_track.as_deref() != Some(now.uri.as_str()) {
                 let dropped: Vec<String> = queued.drain(..queued.len() - since_open).collect();
                 self.hide_queued_rows(&dropped);
             }
-            if (now.local || soloist.is_some()) && !queued.is_empty() {
+            if !queued.is_empty() {
                 // These wait behind the song that starts, even a copy of it.
                 restored = true;
                 self.hide_queued_rows(&queued);
@@ -5193,7 +5200,7 @@ impl App {
                 let mut sent = Vec::new();
                 for uri in queued {
                     let local_file = uri.starts_with(LOCAL_URI_PREFIX);
-                    if local_file && soloist.is_some() && !self.mixed_playback {
+                    if local_file && !now.local && (elsewhere || !self.mixed_playback) {
                         // Spotify's queue refuses local files.
                         continue;
                     }
@@ -15080,8 +15087,12 @@ impl App {
     }
 
     /// Whether songs queued now wait with those saved when the app closed.
+    /// Another device plays its own queue, so a song for it goes there.
     fn queues_behind_saved(&self) -> bool {
-        !self.resume_queue.is_empty() || (self.queue_remembered && self.resume_only())
+        let resumes_here = matches!(self.target(), Target::Local | Target::Remote(None))
+            || self.targets_own_soloist();
+        resumes_here
+            && (!self.resume_queue.is_empty() || (self.queue_remembered && self.resume_only()))
     }
 
     fn forget_saved_queue(&mut self) {
@@ -26209,6 +26220,60 @@ mod tests {
         assert_eq!(app.queued_since_open, 1);
         app.forget_saved_queue();
         assert_eq!(app.queued_since_open, 0);
+    }
+
+    /// With a saved queue here, a song queued for the phone joined that one
+    /// and never reached the phone.
+    #[test]
+    fn a_song_queued_for_another_device_is_always_sent() {
+        let (_ctx, mut app) = listening_on_soloist("queue-for-phone");
+        let (x, y, p) = ("spotify:track:x", "spotify:track:y", "spotify:track:p");
+        let phone = |playing: bool| {
+            let mut remote = soloist_snapshot(Some(p), false);
+            remote.state.is_playing = playing;
+            let device = remote.state.device.as_mut().unwrap();
+            device.id = Some("phone".into());
+            device.name = "Phone".into();
+            remote
+        };
+        app.resume_track = Some("spotify:track:d".into());
+        app.resume_queue = vec![x.into()];
+        app.queue = loaded_queue("spotify:track:d", &[x]);
+        app.queue_remembered = true;
+        app.selected_device = Some("phone".into());
+        app.remote = Some(phone(false));
+        app.backend.take_sent_requests();
+        app.queue_one(y.into(), "y".into(), false);
+        let sent = app.backend.take_sent_requests();
+        assert!(
+            matches!(
+                &sent[..],
+                [ApiRequest::AddManyToQueue { uris, device_id, .. }]
+                    if *uris == [y] && device_id.as_deref() == Some("phone")
+            ),
+            "{sent:?}"
+        );
+
+        // Queued before any device was known: the one that plays gets it.
+        let mut app = reopened_with(&[x], &[x]);
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        app.local_ready = false;
+        app.queue_one(y.into(), "y".into(), false);
+        assert_eq!(app.resume_queue, [x, y]);
+        app.remote = Some(phone(true));
+        app.backend.take_sent_requests();
+        app.on_now_playing_changed();
+        let sent = app.backend.take_sent_requests();
+        assert!(
+            sent.iter().any(|request| matches!(
+                request,
+                ApiRequest::AddManyToQueue { uris, .. } if *uris == [y]
+            )),
+            "{sent:?}"
+        );
+        assert!(app.resume_queue.is_empty());
     }
 
     /// A playlist that no longer holds the saved song starts at its first
