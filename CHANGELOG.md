@@ -1,0 +1,18 @@
+# Changelog
+
+What changed in this modified version. Changes in Spotifast itself are in
+[its releases](https://github.com/crmne/spotifast/releases).
+
+## 1.0.0
+
+First public release, based on Spotifast 0.18.0.
+
+- Choose a music folder and its songs appear as **Local files** in Your Library.
+- Add local songs to your Spotify playlists, and play mixed playlists in one queue.
+- Remove, reorder and reshuffle songs in a mixed queue.
+- **Save in** puts a song in Liked Songs and several playlists at once.
+- Song filters ignore accents, punctuation and word order.
+- Undo for songs removed from a playlist.
+- A sleep timer in the player bar.
+
+More in the [release notes](packaging/release-notes/v1.0.0.md).
