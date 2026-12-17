@@ -355,27 +355,21 @@ mod shots {
             self.app.background_frame(ctx);
             ctx.request_repaint();
             if !self.asked && Instant::now() >= self.due {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 self.asked = true;
-            }
-            let picture = ctx.input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
-                    _ => None,
-                })
-            });
-            if let Some(picture) = picture {
-                let [width, height] = picture.size.map(|side| side as u32);
-                let pixels = picture
-                    .pixels
-                    .iter()
-                    .flat_map(|pixel| pixel.to_array())
-                    .collect();
-                image::RgbaImage::from_raw(width, height, pixels)
-                    .expect("as many pixels as its size")
-                    .save(&self.out)
-                    .expect("the picture is written");
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                let (out, context) = (self.out.clone(), ctx.clone());
+                ctx.request_screenshot(move |picture| {
+                    let [width, height] = picture.resolution().map(|side| side as u32);
+                    let pixels = picture
+                        .pixels()
+                        .iter()
+                        .flat_map(|pixel| pixel.to_array())
+                        .collect();
+                    image::RgbaImage::from_raw(width, height, pixels)
+                        .expect("as many pixels as its size")
+                        .save(&out)
+                        .expect("the picture is written");
+                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
             }
         }
 

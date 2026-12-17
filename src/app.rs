@@ -6344,10 +6344,9 @@ impl App {
                 MenuCommand::VolumeDown => (Action::VolumeBy(-5), false),
                 MenuCommand::ToggleMute => (Action::ToggleMute, false),
                 MenuCommand::CheckForUpdates => (Action::CheckForUpdates, false),
-                MenuCommand::OpenRepo => (
-                    Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").into()),
-                    false,
-                ),
+                MenuCommand::OpenRepo => {
+                    (Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").into()), false)
+                }
                 MenuCommand::Home => (Action::Open(Page::Home), true),
                 MenuCommand::Search => (Action::FocusSearch, true),
                 MenuCommand::LikedSongs => (Action::Open(Page::LikedSongs), true),
