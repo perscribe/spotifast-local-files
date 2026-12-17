@@ -1452,6 +1452,14 @@ impl<'a> Session<'a> {
                     self.player.at(0, now);
                     self.say_local();
                 } else if self.player.spotify.back() {
+                    // `player::queued_behind_previous` puts them in front.
+                    let spotify = &mut self.player.spotify;
+                    let queued = spotify.next.iter().filter(|slot| slot.from == From::Hand);
+                    let queued: Vec<Song> = queued.map(|slot| slot.song).collect();
+                    if !queued.is_empty() {
+                        spotify.clear_queued();
+                        queued.into_iter().for_each(|song| spotify.queue(song));
+                    }
                     self.load_song(0);
                 } else {
                     self.player.spotify.settle_at(0);

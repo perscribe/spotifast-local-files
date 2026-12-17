@@ -561,6 +561,9 @@ pub struct Engine {
     /// session left it, until something is loaded through this one.
     carrying: std::sync::atomic::AtomicBool,
     watch: Arc<Mutex<Watch>>,
+    /// The queued songs as Previous last put them back in front. librespot
+    /// takes a moment to report them all.
+    requeued: Mutex<Option<(Instant, Vec<String>)>>,
     notify: Notify,
 }
 
@@ -792,6 +795,7 @@ impl Engine {
             closing,
             audio,
             carrying: std::sync::atomic::AtomicBool::new(carrying),
+            requeued: Mutex::new(None),
             watch,
             notify: held_notify,
         })
@@ -1144,17 +1148,41 @@ impl Engine {
 
     fn send_command(&self, command: PlayerCommand) -> Result<()> {
         let spirc = &self.spirc;
+        let mut requeued = lock(&self.requeued);
+        requeued.take_if(|(at, _)| at.elapsed() > REQUEUE_SETTLE);
+        if let Some((_, queued)) = &mut *requeued {
+            follow_queue(queued, &command);
+        }
         match command {
             PlayerCommand::Toggle => spirc.play_pause()?,
             PlayerCommand::Next => spirc.next()?,
             PlayerCommand::Previous => {
                 let state = spirc.watch_player_state();
-                if Option::as_ref(&*state.borrow()).is_some_and(at_first_song) {
+                let state = state.borrow();
+                if Option::as_ref(&*state).is_some_and(at_first_song) {
                     // librespot stops when it has no song to go back to;
                     // Spotify's own players restart the song and play on.
                     spirc.set_position_ms(0)?;
                 } else {
+                    // Further into the song librespot only restarts it.
+                    let steps_back = lock(&self.state).position_now() < STEPS_BACK_BEFORE;
+                    let queued = Option::as_ref(&*state)
+                        .filter(|_| steps_back)
+                        .map(queued_behind_previous)
+                        .unwrap_or_default();
                     spirc.prev()?;
+                    let queued = match requeued.take() {
+                        Some((_, held)) if steps_back => held,
+                        _ => queued,
+                    };
+                    if !queued.is_empty() {
+                        // Every queued song, also from another client.
+                        spirc.clear_queue()?;
+                        for uri in &queued {
+                            spirc.add_to_queue(SpotifyUri::from_uri(uri)?)?;
+                        }
+                        *requeued = Some((Instant::now(), queued));
+                    }
                 }
             }
             PlayerCommand::ClearQueue => spirc.clear_queue()?,
@@ -1259,6 +1287,48 @@ fn at_first_song(state: &PlayerState) -> bool {
     match before.next() {
         Some(last) if last.uid.starts_with("delimiter") => before.next().is_none(),
         last => last.is_none(),
+    }
+}
+
+/// How long librespot may take to report songs queued again.
+const REQUEUE_SETTLE: Duration = Duration::from_secs(1);
+/// librespot's Previous steps back in the first three seconds. A little more
+/// is safe here: putting the queue back when it stood right changes nothing.
+const STEPS_BACK_BEFORE: u32 = 3_500;
+
+/// The queued songs a step back would leave behind a song of the playlist:
+/// librespot puts the one it leaves in front of them. A queued song it
+/// leaves is gone, and the others stay in front.
+fn queued_behind_previous(state: &PlayerState) -> Vec<String> {
+    const QUEUE: &str = "queue";
+    let lap = state
+        .prev_tracks
+        .last()
+        .is_some_and(|last| last.uid.starts_with("delimiter"));
+    if state.track.provider == QUEUE && !lap {
+        return Vec::new();
+    }
+    let queued = state
+        .next_tracks
+        .iter()
+        .filter(|track| track.provider == QUEUE);
+    queued.map(|track| track.uri.clone()).collect()
+}
+
+/// What a command makes of the queued songs.
+fn follow_queue(queued: &mut Vec<String>, command: &PlayerCommand) {
+    match command {
+        PlayerCommand::AddToQueue(uri) => queued.push(uri.clone()),
+        PlayerCommand::ClearQueue => queued.clear(),
+        PlayerCommand::Next if !queued.is_empty() => {
+            queued.remove(0);
+        }
+        PlayerCommand::RemoveNextTrack { uri, .. } => {
+            if let Some(at) = queued.iter().position(|held| held == uri) {
+                queued.remove(at);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2650,6 +2720,35 @@ mod tests {
         assert!(at_first_song(&state(&[delimiter])));
         assert!(!at_first_song(&state(&[song])));
         assert!(!at_first_song(&state(&[song, delimiter])));
+    }
+
+    /// The app put back only the songs it had queued itself, whatever
+    /// Previous did, and those from another client were gone.
+    #[test]
+    fn previous_puts_every_queued_song_back_in_front() {
+        use librespot_protocol::player::ProvidedTrack;
+        let track = |uri: &str, provider: &str| ProvidedTrack {
+            uri: uri.into(),
+            provider: provider.into(),
+            ..Default::default()
+        };
+        let mut state = PlayerState::new();
+        state.track = Some(track("b", "context")).into();
+        state.prev_tracks = vec![track("a", "context")];
+        state.next_tracks = vec![
+            track("ours", "queue"),
+            track("phone", "queue"),
+            track("c", "context"),
+        ];
+        assert_eq!(queued_behind_previous(&state), ["ours", "phone"]);
+        // A queued song is not put back, so the others still lead.
+        state.track = Some(track("x", "queue")).into();
+        assert!(queued_behind_previous(&state).is_empty());
+
+        let mut queued = vec!["ours".to_string(), "phone".to_string()];
+        follow_queue(&mut queued, &PlayerCommand::AddToQueue("new".into()));
+        follow_queue(&mut queued, &PlayerCommand::Next);
+        assert_eq!(queued, ["phone", "new"]);
     }
 
     /// Spotify making this Connect device inactive must not be mistaken for

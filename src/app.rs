@@ -15035,6 +15035,10 @@ impl App {
                 self.backend.player(PlayerCommand::AddToQueue(uri));
             }
         }
+        self.await_local_queue();
+    }
+
+    fn await_local_queue(&mut self) {
         // Drop any queue fetch already in flight: it was asked for before
         // the move and would otherwise land with the pre-move order. Each
         // change gets the full allowance of stale answers: the engine
@@ -16770,19 +16774,20 @@ impl App {
                 self.intent_track = None;
                 // Further into the song Previous only restarts it.
                 self.queue_start_pending = None;
-                if self
+                let steps_back = self
                     .now_playing()
-                    .is_some_and(|now| now.position_ms <= RESTART_BEFORE_PREVIOUS)
-                {
+                    .is_some_and(|now| now.position_ms <= RESTART_BEFORE_PREVIOUS);
+                if steps_back {
                     self.note_queue_start(None);
                 }
                 match self.target() {
                     Target::Local => {
                         self.backend.player(PlayerCommand::Previous);
-                        if !self.manual_queue.is_empty() {
-                            // librespot puts the song it leaves ahead of the
-                            // queued ones, which always play first.
-                            self.resync_local_queue();
+                        if steps_back && !self.manual_queue.is_empty() {
+                            // The engine puts the queued songs back in front
+                            // of the one it leaves. Answers from before that
+                            // have another order.
+                            self.await_local_queue();
                         }
                     }
                     Target::Remote(device_id) => {
@@ -25723,12 +25728,10 @@ mod tests {
         app.apply(Action::Previous, &ctx);
         assert_eq!(
             app.backend.take_player_commands(),
-            [
-                PlayerCommand::Previous,
-                PlayerCommand::ClearQueue,
-                PlayerCommand::AddToQueue(x.into()),
-            ]
+            [PlayerCommand::Previous],
+            "the engine knows every queued song, ours and others"
         );
+        assert!(app.queue_reorder_pending.is_some());
     }
 
     /// A song was queued, another device chosen and the first one chosen
