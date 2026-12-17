@@ -11905,7 +11905,13 @@ impl App {
             }
             ApiResponse::Transferred { device_id, result } => match result {
                 Ok(()) => {
-                    self.selected_device = Some(device_id);
+                    // Unless another device has been chosen since.
+                    if self.selected_device.is_none()
+                        && !self.local.is_active()
+                        && self.local_transfer_sequence.is_none()
+                    {
+                        self.selected_device = Some(device_id);
+                    }
                     self.show_devices = false;
                     self.remote_command_at = Some(Instant::now());
                     self.poll_remote_soon();
@@ -26102,6 +26108,21 @@ mod tests {
         app.on_now_playing_changed();
         assert!(app.manual_queue.is_empty());
         assert_eq!(rows_shown(&app), [c]);
+        app.backend.shutdown();
+    }
+
+    /// The answer about the device chosen first took over from the one
+    /// chosen after it.
+    #[test]
+    fn a_late_transfer_answer_does_not_undo_a_newer_choice() {
+        let (ctx, mut app) = listening_on_soloist("late-transfer");
+        app.apply(Action::Transfer("phone".into()), &ctx);
+        app.apply(Action::Transfer("own".into()), &ctx);
+        app.handle_api(ApiResponse::Transferred {
+            device_id: "phone".into(),
+            result: Ok(()),
+        });
+        assert_eq!(app.selected_device.as_deref(), Some("own"));
         app.backend.shutdown();
     }
 
