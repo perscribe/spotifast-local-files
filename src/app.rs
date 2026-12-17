@@ -3982,6 +3982,7 @@ impl App {
             }
         }
         songs.append(&mut self.resume_queue);
+        self.queued_since_open = 0;
         songs.retain(|uri| self.mixed_playback || !uri.starts_with(LOCAL_URI_PREFIX));
         self.session_dirty = true;
         if songs.is_empty() {
@@ -4134,7 +4135,7 @@ impl App {
                     self.manual_queue.clear();
                     self.pending_queue_adds.clear();
                     self.mixed_left.clear();
-                    self.resume_queue.clear();
+                    self.forget_saved_queue();
                     self.mixed_resume = false;
                     self.mixed_context = None;
                     self.requeue_due = false;
@@ -8478,7 +8479,7 @@ impl App {
             {
                 // A row of the playlist: it carries on from there, and the
                 // rows above, queued ones too, are skipped.
-                self.resume_queue.clear();
+                self.forget_saved_queue();
                 self.take_remembered_row(index);
                 self.resume_last();
                 return;
@@ -8504,7 +8505,7 @@ impl App {
             }
             // The chosen song's row leaves with those above it, and the rest
             // wait as rows of this list: none is queued a second time.
-            self.resume_queue.clear();
+            self.forget_saved_queue();
             if matches!(self.target(), Target::Local) && !self.manual_queue.is_empty() {
                 // A stopped player still holds them.
                 self.manual_queue.clear();
@@ -8988,7 +8989,7 @@ impl App {
         }
         self.manual_queue.clear();
         // Play may have yet to bring the saved ones back.
-        self.resume_queue.clear();
+        self.forget_saved_queue();
         self.pending_queue_adds.clear();
         if !cleared.is_empty() {
             self.queue_cleared = Some((cleared, Instant::now()));
@@ -9007,7 +9008,7 @@ impl App {
         if let Loadable::Loaded(queue) = &mut self.queue {
             queue.queue.drain(..queued);
         }
-        self.resume_queue.clear();
+        self.forget_saved_queue();
         if self.manual_queue.is_empty() {
             // Saved songs that have yet to reach the player.
             self.session_dirty = true;
@@ -14207,7 +14208,7 @@ impl App {
                 self.resume_load = None;
                 self.local_transfer_sequence = Some(self.local.track_sequence);
                 self.local_list = None;
-                self.resume_queue.clear();
+                self.forget_saved_queue();
                 self.queued_play = None;
                 self.intent_track = None;
                 self.assumed_context = None;
@@ -14604,6 +14605,7 @@ impl App {
     /// playlist order with repeats kept. Unavailable songs stay out, and a
     /// local file goes only where [`Self::can_queue`] lets it.
     fn queue_playlist_items(&mut self, items: Vec<PlayableItem>, label: String) {
+        let saved = self.queues_behind_saved();
         let pending_start = self.pending_queue_adds.len();
         let mut uris = Vec::new();
         let mut cut_short = false;
@@ -14627,7 +14629,11 @@ impl App {
                 self.remember_track_recording(track);
                 self.track_cache.insert(id.to_string(), track.clone());
             }
-            self.show_queued_song(&uri, item.name());
+            if saved {
+                self.queue_behind_saved(&uri, item.name());
+            } else {
+                self.show_queued_song(&uri, item.name());
+            }
             uris.push(uri);
         }
         if uris.is_empty() {
@@ -14660,6 +14666,9 @@ impl App {
                 .replace("{count}", &count.to_string())
                 .replace("{name}", &label),
         );
+        if saved {
+            return;
+        }
         if self.queue_locally_reorderable() {
             for uri in uris {
                 self.backend.player(PlayerCommand::AddToQueue(uri));
@@ -14671,6 +14680,7 @@ impl App {
     }
 
     fn queue_album_tracks(&mut self, tracks: Vec<Track>, label: String) {
+        let saved = self.queues_behind_saved();
         let pending_start = self.pending_queue_adds.len();
         let mut uris = Vec::new();
         for track in tracks {
@@ -14686,7 +14696,11 @@ impl App {
                 self.remember_track_recording(&track);
                 self.track_cache.insert(id.to_string(), track);
             }
-            self.show_queued_song(&uri, &name);
+            if saved {
+                self.queue_behind_saved(&uri, &name);
+            } else {
+                self.show_queued_song(&uri, &name);
+            }
             uris.push(uri);
         }
         if uris.is_empty() {
@@ -14708,6 +14722,9 @@ impl App {
             .replace("{count}", &count.to_string())
             .replace("{name}", &label),
         );
+        if saved {
+            return;
+        }
         if self.local.is_active() && self.target() == Target::Local {
             for uri in uris {
                 self.backend.player(PlayerCommand::AddToQueue(uri));
@@ -15028,7 +15045,7 @@ impl App {
         }
         // Nothing has played since the app opened: the song waits with the
         // rows on show.
-        let saved = !self.resume_queue.is_empty() || (self.queue_remembered && self.resume_only());
+        let saved = self.queues_behind_saved();
         let pending_start = self.pending_queue_adds.len();
         if saved {
             self.queue_behind_saved(&uri, &label);
@@ -15060,6 +15077,16 @@ impl App {
         {
             queue.queue.drain(..songs.len());
         }
+    }
+
+    /// Whether songs queued now wait with those saved when the app closed.
+    fn queues_behind_saved(&self) -> bool {
+        !self.resume_queue.is_empty() || (self.queue_remembered && self.resume_only())
+    }
+
+    fn forget_saved_queue(&mut self) {
+        self.resume_queue.clear();
+        self.queued_since_open = 0;
     }
 
     /// Queues a song behind those saved when the app closed. They reach the
@@ -26155,6 +26182,33 @@ mod tests {
         assert_eq!(app.resume_queue, [y]);
         assert_eq!(queue_uris(&app).1, [y, c]);
         assert!(app.backend.take_player_commands().is_empty());
+    }
+
+    /// An album queued before the first Play went to a player that held
+    /// nothing yet, ahead of the saved songs.
+    #[test]
+    fn an_album_queued_before_resuming_waits_behind_the_saved_songs() {
+        let (d, x, c) = ("spotify:track:d", "spotify:track:x", "spotify:track:c");
+        let song = |uri: &str| match queued_song(uri) {
+            PlayableItem::Track(track) => track,
+            PlayableItem::Episode(_) => unreachable!(),
+        };
+        let mut app = reopened_with(&[x], &[x, c]);
+        let (one, two) = ("spotify:track:one", "spotify:track:two");
+        app.queue_album_tracks(vec![song(one)], "Album".into());
+        app.queue_playlist_items(vec![queued_song(two)], "List".into());
+        assert_eq!(app.resume_queue, [x, one, two]);
+        assert_eq!(queue_uris(&app).1, [x, one, two, c]);
+        assert!(app.manual_queue.is_empty());
+        heard(&mut app, d);
+        assert_eq!(app.manual_queue, [x, one, two]);
+
+        // Once the saved queue is gone, so is the count of those added to it.
+        let mut app = reopened_with(&[x], &[x, c]);
+        app.queue_one(one.into(), "one".into(), false);
+        assert_eq!(app.queued_since_open, 1);
+        app.forget_saved_queue();
+        assert_eq!(app.queued_since_open, 0);
     }
 
     /// A playlist that no longer holds the saved song starts at its first
