@@ -6345,7 +6345,7 @@ impl App {
                 MenuCommand::ToggleMute => (Action::ToggleMute, false),
                 MenuCommand::CheckForUpdates => (Action::CheckForUpdates, false),
                 MenuCommand::OpenRepo => (
-                    Action::OpenUrl("https://github.com/crmne/spotifast".into()),
+                    Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").into()),
                     false,
                 ),
                 MenuCommand::Home => (Action::Open(Page::Home), true),
