@@ -396,6 +396,16 @@ struct PendingPlaylistFetch {
     purpose: CollectionUse,
 }
 
+/// The rows a click on a queue row took off the list, the chosen one last,
+/// until our Soloist has made the jump.
+struct JumpTaken {
+    playing: Option<PlayableItem>,
+    chosen: String,
+    /// Those queued by hand, then those of the playlist.
+    queued: Vec<PlayableItem>,
+    next: Vec<PlayableItem>,
+}
+
 struct PendingQueueAdd {
     item: PlayableItem,
     at: Instant,
@@ -1118,6 +1128,8 @@ pub struct App {
     /// The newest state asked for when the last of those was answered. It may
     /// still name the song from before.
     start_answered_poll: Option<u64>,
+    /// What the newest click on a queue row took off the list.
+    jump_taken: Option<JumpTaken>,
     /// Skips to or past a queued song Spotify has yet to accept. Sent first,
     /// they would miss it, and it would join the queue after its turn.
     skips_after_adds: Vec<ApiRequest>,
@@ -1817,6 +1829,7 @@ impl App {
             skips_after_adds: Vec::new(),
             starts_unanswered: Vec::new(),
             start_answered_poll: None,
+            jump_taken: None,
             album_queue_serial: 0,
             play_search_serial: 0,
             last_album_queue: None,
@@ -5062,6 +5075,9 @@ impl App {
             return;
         }
         let same_uri = self.last_now_playing_uri.as_deref() == Some(now.uri.as_str());
+        if !same_uri {
+            self.jump_taken.take_if(|taken| taken.chosen == now.uri);
+        }
         let new_occurrence =
             now.local && self.last_now_playing_sequence != self.local.track_sequence;
         if same_uri && !new_occurrence {
@@ -8485,9 +8501,17 @@ impl App {
         };
         let skips = position + 1;
         let waits = self.queue_add_on_its_way(skips);
+        let own_soloist = self.targets_own_soloist();
+        let queued = self.queued_rows_len();
         let Loadable::Loaded(queue) = &mut self.queue else {
             return;
         };
+        let taken = (own_soloist && !self.manual_queue.is_empty()).then(|| JumpTaken {
+            playing: queue.currently_playing.clone(),
+            chosen: uri.clone(),
+            queued: queue.queue[..skips.min(queued)].to_vec(),
+            next: queue.queue[skips.min(queued)..skips].to_vec(),
+        });
         let mut items: Vec<_> = queue.queue.drain(..=position).collect();
         let chosen = items.pop().expect("the chosen row was just drained");
         let skipped: Vec<String> = items.iter().map(|item| item.uri().to_string()).collect();
@@ -8505,6 +8529,7 @@ impl App {
         }
         self.expect_track(uri.clone(), 0);
         self.note_queue_start(Some(uri.clone()));
+        self.jump_taken = taken;
         self.set_play_pending(vec![uri.clone()]);
         self.optimistic_playing = Some((true, Instant::now()));
         match self.target() {
@@ -8547,6 +8572,31 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The player refused the click on a queue row: the rows it took are
+    /// still in line, ahead of any queued since.
+    fn undo_refused_jump(&mut self) {
+        let Some(taken) = self.jump_taken.take() else {
+            return;
+        };
+        for addition in &mut self.pending_queue_adds {
+            addition.manual_index += taken.queued.len();
+        }
+        let songs = taken.queued.iter().map(|item| item.uri().to_string());
+        self.manual_queue.splice(0..0, songs);
+        if let Loadable::Loaded(queue) = &mut self.queue
+            && queue.currently_playing.as_ref().map(PlayableItem::uri) == Some(&taken.chosen)
+        {
+            // No answer has brought them back by itself.
+            queue.currently_playing = taken.playing;
+            queue.queue.splice(0..0, taken.queued);
+            let queued = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
+            queue.queue.splice(queued..queued, taken.next);
+        }
+        self.queue_started = None;
+        self.session_dirty = true;
+        self.refresh_queue(true);
     }
 
     /// How many leading rows of Next up are songs the user queued here,
@@ -9075,6 +9125,7 @@ impl App {
 
     /// Notes that the list on show already stands after this start.
     fn note_queue_start(&mut self, uri: Option<String>) {
+        self.jump_taken = None;
         self.queue_start_pending = Some(QueueStart {
             target: self.target(),
             at: Instant::now(),
@@ -11680,6 +11731,9 @@ impl App {
                 }
                 match result {
                     Ok(()) => {
+                        if action == RemoteAction::Play && !self.start_unanswered() {
+                            self.jump_taken = None;
+                        }
                         // While the mixed queue still runs, this answers an
                         // earlier Play: the one that ends it is to come.
                         if action == RemoteAction::Play
@@ -11721,6 +11775,7 @@ impl App {
                         }
                         if action == RemoteAction::Play && !replaced {
                             self.requeue_due = false;
+                            self.undo_refused_jump();
                         }
                         if !replaced {
                             self.optimistic_playing = None;
@@ -31283,6 +31338,55 @@ mod tests {
             result: Err(crate::api::ApiError::Network("no folder".into())),
         });
         assert!(app.queue_start_pending.is_none());
+        app.backend.shutdown();
+    }
+
+    /// The player had moved on and refused a click on a queue row. The app
+    /// had forgotten that the rows it took were queued by hand, and cut the
+    /// next list short as if Spotify had padded it with a second round.
+    #[test]
+    fn rows_come_back_after_a_refused_jump() {
+        let (_ctx, mut app) = listening_on_soloist("refused-jump");
+        let (c, d, x, b) = (
+            "spotify:track:c",
+            "spotify:track:d",
+            "spotify:track:x",
+            "spotify:track:b",
+        );
+        app.selected_device = Some("own".into());
+        let mut remote = soloist_snapshot(Some(c), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.last_now_playing_uri = Some(c.into());
+        app.manual_queue = vec![d.into(), x.into(), d.into(), x.into()];
+        app.queue = loaded_queue(c, &[d, x, d, x, b]);
+        app.play_queue_item(4, b.into());
+        assert!(rows_shown(&app).is_empty());
+        app.queue_one(c.into(), "c".into(), false);
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Err(crate::api::client::ApiError::Network(
+                "The queue changed.".into(),
+            )),
+        });
+        assert_eq!(rows_shown(&app), [d, x, d, x, c, b]);
+        assert_eq!(app.queued_rows_len(), 5);
+
+        let request = *app.pending_queue_batches.keys().next().unwrap();
+        app.handle_api(ApiResponse::QueueBatchAdded {
+            request,
+            added: 1,
+            result: Ok(()),
+        });
+        let mut remote = soloist_snapshot(Some(d), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.on_now_playing_changed();
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(loaded_queue(d, &[x, d, x, c]).get().unwrap().clone()),
+        });
+        assert_eq!(rows_shown(&app), [x, d, x, c]);
         app.backend.shutdown();
     }
 
