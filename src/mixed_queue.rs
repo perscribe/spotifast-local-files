@@ -77,7 +77,16 @@ impl<T> Queue<T> {
             self.items.push(Some(item));
             self.items.len() - 1
         };
-        self.manual.push_back(index);
+        self.manual.insert(self.end_of_hand_queued(), index);
+    }
+
+    /// Songs queued by hand come first. A playlist's song that Previous left
+    /// may wait behind them.
+    fn end_of_hand_queued(&self) -> usize {
+        let mut manual = self.manual.iter();
+        manual
+            .position(|index| self.order.contains(index))
+            .unwrap_or(self.manual.len())
     }
 
     /// Move pending manual occurrences into a replacement context without
@@ -194,8 +203,14 @@ impl<T> Queue<T> {
             // waited behind it.
             self.cursor -= 1;
         } else {
-            // Otherwise put the interrupted occurrence back at the front.
-            self.manual.push_front(self.current);
+            // Otherwise the interrupted occurrence plays next, though not
+            // before songs queued by hand if it is the playlist's.
+            let at = if self.order.contains(&self.current) {
+                self.end_of_hand_queued()
+            } else {
+                0
+            };
+            self.manual.insert(at, self.current);
         }
         self.current = previous;
         self.settle_line();
@@ -589,6 +604,24 @@ mod tests {
         assert_eq!(
             queue.upcoming().copied().collect::<Vec<_>>(),
             ["q", "c", "d"]
+        );
+    }
+
+    /// Previous pressed twice put the playlist's song ahead of those queued
+    /// by hand, which then no longer counted as queued.
+    #[test]
+    fn songs_queued_by_hand_stay_first_after_previous_twice() {
+        let mut queue = Queue::new(vec!["a", "b", "c", "d"], 1).unwrap();
+        assert!(queue.jump(1));
+        assert_eq!(queue.current(), &"d");
+        queue.add("q");
+        assert!(queue.previous());
+        assert!(queue.previous());
+        assert_eq!(queue.current(), &"a");
+        queue.add("r");
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["q", "r", "b", "d"]
         );
     }
 
