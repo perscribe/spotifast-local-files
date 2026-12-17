@@ -190,6 +190,7 @@ not consume a queue row or restore an older queue saved on this computer.
 
    A song you queue before the first **Play** waits behind the saved ones.
    Starting something else instead drops the saved songs, not the new one.
+   Pressing **Play** on whatever this computer's Soloist is paused on keeps them.
    So does music playing on another device. One that is merely paused there
    changes nothing. With such a device chosen, **Next** asks it for its own
    next song and takes none of the saved ones, a click on a saved row plays

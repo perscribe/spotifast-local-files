@@ -5298,7 +5298,10 @@ impl App {
                         .is_none_or(|uri| self.same_recording(&uri, &now.uri))
             });
         let repeating = same_uri && new_occurrence && now.repeat == RepeatMode::Track;
-        let mut restored = false;
+        // The song saved at close is the one before the saved queue, whose
+        // first song may be another copy of it.
+        let mut restored =
+            !self.resume_queue.is_empty() && self.resume_track.as_deref() == Some(now.uri.as_str());
         let resumed = std::mem::take(&mut self.resumed);
         // Restore the saved queue only when the remembered track resumes.
         if !self.resume_queue.is_empty() && (!self.mixed_resume || now.local) {
@@ -10431,8 +10434,11 @@ impl App {
                                 .and_then(|remote| remote.state.context.as_ref())
                                 .filter(|context| !context.uri.is_empty())
                         {
-                            // Remembered for when playback comes back here.
-                            self.mixed_context = Some(context.uri.clone());
+                            // Remembered for when playback comes back here. A
+                            // report from before the newest start names the
+                            // playlist it replaced.
+                            let playing = self.playing_context_uri();
+                            self.mixed_context = playing.or_else(|| Some(context.uri.clone()));
                         } else if let Some(remote) = self.remote.as_ref()
                             && remote.state.is_playing
                             && remote.state.device.as_ref().and_then(|d| d.id.clone())
@@ -14428,6 +14434,12 @@ impl App {
                 if playing == Some(true) {
                     self.remote(RemoteAction::Pause, device_id);
                 } else {
+                    if self.targets_own_soloist() && !self.resume_queue.is_empty() {
+                        // Closed just after a song began, the app may know
+                        // another one than Soloist is paused on. Play chooses
+                        // no other music, so the saved queue goes on.
+                        self.resumed = true;
+                    }
                     self.remote(RemoteAction::Play, device_id);
                 }
             }
@@ -20143,6 +20155,9 @@ impl App {
                 rootlist: self.rootlist_cache.clone(),
                 last_added_queue: if self.resume_queue.is_empty() {
                     self.manual_queue.clone()
+                } else if self.targets_own_soloist() {
+                    // Those the player has, then those still owed to it.
+                    [&self.manual_queue[..], &self.resume_queue[..]].concat()
                 } else {
                     // Never resumed this session; the owed queue carries over.
                     self.resume_queue.clone()
@@ -26625,6 +26640,53 @@ mod tests {
         assert!(app.resume_queue.is_empty(), "something else plays now");
     }
 
+    /// Closed just after it began, the app knew another song than Soloist was
+    /// paused on. Play took that for other music and dropped the saved queue.
+    #[test]
+    fn play_on_another_paused_song_keeps_the_saved_queue() {
+        let (x, p) = ("spotify:track:x", "spotify:track:p");
+        let (ctx, mut app) = queued_on_soloist("play-another-paused", &[]);
+        app.resume_track = Some("spotify:track:d".into());
+        app.resume_queue = vec![x.into()];
+        app.last_now_playing_uri = None;
+        app.remote = Some(soloist_snapshot(Some(p), false));
+        app.remote.as_mut().unwrap().state.is_playing = false;
+        app.on_now_playing_changed();
+        assert_eq!(app.resume_queue, [x]);
+        app.backend.take_sent_requests();
+        app.apply(Action::TogglePlay, &ctx);
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Ok(()),
+        });
+        app.remote.as_mut().unwrap().state.is_playing = true;
+        app.on_now_playing_changed();
+        assert_eq!(app.manual_queue, [x]);
+        let sent = app.backend.take_sent_requests();
+        let adds = |request: &ApiRequest| matches!(request, ApiRequest::AddManyToQueue { uris, .. } if *uris == [x]);
+        assert!(sent.iter().any(adds), "{sent:?}");
+        app.backend.shutdown();
+    }
+
+    /// The song on show at close was also the first one queued. Reported
+    /// paused after the restart, it took that copy for itself.
+    #[test]
+    fn a_queued_copy_of_the_saved_song_survives_a_restart() {
+        let (d, x) = ("spotify:track:d", "spotify:track:x");
+        let (_ctx, mut app) = queued_on_soloist("copy-of-the-saved-song", &[]);
+        app.resume_track = Some(d.into());
+        app.resume_queue = vec![d.into(), x.into()];
+        app.queue = loaded_queue(d, &[d, x]);
+        app.mixed_resume = true;
+        app.last_now_playing_uri = None;
+        app.remote = Some(soloist_snapshot(Some(d), false));
+        app.remote.as_mut().unwrap().state.is_playing = false;
+        app.on_now_playing_changed();
+        assert_eq!(app.resume_queue, [d, x]);
+        assert_eq!(rows_shown(&app), [d, x]);
+        app.backend.shutdown();
+    }
+
     /// A refused click on a saved song listed the ones below it twice.
     #[test]
     fn a_refused_click_on_a_saved_song_lists_each_once() {
@@ -26639,6 +26701,44 @@ mod tests {
         app.return_saved(vec![item]);
         assert_eq!(app.resume_queue, [x, y]);
         assert_eq!(rows_shown(&app), [x, y, c]);
+        app.backend.shutdown();
+    }
+
+    /// A report from before the newest start named the playlist before it, so
+    /// the app opened for a plain playlist and dropped the queued local file.
+    /// With some songs at the player and some still owed, only those were
+    /// saved.
+    #[test]
+    fn closing_saves_every_queued_song_and_the_newest_mixed_playlist() {
+        let (_ctx, mut app) = queued_on_soloist("close-after-late-report", &["spotify:track:x"]);
+        let (old, new) = ("spotify:playlist:old", "spotify:playlist:new");
+        app.mixed_playback = true;
+        app.resume_queue = vec!["spotify:track:y".into()];
+        app.assumed_context = Some(AssumedContext {
+            uri: new.into(),
+            shuffle: None,
+            at: Instant::now(),
+        });
+        let mut late = soloist_snapshot(Some("spotify:track:a"), false);
+        late.state.is_playing = true;
+        late.state.context = Some(crate::api::models::Context {
+            uri: old.into(),
+            kind: "playlist".into(),
+        });
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(late.state)),
+        });
+        assert_eq!(app.mixed_context.as_deref(), Some(new));
+        app.manual_queue = vec!["spotify:track:x".into()];
+        app.resume_queue = vec!["spotify:track:y".into()];
+        app.save_session();
+        app.flush_files();
+        let saved = SessionState::load(&app.dirs.session_file());
+        assert_eq!(
+            saved.last_added_queue,
+            ["spotify:track:x", "spotify:track:y"]
+        );
         app.backend.shutdown();
     }
 
