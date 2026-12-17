@@ -63,6 +63,11 @@ built from source or one put in upstream's folder: only the folder the mod's
 Windows package recorded counts as installed by it. Copies from before 1.0.0
 need one download by hand.
 
+`cargo test --test update_drill` updates real copies of a stand-in from 1.0.0
+to 1.0.1 with a release on your own computer, and tries what must fail.
+`packaging/windows/test-msi.py` does the same with the Windows package when
+`UPDATE_DRILL` names that test's program.
+
 The Windows package installs beside an upstream Spotifast, in
 `%LOCALAPPDATA%\Programs\Spotifast-local-files`, and neither updates or
 removes the other. They share one set of settings and one sign-in, so only one

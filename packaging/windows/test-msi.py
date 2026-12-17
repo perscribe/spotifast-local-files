@@ -8,6 +8,10 @@ never reaches Spotify). Every package it builds has an identity of its own:
 another upgrade code, link scheme, registry keys, folder and shortcut names,
 so nothing it does can touch a real Spotifast installation. The package with
 the real identity is only built and read, never installed.
+
+With UPDATE_DRILL set to the program `cargo test --test update_drill --no-run`
+names, installed copies also update themselves, from a release on this computer
+signed with a made-up key (tests/update_drill.rs).
 """
 
 from pathlib import Path
@@ -70,6 +74,8 @@ LINK_CHOICE = rf"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{
 OWN_LINK_COMMAND = rf"Software\Classes\{IDENTITY}.spotify\shell\open\command"
 FIRST, SECOND = "1.0.0", "1.0.1"
 FILES = {"spotifast.exe", "README.md", "LICENSE", "spotifast-installer.txt"}
+
+DRILL = os.environ.get("UPDATE_DRILL")
 
 PAYLOAD_SOURCE = r"""
 #include <stdio.h>
@@ -640,6 +646,73 @@ class PackageTest(unittest.TestCase):
         self.assertSucceeded(self.install_like_the_updater(SECOND))
         self.assertNotEqual(self.install_like_the_updater(FIRST), 0)
         self.assertInstalled(SECOND)
+
+    def drill_package(self, version, broken=False):
+        """A package of VERSION whose program updates itself."""
+        payload = self.root / f"drill-{uuid.uuid4().hex}"
+        shutil.copytree(self.payloads[version], payload)
+        program = payload / "spotifast.exe"
+        subprocess.run(
+            [DRILL, "write", program, version, IDENTITY, "broken" if broken else "fine"],
+            check=True, timeout=60,
+        )
+        package = payload.with_suffix(".msi")
+        build_msi.build(payload, package, version, architecture(), DEFINES)
+        return package, program.read_bytes()
+
+    def update_itself(self, new, expected):
+        """Installs a first version, lets it update itself with NEW, and
+        returns the program from before."""
+        old, program = self.drill_package(FIRST)
+        self.assertSucceeded(self.msiexec("/i", old, INSTALLFOLDER=self.folder))
+        self.assertEqual((self.folder / "spotifast.exe").read_bytes(), program)
+        subprocess.run(
+            [DRILL, "installed", self.folder / "spotifast.exe", new, expected], check=True, timeout=600,
+        )
+        self.assertEqual({path.name for path in self.folder.iterdir() if path.is_file()}, FILES)
+        self.assertEqual(len(installed_products()), 1)
+        self.assertEqual(value(INSTALLER, "InstallFolder"), f"{self.folder}\\")
+        return program
+
+    def installed_version(self):
+        """The version Windows lists under installed apps."""
+        text = ctypes.create_unicode_buffer(64)
+        length = ctypes.c_ulong(len(text))
+        product = installed_products()[0]
+        ctypes.WinDLL("msi").MsiGetProductInfoW(product, "VersionString", text, ctypes.byref(length))
+        return text.value
+
+    @unittest.skipUnless(DRILL, "requires UPDATE_DRILL")
+    def test_an_installed_copy_updates_itself(self):
+        new, program = self.drill_package(SECOND)
+        self.update_itself(new, "updated")
+        self.assertEqual((self.folder / "spotifast.exe").read_bytes(), program)
+        self.assertEqual(self.installed_version(), SECOND)
+        self.assertEqual(value(LINK_COMMAND), f'"{self.folder}\\spotifast.exe" "%1"')
+        self.assertTrue(self.start_menu.exists())
+        self.assertSucceeded(self.msiexec("/x", installed_products()[0]))
+        self.assertRemoved()
+        self.assertFolderGone()
+
+    @unittest.skipUnless(DRILL, "requires UPDATE_DRILL")
+    def test_an_update_that_cannot_be_installed_leaves_the_old_version(self):
+        new = self.root / "broken.msi"
+        new.write_bytes(b"not a package")
+        program = self.update_itself(new, "restored")
+        self.assertEqual((self.folder / "spotifast.exe").read_bytes(), program)
+        self.assertEqual(self.installed_version(), FIRST)
+
+    @unittest.skipUnless(DRILL, "requires UPDATE_DRILL")
+    def test_an_update_that_does_not_start_brings_the_old_version_back(self):
+        new, _ = self.drill_package(SECOND, broken=True)
+        program = self.update_itself(new, "restored")
+        self.assertEqual((self.folder / "spotifast.exe").read_bytes(), program)
+        # Windows still lists the new version. A fixed one installs over it.
+        self.assertEqual(self.installed_version(), SECOND)
+        fixed, program = self.drill_package(SECOND)
+        self.assertSucceeded(self.msiexec("/i", fixed, INSTALLFOLDER=self.folder))
+        self.assertEqual((self.folder / "spotifast.exe").read_bytes(), program)
+        self.assertEqual(self.installed_version(), SECOND)
 
     def install_other(self):
         """The other program in its own folder, and what there is of it."""

@@ -20,6 +20,11 @@ path = "src/lib.rs"
 name = "spotifast"
 path = "src/spotifast.rs"
 
+# The copies it makes of itself are updated, so it has a `main` of its own.
+[[test]]
+name = "update_drill"
+harness = false
+
 [dependencies]
 anyhow = "1"
 thiserror = "2"
