@@ -88,8 +88,9 @@ jobs:
     needs: quick
     runs-on: windows-latest
     # A cold build compiles projectM and every crate for four feature and
-    # profile combinations; a warm one takes far less.
-    timeout-minutes: 90
+    # profile combinations; a warm one takes far less. A cold run once
+    # finished its checks at 89 minutes and was cut off saving the cache.
+    timeout-minutes: 150
     env:
       # projectm-sys asks CMake for a Visual Studio generator the runner image
       # no longer satisfies; Ninja in the MSVC environment does the same job.
