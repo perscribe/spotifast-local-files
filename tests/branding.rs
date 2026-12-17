@@ -35,7 +35,11 @@ fn the_command_reports_its_name_and_passes_the_update_version_check() {
             .unwrap()
             .contains("Usage: spotifast")
     );
-    assert_eq!(spotifast::updates::CONFIG.slug, "spotifast");
+    // The downloads have the mod's name; the command keeps upstream's, which
+    // the updater accepts from the new version.
+    let updates = spotifast::updates::CONFIG;
+    assert_eq!(updates.slug, "spotifast-local-files");
+    assert_eq!(updates.legacy_names, ["spotifast"]);
 }
 
 /// The app's name before the rename is gone from everything but the past

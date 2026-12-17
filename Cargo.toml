@@ -1,12 +1,14 @@
 [package]
 name = "spotifast"
 default-run = "spotifast"
-version = "0.18.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 description = "A native Spotify client"
-repository = "https://github.com/crmne/spotifast"
+# The mod's own repository: the updater (src/updates.rs), the release notes and
+# source links and the Windows package (build-msi.py) all read it from here.
+repository = "https://github.com/perscribe/spotifast-local-files"
 keywords = ["spotify", "music", "egui", "librespot", "player"]
 categories = ["multimedia::audio"]
 

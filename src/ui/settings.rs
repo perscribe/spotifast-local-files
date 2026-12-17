@@ -2461,7 +2461,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 "Downloads new releases in the background and installs them the next time Spotifast starts.",
             ),
         )
-        // The local-files mod never installs an upstream release by itself,
+        // The local-files mod never installs a release by itself,
         // so the switch would do nothing here.
         .when(crate::updates::INSTALLS_ON_ITS_OWN),
     ];
@@ -2507,7 +2507,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let source_code = gettext(locale, "Source code");
     let about_rows = [
         RowText::new(
-            format!("Spotifast {}", env!("CARGO_PKG_VERSION")),
+            format!("{} {}", crate::updates::NAME, env!("CARGO_PKG_VERSION")),
             built_with.clone(),
         ),
         RowText::new(
@@ -2524,7 +2524,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.vertical(|ui| {
                     theme::text(
                         ui,
-                        format!("Spotifast {}", env!("CARGO_PKG_VERSION")),
+                        format!("{} {}", crate::updates::NAME, env!("CARGO_PKG_VERSION")),
                         theme::semibold(15.0),
                         palette.text,
                     );
@@ -3067,7 +3067,8 @@ mod tests {
         assert_eq!(
             RELEASE_NOTES_URL,
             format!(
-                "https://github.com/crmne/spotifast/releases/tag/v{}",
+                "https://github.com/{}/releases/tag/v{}",
+                crate::updates::CONFIG.repository,
                 env!("CARGO_PKG_VERSION")
             )
         );

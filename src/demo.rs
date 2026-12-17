@@ -4225,6 +4225,53 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// Without a signing key the update window only announces a release: it
+    /// links to the release page and has nothing to download or install.
+    #[test]
+    fn the_update_window_links_to_a_release_it_cannot_install() {
+        use crate::updates::{DownloadState, Notice, Unsupported, Updater};
+        use egui::accesskit::Role;
+        struct NoNetwork;
+        impl fastframe_update::Transport for NoNetwork {
+            fn get(
+                &self,
+                _: &fastframe_update::Request<'_>,
+            ) -> anyhow::Result<fastframe_update::Response> {
+                panic!("the notice needs no request")
+            }
+        }
+        let (ctx, mut app) = accessible_app("update-window-announce");
+        let version = "999.0.0";
+        app.update = Some(crate::updates::Release {
+            version: version.into(),
+            url: "https://example.invalid/release".into(),
+            published_at: None,
+        });
+        let notice: Notice = crate::updates::notice(
+            &Updater::new(crate::updates::CONFIG, NoNetwork),
+            &Unsupported::NotPortable,
+            version,
+        );
+        app.update_support = Some(Err(notice.clone()));
+        app.actions.push(Action::ShowUpdate);
+        let mut tree = accessible_frame(&ctx, &mut app, vec![]);
+        for _ in 0..2 {
+            tree = accessible_frame(&ctx, &mut app, vec![]);
+        }
+        accessible_node(&tree, "Download from GitHub", Role::Link);
+        assert!(
+            !tree.nodes.iter().any(|(_, node)| {
+                matches!(
+                    node.label(),
+                    Some("Download update" | "Retry download" | "Restart to update")
+                )
+            }),
+            "offered an install"
+        );
+        assert!(matches!(app.update_download, DownloadState::Idle));
+        app.backend.shutdown();
+    }
+
     /// Cmd+F selects what is already in the search field, so typing
     /// replaces the query rather than adding to it.
     #[test]

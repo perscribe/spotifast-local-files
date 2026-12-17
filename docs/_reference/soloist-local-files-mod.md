@@ -31,8 +31,8 @@ desktop and phone apps. A local playlist entry carries metadata, not audio.
 To play it on a phone, copy the matching audio file to that phone and enable
 Local audio files in Spotify. See [Spotify's local-file instructions](https://support.spotify.com/article/local-files/).
 
-This mod is compiled into Spotifast, not loaded as an extension. Installing
-an upstream update replaces the modification. Update by applying and testing
+This mod is compiled into Spotifast, not loaded as an extension, so an
+upstream build does not contain it. Update by applying and testing
 the patch against the new upstream version, then using the resulting mod
 build. The provided build script pins v0.17.2 and deliberately rejects a
 different source revision; it does not assume future patches are compatible.
@@ -40,14 +40,29 @@ different source revision; it does not assume future patches are compatible.
 a new `update/<tag>` branch and runs the checks; see
 `contrib/perscribe/README.md`.
 
-Upstream 0.17.2 installs a newer release by itself at the next start. This
-mod turns that off (`INSTALLS_ON_ITS_OWN` in `src/updates.rs`), because the
-releases it checks are the plain upstream builds and installing one would
-silently replace the mod. Settings hides **Update automatically**, nothing
-downloads in the background, and a download kept from an earlier run is not
-installed at a start. **Automatic update checks** still say when upstream
-has released, and the update window still installs a release when asked,
-which replaces the mod with the upstream build.
+The mod has a version line of its own, starting at 1.0.0, and its updater
+follows only the mod's releases, from the repository `Cargo.toml` names.
+Upstream's releases are never offered, downloaded or installed, and an
+upstream download kept by an earlier build is ignored. **Automatic update
+checks** say when the mod has a new release, and the update window links to
+its release page: download the `.msi` there and run it, which updates the
+installed copy and keeps its settings. Nothing is downloaded or installed in
+the app, because the mod has no release signing key yet.
+
+Putting the mod's own Ed25519 public key (64 hexadecimal digits) in
+`assets/update-public-key.hex` turns installing in the app on, for releases
+whose `checksums.txt` is signed with it (`checksums.txt.sig`, the raw 64-byte
+signature). Copies released before that still need one download by hand. Even
+then no release installs by itself (`INSTALLS_ON_ITS_OWN` in
+`src/updates.rs`), and Settings hides **Update automatically**.
+
+The Windows package installs beside an upstream Spotifast, in
+`%LOCALAPPDATA%\Programs\Spotifast-local-files`, and neither updates or
+removes the other. They share one set of settings and one sign-in, so only one
+runs at a time, and `spotify:` links open in whichever was installed last.
+Uninstalling the one that has the links leaves them unset until another app is
+installed again or chosen in Windows' default apps. **Start with the computer**
+is also one entry for both.
 
 Playback reuses complete, current playlist rows already in the interface.
 For a partially loaded playlist, the same-account Spotify access session can

@@ -11,7 +11,11 @@
 //! signed `checksums.txt` verifies ([`Updater::verify`]). The update window
 //! then says how it was installed and shows the command that updates it,
 //! with a Copy button ([`Notice`]); Spotifast never runs it.
-
+//!
+//! The local-files mod follows its own releases, from the repository in
+//! `Cargo.toml`, never upstream's. Until it has a signing key of its own
+//! ([`INSTALLS_IN_APP`]) it only announces a release and links to its page,
+//! without downloading or checking anything.
 //!
 //! A copy that can replace itself updates on its own, by fastframe-update's
 //! shared rules ([`policy`]): a newer release on the same major version
@@ -32,37 +36,73 @@ use std::sync::Mutex;
 /// The version this build is.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Whether a newer release may download and install by itself. Off in the
-/// local-files mod: the releases this checks are the plain upstream builds,
-/// and installing one at a start would silently replace the mod with a
-/// build that has no Local files. A newer release is still offered in the
-/// update window, where installing it is the person's own choice. See
+/// What this build is called where it has to be told apart from upstream's
+/// Spotifast. `packaging/windows/spotifast.wxs` has the same name.
+pub const NAME: &str = "Spotifast Local Files";
+
+/// The public half of the mod's release signing key, 64 hexadecimal digits.
+/// Empty until there is one. Filling in the file is the whole switch: from
+/// then on a release whose `checksums.txt.sig` verifies with it can be
+/// downloaded and installed in the app. Never upstream's key.
+const SIGNING_KEY: &str = include_str!("../assets/update-public-key.hex");
+
+/// Whether the app can download and install a release itself. Without a
+/// signing key nothing could tell who published one, so a newer release is
+/// only announced, with a link to its page.
+pub const INSTALLS_IN_APP: bool = !SIGNING_KEY.trim_ascii().is_empty();
+
+/// Whether a newer release may download and install by itself, without the
+/// person asking. Off in the local-files mod, also once
+/// [`INSTALLS_IN_APP`] is on: installing one then stays the person's own
+/// choice in the update window. See
 /// `docs/_reference/soloist-local-files-mod.md`.
 pub const INSTALLS_ON_ITS_OWN: bool = false;
 
+/// Whether package managers carry this build. Theirs (the AUR, COPR,
+/// Homebrew, Nix) is upstream's Spotifast, and the mod's releases have no
+/// Linux packages, so no command is ever suggested.
+const IN_PACKAGE_MANAGERS: bool = false;
+
+/// What the update window says for a release it can only announce.
+const ANNOUNCED: &str =
+    "This copy can't install updates itself. Download the new version from its release page.";
+
+/// The repository's address, which `Cargo.toml` names.
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+
 /// Where the release files are.
-const DOWNLOADS: &str = "https://github.com/crmne/spotifast/releases/download";
+const DOWNLOADS: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download");
 
 type UpdaterCache = Mutex<Option<(crate::settings::ProxyConfig, Updater)>>;
 static UPDATER: UpdaterCache = Mutex::new(None);
 
 pub const CONFIG: UpdateConfig = UpdateConfig {
+    // Only the downloads have the mod's name. The program is still
+    // spotifast.exe, also in the ZIP, it answers `spotifast X.Y.Z`, and its
+    // marker files are spotifast-installer.txt and spotifast-portable.txt.
+    portable_executable: Some("spotifast"),
+    legacy_names: &["spotifast"],
     macos: MacConfig {
         bundle_ids: &["rocks.spotifast.Spotifast"],
         executable_names: &["Spotifast"],
-        legacy_bundle_names: &[],
+        legacy_bundle_names: &["Spotifast.app"],
     },
     // Releases publish an Ed25519 signature for checksums.txt. Require it
     // before downloading an update, using the release workflow's public key.
-    publisher_key: Some(include_str!("../assets/update-public-key.hex")),
+    // While the key is empty it stays `Some`: no signature can verify with
+    // it, so fastframe-update refuses every download.
+    publisher_key: Some(SIGNING_KEY),
     // Releases build their AppImages before publishing, so the signed
     // checksums.txt lists them (#737): an AppImage replaces itself with the
     // next one.
     appimage: true,
     ..UpdateConfig::new(
-        "crmne/spotifast",
-        "Spotifast",
-        "spotifast",
+        REPOSITORY.split_at("https://github.com/".len()).1,
+        // The folder the Windows package installs to.
+        "Spotifast-local-files",
+        // What release files are named after:
+        // spotifast-local-files-vX.Y.Z-x86_64-pc-windows-msvc.msi and .zip.
+        "spotifast-local-files",
         env!("CARGO_PKG_VERSION"),
     )
 };
@@ -104,6 +144,17 @@ fn cached_updater(
     Ok(updater)
 }
 
+/// Downloads `release` for this copy, once its signature verifies. Every
+/// download goes through here, so a build without a signing key has none.
+pub fn download(
+    updater: &Updater,
+    release: &Release,
+    progress: impl FnMut(u64, u64),
+) -> anyhow::Result<Prepared> {
+    anyhow::ensure!(INSTALLS_IN_APP, ANNOUNCED);
+    updater.download(release, progress)
+}
+
 /// How `release` reaches a copy that can install it: on its own
 /// ([`Offer::Automatic`]) or when the person asks. `newest_run` is the
 /// newest version that ran here ([`Settings::newest_run`](crate::settings::Settings::newest_run)).
@@ -117,6 +168,10 @@ pub fn offer(release: &str, automatic: bool, newest_run: Option<&str>) -> Offer 
 /// helper took it and this process must quit now; it relaunches Spotifast
 /// with `arguments` once the new version is in place.
 pub fn install_kept(automatic: bool, newest_run: Option<&str>, arguments: Vec<String>) -> bool {
+    if !INSTALLS_IN_APP {
+        // What an earlier build left here was one of upstream's releases.
+        return false;
+    }
     let automatic = automatic && INSTALLS_ON_ITS_OWN;
     let updater = Updater::new(CONFIG, NoNetwork);
     let prepared = match updater.kept() {
@@ -222,8 +277,12 @@ impl Route {
 /// Whether this copy can install `release`. Only a release whose
 /// `checksums.txt` verifies with the key compiled in, and lists a download
 /// of that version for this computer, is announced at all: a failure here
-/// is the check's failure.
+/// is the check's failure. Without a signing key nothing can be checked, and
+/// the release is announced as one to download from its page.
 pub fn support(updater: &Updater, release: &Release) -> anyhow::Result<Support> {
+    if !INSTALLS_IN_APP {
+        return Ok(Err(Notice::failed(ANNOUNCED)));
+    }
     let verified = updater.verify(release)?;
     Ok(updater
         .installable(&verified)
@@ -233,6 +292,9 @@ pub fn support(updater: &Updater, release: &Release) -> anyhow::Result<Support> 
 /// The notice for a copy that can't install `version`, for `reason`.
 pub fn notice(updater: &Updater, reason: &Unsupported, version: &str) -> Notice {
     log::info!("update {version} available; this copy can't install it: {reason:?}");
+    if !IN_PACKAGE_MANAGERS {
+        return Notice::failed(ANNOUNCED);
+    }
     let managed = updater.managed_update().map(Managed::from);
     let user = directories::UserDirs::new();
     let saved = |name: &str| {
@@ -433,17 +495,236 @@ mod tests {
 
     #[test]
     fn update_config_is_valid() {
-        CONFIG.validate().unwrap();
+        UpdateConfig {
+            // An empty key is refused, which keeps downloads off; the rest
+            // must be valid with or without one.
+            publisher_key: INSTALLS_IN_APP.then_some(SIGNING_KEY),
+            ..CONFIG
+        }
+        .validate()
+        .unwrap();
         assert_eq!(CONFIG.current_version, env!("CARGO_PKG_VERSION"));
     }
 
+    /// Without a key of the mod's own the config still asks for a signature,
+    /// one that can't exist, rather than trusting unsigned checksums.
     #[test]
     fn updates_require_the_release_signing_key() {
-        assert!(
-            CONFIG.publisher_key.is_some(),
+        assert_eq!(
+            CONFIG.publisher_key,
+            Some(SIGNING_KEY),
             "updates must require a publisher signature"
         );
-        CONFIG.validate().unwrap();
+        assert_eq!(CONFIG.validate().is_ok(), INSTALLS_IN_APP);
+        // Upstream's key signs upstream's releases, never the mod's.
+        assert!(
+            !SIGNING_KEY
+                .contains("e44c87b1550484c687947bd927ae333ff431cc7adc6cc33533c628f82016b554")
+        );
+    }
+
+    /// A release as the release workflow publishes it, served as GitHub
+    /// does, with a record of what was asked for.
+    struct Published {
+        version: &'static str,
+        signature: Vec<u8>,
+        asked: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Published {
+        fn new(version: &'static str) -> Self {
+            Self {
+                version,
+                signature: vec![0; 64],
+                asked: Default::default(),
+            }
+        }
+
+        fn downloads(version: &str) -> [String; 2] {
+            ["msi", "zip"].map(|extension| {
+                format!("spotifast-local-files-v{version}-x86_64-pc-windows-msvc.{extension}")
+            })
+        }
+
+        fn checksums(&self) -> String {
+            Self::downloads(self.version)
+                .map(|name| format!("{}  {name}\n", "ab".repeat(32)))
+                .concat()
+        }
+    }
+
+    impl fastframe_update::Transport for Published {
+        fn get(
+            &self,
+            request: &fastframe_update::Request<'_>,
+        ) -> anyhow::Result<fastframe_update::Response> {
+            self.asked.lock().unwrap().push(request.url.to_owned());
+            let version = self.version;
+            let body = if request.url.ends_with("/checksums.txt") {
+                self.checksums().into_bytes()
+            } else if request.url.ends_with("/checksums.txt.sig") {
+                self.signature.clone()
+            } else {
+                let [msi, zip] = Self::downloads(version);
+                let assets: Vec<_> = [
+                    (msi, 1000),
+                    (zip, 1000),
+                    ("checksums.txt".to_owned(), self.checksums().len()),
+                    ("checksums.txt.sig".to_owned(), self.signature.len()),
+                ]
+                .into_iter()
+                .map(|(name, size)| {
+                    serde_json::json!({
+                        "browser_download_url": format!("{DOWNLOADS}/v{version}/{name}"),
+                        "name": name,
+                        "size": size,
+                    })
+                })
+                .collect();
+                serde_json::json!({
+                    "tag_name": format!("v{version}"),
+                    "html_url": format!("{REPOSITORY}/releases/tag/v{version}"),
+                    "assets": assets,
+                })
+                .to_string()
+                .into_bytes()
+            };
+            Ok(fastframe_update::Response::ok(std::io::Cursor::new(body)))
+        }
+    }
+
+    /// The names the updater looks for are the ones the release workflow
+    /// gives the downloads. Signed with a key made up here, so this is
+    /// checked before the mod has a real one.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn the_release_files_are_the_ones_the_updater_takes() {
+        use ring::signature::KeyPair;
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public: String = key
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let config = UpdateConfig {
+            publisher_key: Some(public.leak()),
+            ..CONFIG
+        };
+        config.validate().unwrap();
+        let mut published = Published::new("999.0.0");
+        published.signature = key.sign(published.checksums().as_bytes()).as_ref().to_vec();
+        let updater = Updater::new(config, published);
+        let release = updater.check().unwrap().unwrap();
+        let verified = updater.verify(&release).unwrap();
+        for name in Published::downloads("999.0.0") {
+            assert!(verified.lists(&name), "{name}");
+        }
+    }
+
+    /// The package and the ZIP keep upstream's program and marker names, and
+    /// the updater still knows both kinds of copy.
+    #[cfg(windows)]
+    #[test]
+    fn installed_and_portable_copies_are_recognised() {
+        let updater = Updater::new(CONFIG, NoNetwork);
+        for (marker, text, kind) in [
+            (
+                "spotifast-installer.txt",
+                include_str!("../packaging/windows/spotifast-installer.txt"),
+                Kind::WindowsInstaller,
+            ),
+            (
+                "spotifast-portable.txt",
+                include_str!("../packaging/spotifast-portable.txt"),
+                Kind::Portable,
+            ),
+        ] {
+            let folder =
+                std::env::temp_dir().join(format!("spotifast-copy-{:016x}", rand::random::<u64>()));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join(marker), text).unwrap();
+            let found = updater.installation_at(&folder.join("spotifast.exe"));
+            std::fs::remove_dir_all(&folder).unwrap();
+            assert_eq!(found.unwrap().kind, kind, "{marker}");
+        }
+    }
+
+    /// The whole point of the mod's own updater: it hears about the mod's
+    /// releases and no others.
+    #[test]
+    fn only_the_mods_own_releases_are_checked() {
+        assert!(!CONFIG.repository.starts_with("crmne/"));
+        assert_eq!(
+            format!("https://github.com/{}", CONFIG.repository),
+            REPOSITORY
+        );
+        let published = Published::new("999.0.0");
+        let asked = published.asked.clone();
+        let updater = Updater::new(CONFIG, published);
+        let release = updater.check().unwrap().unwrap();
+        assert_eq!(release.version, "999.0.0");
+        assert_eq!(
+            release.url,
+            format!("{REPOSITORY}/releases/tag/v999.0.0"),
+            "the window links to the release page"
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [format!(
+                "https://api.github.com/repos/{}/releases/latest",
+                CONFIG.repository
+            )]
+        );
+    }
+
+    /// Until the mod has a signing key a release is announced and nothing
+    /// more: the window gets a notice, not a Download update button, and the
+    /// one way to a download refuses before it asks for anything.
+    #[test]
+    fn without_a_signing_key_a_release_is_only_announced() {
+        if INSTALLS_IN_APP {
+            return;
+        }
+        const { assert!(INSTALLS_IN_APP || !INSTALLS_ON_ITS_OWN) };
+        let published = Published::new("999.0.0");
+        let asked = published.asked.clone();
+        let updater = Updater::new(CONFIG, published);
+        let release = updater.check().unwrap().unwrap();
+        asked.lock().unwrap().clear();
+        assert_eq!(
+            support(&updater, &release).unwrap(),
+            Err(Notice {
+                reason: ANNOUNCED.into(),
+                route: None
+            })
+        );
+        let error = download(&updater, &release, |_, _| {}).unwrap_err();
+        assert_eq!(error.to_string(), ANNOUNCED);
+        assert!(asked.lock().unwrap().is_empty());
+        // fastframe-update itself refuses too, should a call ever skip the
+        // check above: no signature verifies with an empty key.
+        let error = updater.verify(&release).unwrap_err();
+        assert!(error.to_string().contains("public key"), "{error:#}");
+    }
+
+    /// Package managers carry upstream's Spotifast, so a copy of the mod
+    /// that can't update itself is never told to use one.
+    #[test]
+    fn no_package_manager_command_is_ever_suggested() {
+        let updater = Updater::new(CONFIG, NoNetwork);
+        for reason in [
+            Unsupported::Cargo,
+            Unsupported::Homebrew,
+            Unsupported::SystemPackage(fastframe_update::PackageManager::Pacman),
+            Unsupported::NotPortable,
+        ] {
+            assert_eq!(
+                notice(&updater, &reason, "999.0.0"),
+                Notice::failed(ANNOUNCED),
+                "{reason:?}"
+            );
+        }
     }
 
     /// An AppImage may replace itself only because the release workflow
@@ -460,8 +741,8 @@ mod tests {
         assert!(!install_kept(true, Some(VERSION), Vec::new()));
     }
 
-    /// Spotifast's releases stay on major version 0, so every release
-    /// installs on its own until the person turns it off or goes back.
+    /// A release on the same major version installs on its own, where that
+    /// is on, until the person turns it off or goes back.
     #[test]
     fn a_newer_release_installs_on_its_own_unless_the_person_went_back() {
         let major: u64 = VERSION.split('.').next().unwrap().parse().unwrap();
@@ -490,11 +771,11 @@ mod tests {
         ));
     }
 
-    /// The local-files mod checks the plain upstream releases, so none of
-    /// them may install by itself and replace the mod: with Update
-    /// automatically on, a newer release is only offered.
+    /// The local-files mod installs nothing by itself, not even with Update
+    /// automatically on in settings shared with an upstream Spotifast: a
+    /// newer release is only offered.
     #[test]
-    fn the_local_files_mod_never_installs_an_upstream_release_by_itself() {
+    fn the_local_files_mod_never_installs_a_release_by_itself() {
         const { assert!(!INSTALLS_ON_ITS_OWN) };
         let major: u64 = VERSION.split('.').next().unwrap().parse().unwrap();
         for newer in [format!("{major}.999.0"), format!("{}.0.0", major + 1)] {
@@ -593,7 +874,9 @@ mod tests {
                     saved
                 ),
                 Some(Route::Rpm {
-                    command: "sudo dnf install https://github.com/crmne/spotifast/releases/download/v0.18.0/spotifast-0.18.0-1.aarch64.rpm".into()
+                    command: format!(
+                        "sudo dnf install {DOWNLOADS}/v0.18.0/spotifast-0.18.0-1.aarch64.rpm"
+                    )
                 }),
                 "{vendor:?}"
             );
@@ -616,9 +899,7 @@ mod tests {
         assert_eq!(
             deb,
             Route::Deb {
-                download:
-                    "https://github.com/crmne/spotifast/releases/download/v0.18.0/spotifast_0.18.0_arm64.deb"
-                        .into(),
+                download: format!("{DOWNLOADS}/v0.18.0/spotifast_0.18.0_arm64.deb"),
                 command: "sudo apt install ~/Downloads/spotifast_0.18.0_arm64.deb".into(),
             }
         );
@@ -632,9 +913,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             flatpak.download(),
-            Some(
-                "https://github.com/crmne/spotifast/releases/download/v0.18.0/spotifast-v0.18.0-x86_64.flatpak"
-            )
+            Some(format!("{DOWNLOADS}/v0.18.0/spotifast-v0.18.0-x86_64.flatpak").as_str())
         );
         assert_eq!(
             flatpak.command(),

@@ -2892,10 +2892,11 @@ impl Worker {
                     tokio::task::spawn_blocking(move || {
                         let result = crate::updates::updater(&proxy).and_then(|updater| {
                             let updater = updater.with_source(source);
-                            let result = updater.download(&release, |received, total| {
-                                let _ = events.send(Event::UpdateProgress { received, total });
-                                waker.wake();
-                            });
+                            let result =
+                                crate::updates::download(&updater, &release, |received, total| {
+                                    let _ = events.send(Event::UpdateProgress { received, total });
+                                    waker.wake();
+                                });
                             // A release that doesn't sign this copy's download
                             // is out all the same: say how to get it instead.
                             if let Err(error) = &result
