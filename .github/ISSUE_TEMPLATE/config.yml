@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Contribution and project scope
-    url: https://github.com/crmne/spotifast/blob/main/CONTRIBUTING.md
-    about: Check product boundaries and contribution requirements before opening an issue or pull request.
-  - name: Documentation
-    url: https://spotifast.rocks
-    about: Install steps, settings, and where Spotifast keeps its files and logs.
+  - name: Local files guide
+    url: https://github.com/perscribe/spotifast-local-files/blob/main/docs/local-files.md
+    about: Setting up a folder, mixed playlists and known limits.
+  - name: Spotifast troubleshooting
+    url: https://spotifast.rocks/troubleshooting/
+    about: Sign-in, audio key and slow loading problems. Most of it applies here too.

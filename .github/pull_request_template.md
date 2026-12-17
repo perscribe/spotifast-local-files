@@ -1,22 +1,12 @@
-## Why
+**Why**
 
-What user problem does this solve, and why does it belong in Spotifast?
+<!-- The problem this solves. Link the issue if there is one. -->
 
-## What changed
+**What changed**
 
-Describe the change. Link the issue, if there is one.
+**How you tested it**
 
-## Verification
+<!-- Commands, Windows version. For visible changes, attach before and after screenshots here. -->
 
-List the commands and platforms you actually tested. For UI changes, drag
-before/after screenshots or a recording into this description so they attach
-here; do not commit them.
-
-- [ ] I read `CONTRIBUTING.md` and kept this pull request to one concern.
-- [ ] I added or updated tests for behaviour that can regress.
-- [ ] I ran formatting, Clippy, and the relevant tests locally.
-- [ ] I updated documentation for user-visible behaviour, settings, files, or network access.
-- [ ] Screenshots, captures, and recordings are attached here, not committed.
-- [ ] This adds no setting, or the maintainer approved it in the linked issue (see "Settings" in `CONTRIBUTING.md`).
-- [ ] Dependencies come from crates.io or `github.com/crmne` repositories, and the maintainer approved any added or changed git source.
-- [ ] I understand and take responsibility for every submitted line, including AI-assisted code.
+- [ ] One change, with a test for behaviour that could break again
+- [ ] Formatting, Clippy and tests pass ([checks](https://github.com/perscribe/spotifast-local-files/blob/main/CONTRIBUTING.md#checks))
