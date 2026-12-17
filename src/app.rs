@@ -5080,6 +5080,16 @@ impl App {
             // would take a queued copy of that song out of line.
             return;
         }
+        if !now.local
+            && !now.playing
+            && !self.resumed
+            && !self.resume_queue.is_empty()
+            && self.resume_track.as_ref() != Some(&now.uri)
+        {
+            // Soloist opens paused on its last song, which need not be the
+            // one saved here. The saved queue stays until something plays.
+            return;
+        }
         // A new track is a new resume point.
         self.session_dirty = true;
         let late = self.reported_late(&now.uri);
@@ -25829,6 +25839,23 @@ mod tests {
             result: Ok(()),
         });
         assert!(app.backend.take_sent_requests().iter().any(next));
+        app.backend.shutdown();
+    }
+
+    /// Closed just as a song began, the app knew only the one before it. Then
+    /// Soloist's paused song counted as another start and cleared the queue.
+    #[test]
+    fn a_paused_song_does_not_clear_the_saved_queue() {
+        let (_ctx, mut app) = mixed_session_reopened("paused-other");
+        app.mixed_resume = false;
+        let (d, x) = ("spotify:track:d", "spotify:track:x");
+        app.resume_track = Some(d.into());
+        app.resume_queue = vec![x.into()];
+        app.queue = loaded_queue(d, &[x]);
+        app.remote = Some(soloist_snapshot(Some("spotify:track:other"), false));
+        app.on_now_playing_changed();
+        assert_eq!(app.resume_queue, [x]);
+        assert_eq!(rows_shown(&app), [x]);
         app.backend.shutdown();
     }
 
