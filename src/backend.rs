@@ -2558,6 +2558,7 @@ impl Worker {
                 Command::ScanLocalFiles(folder) => {
                     let events = self.events.clone();
                     let waker = self.waker.clone();
+                    let mixed = self.mixed.clone();
                     tokio::spawn(async move {
                         let scanned = folder.clone();
                         let Ok(uris) =
@@ -2565,6 +2566,7 @@ impl Worker {
                         else {
                             return;
                         };
+                        mixed.files_scanned();
                         let _ = events.send(Event::LocalFiles {
                             folder,
                             uris: Arc::new(uris),

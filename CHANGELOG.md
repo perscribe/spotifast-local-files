@@ -10,6 +10,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 - Starting again soon after quitting while Soloist played uses Soloist rather than the built-in player (Spotifast #1572).
 - **Previous** on the first song starts it again instead of stopping or jumping to the last one (Spotifast #1590).
 - Local songs can be removed from a playlist, alone, with Spotify songs or through **Save in** (Spotifast #1535).
+- Files added while a local song plays can be played after **Refresh**, without restarting playback.
 
 ## 1.0.0
 

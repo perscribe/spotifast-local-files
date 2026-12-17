@@ -169,6 +169,11 @@ pub(crate) mod tests {
         frame
     }
 
+    /// A `TIT2` frame naming the song, in UTF-8.
+    pub(crate) fn title(name: &str) -> Vec<u8> {
+        id3_frame(b"TIT2", &[&[3], name.as_bytes()].concat())
+    }
+
     pub(crate) fn apic(kind: u8, image: &[u8]) -> Vec<u8> {
         let mut body = vec![0];
         body.extend(b"image/png\0");

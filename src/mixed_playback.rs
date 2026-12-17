@@ -48,6 +48,8 @@ pub(crate) struct Controller(
     Arc<Mutex<Option<Playing>>>,
     Arc<AtomicU64>,
     Arc<tokio::sync::Notify>,
+    /// How many scans of the local files folder have finished.
+    Arc<AtomicU64>,
 );
 
 pub(crate) struct Start<'a> {
@@ -106,19 +108,34 @@ struct Playing {
 struct LocalDecoder {
     config: EngineConfig,
     player: Option<FilePlayer>,
+    /// The controller's count of finished folder scans, and what it was
+    /// when `player` started.
+    scans: Arc<AtomicU64>,
+    player_scan: u64,
 }
 
 impl LocalDecoder {
-    fn new(config: &EngineConfig) -> Self {
+    fn new(config: &EngineConfig, scans: Arc<AtomicU64>) -> Self {
         Self {
             config: config.clone(),
             player: None,
+            scans,
+            player_scan: 0,
         }
     }
 
     fn load(&mut self, uri: &str, position: u32, playing: bool) -> Result<()> {
+        // A player reads the folder only when it starts. One older than the
+        // last scan does not know the files that scan found, so it goes.
+        // Counted before the new player reads, so a scan finishing meanwhile
+        // costs one more start rather than hiding its files.
+        let scan = self.scans.load(Ordering::SeqCst);
+        if self.player_scan != scan {
+            self.player = None;
+        }
         if self.player.is_none() {
             self.player = Some(FilePlayer::new(&self.config)?);
+            self.player_scan = scan;
         }
         self.player
             .as_mut()
@@ -186,6 +203,11 @@ impl Controller {
         let ticket = self.1.fetch_add(1, Ordering::SeqCst) + 1;
         self.2.notify_waiters();
         ticket
+    }
+    /// The local files folder was read again: the next local song plays
+    /// from a player that knows what is in it now.
+    pub(crate) fn files_scanned(&self) {
+        self.3.fetch_add(1, Ordering::SeqCst);
     }
     pub(crate) fn current(&self, ticket: u64) -> bool {
         self.1.load(Ordering::SeqCst) == ticket
@@ -267,7 +289,7 @@ impl Controller {
             (
                 soloist.playback().await.ok(),
                 soloist.manual_queue().await?,
-                LocalDecoder::new(config),
+                LocalDecoder::new(config, Arc::clone(&self.3)),
             )
         };
         // Every play carries the listener's shuffle choice. Soloist's own
@@ -2470,6 +2492,67 @@ mod tests {
         assert!(!soloist_boundary(6000, 40, 10000));
         assert!(!soloist_boundary(9900, 9900, 10000));
         assert!(!soloist_boundary(0, 500, 0));
+    }
+
+    /// The player reads the folder when it starts, so a song added since
+    /// plays only from a new one, started by the first local song after a
+    /// scan. Nothing sounds: the songs are loaded paused.
+    #[tokio::test]
+    async fn a_local_song_after_a_scan_plays_from_a_new_player() {
+        let folder = std::env::temp_dir().join(format!("spotifast-rescan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        // Adds a tagged, silent file and answers the URI it plays for.
+        let add = |title: &str| {
+            let file = folder.join(format!("{title}.mp3"));
+            let tag = crate::local_tags::tests::title(title);
+            std::fs::write(&file, crate::local_tags::tests::mp3_with(&[tag])).unwrap();
+            librespot_playback::local_file::create_local_file_lookup(std::slice::from_ref(&folder))
+                .iter()
+                .find(|(_, path)| *path == file)
+                .map(|(uri, _)| uri.to_uri())
+                .expect("the file is found")
+        };
+        async fn loads(files: &LocalDecoder) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while files.state().playback != Playback::Paused {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the player has the file");
+        }
+        let config = crate::app::engine_config(
+            &crate::paths::AppDirs {
+                config: "test".into(),
+                state: "test".into(),
+                cache: "test".into(),
+            },
+            &crate::settings::Settings {
+                local_files_folder: Some(folder.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            crate::settings::ProxyConfig::Off,
+            crate::vis::AudioTap::new(),
+            crate::eq::shared(),
+        );
+        let controller = Controller::default();
+        let mut files = LocalDecoder::new(&config, Arc::clone(&controller.3));
+        let first = add("First");
+        files.load(&first, 0, false).unwrap();
+        loads(&files).await;
+
+        let second = add("Second");
+        controller.files_scanned();
+        assert!(
+            files.state().playback == Playback::Paused,
+            "a scan leaves the song that is on alone"
+        );
+        files.stop_and_wait(false).await.unwrap();
+        files.load(&second, 0, false).unwrap();
+        loads(&files).await;
+        files.stop();
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
