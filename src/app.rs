@@ -1114,6 +1114,9 @@ pub struct App {
     /// When each Play, Next, Previous and jump still without an answer was
     /// sent. A report read meanwhile may name the song before it.
     starts_unanswered: Vec<Instant>,
+    /// The newest state asked for when the last of those was answered. It may
+    /// still name the song from before.
+    start_answered_poll: Option<u64>,
     /// Skips to or past a queued song Spotify has yet to accept. Sent first,
     /// they would miss it, and it would join the queue after its turn.
     skips_after_adds: Vec<ApiRequest>,
@@ -1812,6 +1815,7 @@ impl App {
             pending_queue_batches: HashMap::new(),
             skips_after_adds: Vec::new(),
             starts_unanswered: Vec::new(),
+            start_answered_poll: None,
             album_queue_serial: 0,
             play_search_serial: 0,
             last_album_queue: None,
@@ -5070,12 +5074,12 @@ impl App {
         if same_uri && !new_occurrence {
             return;
         }
+        let awaited = self.intent_track.as_ref().filter(|intent| {
+            matches!(intent.confirmation, TrackConfirmation::Remote { .. })
+                && self.intent_held(intent)
+        });
         if !now.local
-            && self.intent_track.as_ref().is_some_and(|intent| {
-                matches!(intent.confirmation, TrackConfirmation::Remote { .. })
-                    && intent.uri != now.uri
-                    && self.intent_held(intent)
-            })
+            && awaited.map_or_else(|| self.start_unanswered(), |intent| intent.uri != now.uri)
         {
             // From before the newest choice. Taken for a start of its own, it
             // would take a queued copy of that song out of line.
@@ -9075,6 +9079,10 @@ impl App {
         if self.queue_stale_retries >= QUEUE_STALE_RETRIES {
             return false;
         }
+        if !self.local.is_active() && self.start_unanswered() {
+            // Read before the player took the newest skip or play.
+            return true;
+        }
         // A recent play or pop must be reflected in the fetched current row.
         if let Some(intent) = &self.intent_track
             && self.intent_held(intent)
@@ -9880,7 +9888,8 @@ impl App {
                             self.optimistic_playing = None;
                         }
                         // One put off for a newer choice is still to be taken in.
-                        if uri != previous_uri || uri != self.last_now_playing_uri {
+                        let current = self.start_answered_poll.is_none_or(|poll| seq > poll);
+                        if current && (uri != previous_uri || uri != self.last_now_playing_uri) {
                             self.on_now_playing_changed();
                         }
                     }
@@ -12293,6 +12302,10 @@ impl App {
         {
             *after_poll = self.remote_poll_seq;
             *mismatches = 0;
+        }
+        if self.starts_unanswered.is_empty() {
+            self.start_answered_poll = Some(self.remote_poll_seq);
+            self.refresh_queue(true);
         }
     }
 
@@ -16282,6 +16295,7 @@ impl App {
                 }
                 match target {
                     Target::Remote(device_id) if waits => {
+                        self.starts_unanswered.push(Instant::now());
                         self.skips_after_adds.push(ApiRequest::Remote {
                             action: RemoteAction::Next,
                             device_id,
@@ -25305,6 +25319,10 @@ mod tests {
         assert_eq!(app.manual_queue, [y]);
         app.apply(Action::Previous, &ctx);
         app.remote = playing(a);
+        for action in [RemoteAction::Next, RemoteAction::Previous] {
+            let result = Ok(());
+            app.handle_api(ApiResponse::Remote { action, result });
+        }
         answer_queue(&mut app, a, &[x, y, c]);
         assert_eq!(app.manual_queue, [x, y]);
         assert_eq!(app.queued_rows_len(), 2);
@@ -25339,6 +25357,35 @@ mod tests {
             app.reconcile_remote_track_intent(app.remote_poll_seq, Some(a));
         }
         assert_eq!(app.current_track_uri().as_deref(), Some(a), "it stayed");
+        app.backend.shutdown();
+    }
+
+    /// Next and Previous pressed quickly end on the song that was playing, so
+    /// an answer read before either of them looked right and put the skipped
+    /// queued song back in line.
+    #[test]
+    fn a_list_read_before_the_skips_are_answered_is_stale() {
+        let (ctx, mut app) = mixed_session_reopened("next-previous");
+        app.queue_remembered = false;
+        app.resume_queue.clear();
+        app.mixed_resume = false;
+        let (a, x, y) = ("spotify:track:a", "spotify:track:x", "spotify:track:y");
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[x, y]);
+        app.manual_queue = vec![x.into(), y.into()];
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::Previous, &ctx);
+        answer_queue(&mut app, a, &[x, y]);
+        assert_eq!(queue_uris(&app).1, [y]);
+        for action in [RemoteAction::Next, RemoteAction::Previous] {
+            let result = Ok(());
+            app.handle_api(ApiResponse::Remote { action, result });
+        }
+        answer_queue(&mut app, a, &[y]);
+        assert_eq!(queue_uris(&app).1, [y]);
+        assert_eq!(app.manual_queue, [y]);
         app.backend.shutdown();
     }
 
