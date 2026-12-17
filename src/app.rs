@@ -11653,9 +11653,11 @@ impl App {
                 }
                 match result {
                     Ok(()) => {
+                        // While the mixed queue still runs, this answers an
+                        // earlier Play: the one that ends it is to come.
                         if action == RemoteAction::Play
-                            && std::mem::take(&mut self.requeue_due)
                             && !self.mixed_playback
+                            && std::mem::take(&mut self.requeue_due)
                             && !self.queue_remembered
                             && self.targets_own_soloist()
                             && (self.mixed_resume
@@ -25941,6 +25943,36 @@ mod tests {
         app.remove_from_queue(vec![(0, x.into())]);
         assert_eq!(app.resume_queue, [y]);
         assert_eq!(rows_shown(&app), [y, c]);
+        app.backend.shutdown();
+    }
+
+    /// Play, and an album right after: the answer to the first Play took the
+    /// queued songs for settled, and the album started without them.
+    #[test]
+    fn an_earlier_play_does_not_settle_the_queue_a_mixed_one_leaves() {
+        let (_ctx, mut app) = mixed_session_reopened("two-plays");
+        app.queue_remembered = false;
+        app.resume_queue.clear();
+        app.mixed_resume = false;
+        app.on_mixed_playback(true);
+        let x = "spotify:track:x";
+        app.manual_queue = vec![x.into()];
+        app.queue = loaded_queue("spotify:track:d", &[x]);
+        app.requeue_due = true;
+        app.backend.take_sent_requests();
+        let played = |app: &mut App| {
+            let (action, result) = (RemoteAction::Play, Ok(()));
+            app.handle_api(ApiResponse::Remote { action, result });
+            let sent = app.backend.take_sent_requests().into_iter();
+            let mut added = sent.filter(|request| {
+                matches!(request, ApiRequest::AddManyToQueue { uris, .. } if *uris == [x])
+            });
+            added.next().is_some()
+        };
+        assert!(!played(&mut app));
+        app.on_mixed_playback(false);
+        assert!(played(&mut app), "the album's queue gets it");
+        assert_eq!(app.manual_queue, [x]);
         app.backend.shutdown();
     }
 
