@@ -264,6 +264,11 @@ with this identity.
 
 ## Windows Installer package
 
+The local-files mod's package has an identity of its own (name, upgrade code,
+folder, registry keys and shortcut), set at the top of `spotifast.wxs`. It never
+finds, takes over or removes an upstream install, by package or by setup
+program. Its addresses come from `Cargo.toml`'s `repository`.
+
 The release workflow's `windows` job, on x64 for both architectures, signs the
 binary each Windows build job checked and builds the Windows Installer package
 from it; releases up to 0.14.2 also shipped an Inno Setup program
@@ -275,33 +280,22 @@ compiles the package's custom actions (`running-copy.c`,
 version resource does not carry the release version, and runs WiX with
 `-pdbtype none`, so the package is the only output.
 
-Windows installs moved to the package while 0.13.0 to 0.14.2 shipped both
-`-setup.exe` and `.msi`: those versions' updater prefers the package. Releases
-after 0.14.2 ship only the package. 0.12.x and earlier look only for a
-`-setup.exe`, so they no longer find updates; their users run the `.msi` once
-(the download page says so), and it takes over their install.
-`spotifast.iss` stays so `test-msi.py` can make a setup program install to
-take over; `test-uninstall.py` and CI's Inno syntax check can go when nobody
-needs them.
+`spotifast.iss` is upstream's old setup program, under upstream's identity. The
+mod never ships it; only `test-uninstall.py` uses it.
 
 The updater (fastframe-update) runs `msiexec /i PACKAGE /qn /norestart /l*v LOG
 INSTALLFOLDER="<the app's folder>"` and accepts exit codes 0 and 3010. The package:
 
-- installs per user, without elevation, to `%LOCALAPPDATA%\Programs\Spotifast`
-  or `INSTALLFOLDER`. Run by hand, it finds the folder an earlier package or
-  the setup program used.
-- keeps one `UpgradeCode`, `{3DFFED43-88FE-4A31-9461-50BE03094316}`, forever.
+- installs per user, without elevation, to `%LOCALAPPDATA%\Programs\Spotifast-local-files`
+  or `INSTALLFOLDER`. Run by hand, it finds the folder an earlier package used.
+- keeps one `UpgradeCode`, `{18798A65-7745-4484-B446-42637580C15A}`, forever.
   An update replaces the earlier version in one transaction, so a failed
   update restores it.
-- takes over a setup program install in the same transaction. It replaces the
-  files, removes `unins000.*` and the `{FCED1EA0-EBF5-4C32-BA3B-A3AD724BACC3}_is1`
-  uninstall entry, and keeps the Start menu entry and the desktop shortcut
-  task. It never runs Inno's uninstaller, which would delete the package's files.
 - installs the `spotifast-installer.txt` marker the updater looks for.
 - replaces every file whatever its version or date (`REINSTALLMODE=amus`).
 - closes a running installed copy before an update, and removes nothing while
   it runs (#766). A portable copy elsewhere is never closed.
-- removes the updater's staging folders (`.spotifast-update-*`, its helper
+- removes the updater's staging folders (`.spotifast-local-files-update-*`, its helper
   and the previous version) from the installation folder on a real uninstall,
   so the folder goes too. Never in an update: there the old version is
   uninstalled while the helper in one of them runs the package
@@ -320,12 +314,13 @@ With the same files in `dist\msi-input-x86_64-pc-windows-msvc`,
 `native-packages build --version 1.2.3 --target windows-amd64 --defer-recipes`
 builds it as the release does.
 
-`python packaging\windows\test-msi.py [ISCC.exe]` installs, updates and removes
+`python packaging\windows\test-msi.py` installs, updates and removes
 throwaway copies of the package, with an identity of their own, so it never
 touches a real installation. It covers a running installed copy, a portable
 copy, a missing executable, links another program took over, the updater's
-staging folders in an uninstall and an update, and takeovers of a setup
-program install. CI runs it on x64 and arm64.
+staging folders in an uninstall and an update, and a second Spotifast
+installed beside it. It also builds the package as released and reads it,
+without installing it, to check its identity. CI runs it on x64 and arm64.
 `python packaging\windows\test-uninstall.py ISCC.exe` covers the setup
 program's uninstaller.
 

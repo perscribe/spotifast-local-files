@@ -1,13 +1,13 @@
 """Install, update and remove disposable copies of the Windows Installer package.
 
-Usage: python packaging/windows/test-msi.py [path/to/ISCC.exe]
+Usage: python packaging/windows/test-msi.py [-v]
 
 Runs on Windows with what build-msi.py needs (WiX 5 and the MSVC tools for
 this machine, which also build a harmless stand-in for spotifast.exe that
 never reaches Spotify). Every package it builds has an identity of its own:
 another upgrade code, link scheme, registry keys, folder and shortcut names,
-so nothing it does can touch a real Spotifast installation. Inno Setup's
-ISCC is needed only for the takeover tests, which are skipped without it.
+so nothing it does can touch a real Spotifast installation. The package with
+the real identity is only built and read, never installed.
 """
 
 from pathlib import Path
@@ -29,28 +29,40 @@ sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-ISCC = sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else shutil.which("iscc")
-if not ISCC and sys.platform == "win32":
-    default = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Inno Setup 6", "ISCC.exe")
-    ISCC = str(default) if default.is_file() else None
-
 spec = importlib.util.spec_from_file_location("build_msi", HERE / "build-msi.py")
 build_msi = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build_msi)
 
 IDENTITY = "SpotifastTest" + uuid.uuid4().hex[:8]
+DISPLAY_NAME = f"{IDENTITY} Display"
 SCHEME = IDENTITY.lower()
 UPGRADE_CODE = "{%s}" % str(uuid.uuid4()).upper()
-INNO_APP_ID = "{%s}" % str(uuid.uuid4()).upper()
-DEFINES = [
-    f"Identity={IDENTITY}",
-    f"LinkScheme={SCHEME}",
-    f"UpgradeCode={UPGRADE_CODE}",
-    "ProgramComponent={%s}" % str(uuid.uuid4()).upper(),
-    f"InnoAppId={INNO_APP_ID}",
-]
+
+
+def identity(name, display_name, upgrade_code):
+    """Every value that tells one package from another. They share the link
+    scheme, as every Spotify client does."""
+    return [
+        f"Identity={name}",
+        f"DisplayName={display_name}",
+        f"LinkScheme={SCHEME}",
+        f"UpgradeCode={upgrade_code}",
+        "ProgramComponent={%s}" % str(uuid.uuid4()).upper(),
+    ]
+
+
+DEFINES = identity(IDENTITY, DISPLAY_NAME, UPGRADE_CODE)
+# A second program from the same sources, as upstream's Spotifast is to the mod.
+OTHER = "SpotifastOther" + uuid.uuid4().hex[:8]
+OTHER_UPGRADE_CODE = "{%s}" % str(uuid.uuid4()).upper()
+# Upstream's identity, which the mod's package must never mention: its package's
+# UpgradeCode and program component, and its Inno Setup program's AppId.
+UPSTREAM = (
+    "3DFFED43-88FE-4A31-9461-50BE03094316",
+    "8EC6378E-B3EB-41F9-873B-01AE4466E5EE",
+    "FCED1EA0-EBF5-4C32-BA3B-A3AD724BACC3",
+)
 INSTALLER = rf"Software\{IDENTITY}\Installer"
-INNO_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{INNO_APP_ID}_is1"
 LINK_COMMAND = rf"Software\Classes\{SCHEME}\shell\open\command"
 OWN_LINK_COMMAND = rf"Software\Classes\{IDENTITY}.spotify\shell\open\command"
 FIRST, SECOND = "1.0.0", "1.0.1"
@@ -119,32 +131,6 @@ END
     return payload
 
 
-def build_inno_setup(root, binary):
-    """spotifast.iss as it ships, under the test identity."""
-    script = (HERE / "spotifast.iss").read_text(encoding="utf-8-sig")
-    for old, new in (
-        ('#define AppName "Spotifast"', f'#define AppName "{IDENTITY}"'),
-        ('#define AppIdentity "Spotifast"', f'#define AppIdentity "{IDENTITY}"'),
-        ("AppId={{FCED1EA0-EBF5-4C32-BA3B-A3AD724BACC3}", "AppId={" + INNO_APP_ID),
-        ("Spotifast.spotify", f"{IDENTITY}.spotify"),
-        ("Software\\Classes\\spotify", f"Software\\Classes\\{SCHEME}"),
-        ('ValueName: "spotify"', f'ValueName: "{SCHEME}"'),
-        ("[Setup]\n", f"[Setup]\nSourceDir={HERE}\n"),
-    ):
-        if old not in script:
-            raise AssertionError(f"spotifast.iss no longer contains {old!r}")
-        script = script.replace(old, new)
-    path = root / "inno.iss"
-    path.write_text(script, encoding="utf-8-sig")
-    arch = "aarch64" if architecture() == "arm64" else "x86_64"
-    subprocess.run(
-        [ISCC, "/Q", f"/DVersion={FIRST}", f"/DArch={arch}", f"/DBinary={binary}", f"/DOutputDir={root}", str(path)],
-        check=True, timeout=300,
-    )
-    (setup,) = root.glob("*-setup.exe")
-    return setup
-
-
 def read_log(path):
     data = path.read_bytes() if path.exists() else b""
     return data.decode("utf-16" if data.startswith(b"\xff\xfe") else "mbcs", errors="replace")
@@ -193,21 +179,128 @@ def delete_value(key, name):
         pass
 
 
-def installed_products():
-    """Product codes Windows Installer has for the test's upgrade code."""
+def installed_products(upgrade_code=UPGRADE_CODE):
+    """Product codes Windows Installer has for an upgrade code."""
     msi = ctypes.WinDLL("msi")
     products = []
     while True:
         product = ctypes.create_unicode_buffer(39)
-        if msi.MsiEnumRelatedProductsW(UPGRADE_CODE, 0, len(products), product) != 0:
+        if msi.MsiEnumRelatedProductsW(upgrade_code, 0, len(products), product) != 0:
             return products
         products.append(product.value)
+
+
+def package_table(package, name):
+    """The rows of one of a package's tables, each a list of strings. Reads
+    the file and installs nothing."""
+    from ctypes import wintypes
+
+    msi = ctypes.WinDLL("msi")
+    handle = wintypes.ULONG
+    msi.MsiOpenDatabaseW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(handle)]
+    msi.MsiDatabaseOpenViewW.argtypes = [handle, wintypes.LPCWSTR, ctypes.POINTER(handle)]
+    msi.MsiViewExecute.argtypes = [handle, handle]
+    msi.MsiViewFetch.argtypes = [handle, ctypes.POINTER(handle)]
+    msi.MsiRecordGetFieldCount.argtypes = [handle]
+    msi.MsiRecordGetStringW.argtypes = [
+        handle, wintypes.UINT, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    msi.MsiCloseHandle.argtypes = [handle]
+
+    def check(code):
+        if code:
+            raise OSError(f"Windows Installer error {code} reading {name} from {package}")
+
+    database, view = handle(), handle()
+    check(msi.MsiOpenDatabaseW(str(package), None, ctypes.byref(database)))  # None: read only
+    try:
+        check(msi.MsiDatabaseOpenViewW(database, f"SELECT * FROM `{name}`", ctypes.byref(view)))
+        check(msi.MsiViewExecute(view, 0))
+        rows = []
+        while True:
+            record = handle()
+            code = msi.MsiViewFetch(view, ctypes.byref(record))
+            if code == 259:  # ERROR_NO_MORE_ITEMS
+                return rows
+            check(code)
+            row = []
+            for field in range(1, msi.MsiRecordGetFieldCount(record) + 1):
+                text = ctypes.create_unicode_buffer(8192)
+                length = wintypes.DWORD(len(text))
+                # A binary column has no text.
+                failed = msi.MsiRecordGetStringW(record, field, text, ctypes.byref(length))
+                row.append("" if failed else text.value)
+            rows.append(row)
+            msi.MsiCloseHandle(record)
+    finally:
+        msi.MsiCloseHandle(view)
+        msi.MsiCloseHandle(database)
 
 
 def known_folder(csidl):
     path = ctypes.create_unicode_buffer(260)
     ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, path)
     return Path(path.value)
+
+
+@unittest.skipUnless(sys.platform == "win32", "requires Windows")
+class ReleaseIdentityTest(unittest.TestCase):
+    """The package as it is released. Only read: installing it would touch
+    the real installation."""
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix="spotifast-msi-test-")
+        cls.addClassCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        cls.package = root / "release.msi"
+        build_msi.build(build_payload(root / "payload", FIRST), cls.package, FIRST, architecture())
+
+    def table(self, name):
+        return package_table(self.package, name)
+
+    def test_it_is_the_mods_own_program(self):
+        properties = dict(self.table("Property"))
+        repository = build_msi.repository()
+        self.assertNotIn("crmne", repository)
+        self.assertEqual(properties["ProductName"], "Spotifast Local Files")
+        self.assertEqual(properties["Manufacturer"], "perscribe")
+        self.assertIn("© 2026 Carmine Paolino", properties["ARPCOMMENTS"])
+        self.assertEqual(properties["ARPURLINFOABOUT"], repository)
+        self.assertEqual(properties["ARPHELPLINK"], f"{repository}/issues")
+        self.assertEqual(properties["ARPURLUPDATEINFO"], f"{repository}/releases")
+        # Only earlier versions of the mod are replaced.
+        self.assertEqual({row[0] for row in self.table("Upgrade")}, {properties["UpgradeCode"]})
+        names = {row[2].split("|")[-1] for row in self.table("Shortcut")}
+        self.assertEqual(names, {"Spotifast Local Files"})
+        folders = {row[0]: row[2].split("|")[-1] for row in self.table("Directory")}
+        self.assertEqual(folders["INSTALLFOLDER"], "Spotifast-local-files")
+
+    def test_it_never_looks_at_an_upstream_install(self):
+        tables = [row[0] for row in self.table("_Tables")]
+        for table in tables:
+            for row in self.table(table):
+                for text in row:
+                    for code in UPSTREAM:
+                        self.assertNotIn(code, text.upper(), table)
+                    self.assertNotIn("unins000", text.lower(), table)
+                    self.assertNotIn("inno setup", text.lower(), table)
+        # What it writes, looks up and removes is under its own names, but for
+        # the link scheme and what Windows itself keeps.
+        own = (
+            "software\\spotifast-local-files\\",
+            "software\\classes\\spotifast-local-files.spotify",
+        )
+        shared = ("software\\classes\\spotify", "software\\registeredapplications")
+        written = [row[2].lower() for row in self.table("Registry")]
+        looked_up = [row[2].lower() for row in self.table("RegLocator") if row[1] == "1"]  # HKCU
+        self.assertTrue(written and looked_up)
+        for key in written + looked_up:
+            self.assertTrue(key.startswith(own) or key.startswith(shared), key)
+        registered = [row[3] for row in self.table("Registry") if row[2].lower() == shared[1]]
+        self.assertEqual(registered, ["Spotifast-local-files"])
+        # Nothing but the folder, once empty (no file name).
+        self.assertEqual([row[2] for row in self.table("RemoveFile")], [""])
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows")
@@ -224,9 +317,15 @@ class PackageTest(unittest.TestCase):
             cls.payloads[version] = build_payload(cls.root / f"payload-{version}", version)
             cls.packages[version] = cls.root / f"{IDENTITY}-{version}.msi"
             build_msi.build(cls.payloads[version], cls.packages[version], version, architecture(), DEFINES)
-        cls.inno = build_inno_setup(cls.root, cls.payloads[FIRST] / "spotifast.exe") if ISCC else None
-        cls.start_menu = Path(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu", "Programs", f"{IDENTITY}.lnk")
-        cls.desktop = known_folder(0x10) / f"{IDENTITY}.lnk"  # CSIDL_DESKTOPDIRECTORY
+        cls.other = cls.root / f"{OTHER}.msi"
+        build_msi.build(
+            cls.payloads[FIRST], cls.other, FIRST, architecture(),
+            identity(OTHER, f"{OTHER} Display", OTHER_UPGRADE_CODE),
+        )
+        programs = Path(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu", "Programs")
+        cls.start_menu = programs / f"{DISPLAY_NAME}.lnk"
+        cls.other_start_menu = programs / f"{OTHER} Display.lnk"
+        cls.desktop = known_folder(0x10) / f"{DISPLAY_NAME}.lnk"  # CSIDL_DESKTOPDIRECTORY
         cls.default_folder = Path(os.environ["LOCALAPPDATA"], "Programs", IDENTITY)
 
     def setUp(self):
@@ -241,20 +340,14 @@ class PackageTest(unittest.TestCase):
             if process.poll() is None:
                 process.terminate()
             process.wait(timeout=10)
-        for product in installed_products():
+        for product in installed_products() + installed_products(OTHER_UPGRADE_CODE):
             self.msiexec("/x", product)
-        uninstaller = self.folder / "unins000.exe"
-        if uninstaller.exists():
-            subprocess.run([str(uninstaller), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], timeout=120)
-            # Inno's uninstaller finishes after it returns; let it, before the
-            # next test makes shortcuts with the same names.
-            deadline = time.monotonic() + 30
-            while uninstaller.exists() and time.monotonic() < deadline:
-                time.sleep(0.1)
-        for key in (rf"Software\Classes\{SCHEME}", rf"Software\Classes\{IDENTITY}.spotify", rf"Software\{IDENTITY}", INNO_KEY):
-            delete_tree(key)
-        delete_value(r"Software\RegisteredApplications", IDENTITY)
-        for shortcut in (self.start_menu, self.desktop):
+        delete_tree(rf"Software\Classes\{SCHEME}")
+        for name in (IDENTITY, OTHER):
+            delete_tree(rf"Software\Classes\{name}.spotify")
+            delete_tree(rf"Software\{name}")
+            delete_value(r"Software\RegisteredApplications", name)
+        for shortcut in (self.start_menu, self.other_start_menu, self.desktop):
             shortcut.unlink(missing_ok=True)
 
     def msiexec(self, action, target, **properties):
@@ -323,13 +416,13 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(value(rf"Software\{IDENTITY}\Capabilities\URLAssociations", SCHEME), f"{IDENTITY}.spotify")
         self.assertEqual(value(r"Software\RegisteredApplications", IDENTITY), rf"Software\{IDENTITY}\Capabilities")
         self.assertTrue(self.start_menu.exists())
-        self.assertFalse(key_exists(INNO_KEY))
+        self.assertEqual(value(rf"Software\{IDENTITY}\Capabilities", "ApplicationName"), DISPLAY_NAME)
         self.assertFalse(self.default_folder.exists())
 
     def stage_update(self, name="0123456789abcdef"):
         """A staging folder as fastframe-update leaves one: its helper and
         the previous version, some of it nested and read-only."""
-        staging = self.folder / f".spotifast-update-{name}"
+        staging = self.folder / f".spotifast-local-files-update-{name}"
         (staging / "previous").mkdir(parents=True)
         (staging / "helper.exe").write_bytes(b"helper")
         (staging / "result.txt").write_text("Updated to 1.0.0")
@@ -383,15 +476,15 @@ class PackageTest(unittest.TestCase):
         mine = self.folder / "notes"
         mine.mkdir()
         (mine / "keep.txt").write_text("not Spotifast's")
-        (self.folder / ".spotifast-update-file").write_text("not a folder")
-        (self.folder / ".spotifast-updater").mkdir()
+        (self.folder / ".spotifast-local-files-update-file").write_text("not a folder")
+        (self.folder / ".spotifast-local-files-updater").mkdir()
         self.assertSucceeded(self.uninstall(FIRST))
         self.assertRemoved()
         self.assertFalse(cleared.exists())
         self.assertEqual({path.name for path in held.rglob("*")}, {"helper.exe"})
         self.assertEqual((mine / "keep.txt").read_text(), "not Spotifast's")
-        self.assertTrue((self.folder / ".spotifast-update-file").is_file())
-        self.assertTrue((self.folder / ".spotifast-updater").is_dir())
+        self.assertTrue((self.folder / ".spotifast-local-files-update-file").is_file())
+        self.assertTrue((self.folder / ".spotifast-local-files-updater").is_dir())
         handle.close()
 
     def test_update_keeps_what_the_updater_staged(self):
@@ -464,51 +557,52 @@ class PackageTest(unittest.TestCase):
         self.assertNotEqual(self.install_like_the_updater(FIRST), 0)
         self.assertInstalled(SECOND)
 
-    def install_with_inno(self, *tasks):
-        if not self.inno:
-            self.skipTest("requires ISCC")
-        arguments = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/DIR={self.folder}"]
-        if tasks:
-            arguments.append("/TASKS=" + ",".join(tasks))
-        subprocess.run([str(self.inno), *arguments], check=True, timeout=300)
-        self.assertTrue((self.folder / "unins000.exe").exists())
-        self.assertTrue(key_exists(INNO_KEY))
-        self.assertTrue(self.start_menu.exists())
-        self.assertEqual(self.desktop.exists(), "desktopicon" in tasks)
-        # What the updater leaves beside the app: kept by the takeover.
-        return self.stage_update()
+    def install_other(self):
+        """The other program in its own folder, and what there is of it."""
+        folder = self.folder.parent / "Other Spotifast"
+        self.assertSucceeded(self.msiexec("/i", self.other, INSTALLFOLDER=folder))
+        return folder
 
-    def test_updater_takes_over_an_inno_install(self):
-        staging = self.install_with_inno("desktopicon")
+    def assertOtherInstalled(self, folder):
+        self.assertEqual({path.name for path in folder.iterdir()}, FILES)
+        self.assertEqual(len(installed_products(OTHER_UPGRADE_CODE)), 1)
+        self.assertEqual(value(rf"Software\{OTHER}\Installer", "InstallFolder"), f"{folder}\\")
+        self.assertEqual(
+            value(rf"Software\Classes\{OTHER}.spotify\shell\open\command"), f'"{folder}\\spotifast.exe" "%1"',
+        )
+        self.assertEqual(value(r"Software\RegisteredApplications", OTHER), rf"Software\{OTHER}\Capabilities")
+        self.assertTrue(self.other_start_menu.exists())
+
+    def test_another_spotifast_installed_first_is_left_alone(self):
+        # Upstream's, then the mod, updated and removed beside it, with
+        # upstream's running: only the shared links change hands.
+        folder = self.install_other()
+        running = self.start(folder / "spotifast.exe")
+        self.assertSucceeded(self.install_like_the_updater(FIRST))
+        self.assertInstalled(FIRST)
+        self.assertOtherInstalled(folder)
         self.assertSucceeded(self.install_like_the_updater(SECOND))
         self.assertInstalled(SECOND)
-        self.assertFalse(any(self.folder.glob("unins000.*")))
-        self.assertTrue(self.desktop.exists())
-        self.assertTrue((staging / "result.txt").exists())
-        # The package now owns what Inno Setup put there.
+        self.assertOtherInstalled(folder)
         self.assertSucceeded(self.uninstall(SECOND))
         self.assertRemoved()
-        self.assertFolderGone()
+        self.assertOtherInstalled(folder)
+        self.assertIsNone(running.poll())
 
-    def test_package_run_by_hand_takes_over_an_inno_install_where_it_is(self):
-        self.install_with_inno()
-        self.assertSucceeded(self.install(SECOND))
-        self.assertInstalled(SECOND)
-        self.assertFalse(any(self.folder.glob("unins000.*")))
-        self.assertFalse(self.desktop.exists())
-
-    def test_takeover_removes_an_inno_desktop_shortcut_no_longer_wanted(self):
-        self.install_with_inno("desktopicon")
-        self.assertSucceeded(self.install(SECOND, DESKTOPSHORTCUT=0))
-        self.assertInstalled(SECOND)
-        self.assertFalse(self.desktop.exists())
-
-    def test_running_inno_copy_is_closed_before_the_takeover(self):
-        self.install_with_inno()
-        installed = self.start(self.folder / "spotifast.exe")
-        self.assertSucceeded(self.install_like_the_updater(SECOND))
-        installed.wait(timeout=10)
-        self.assertInstalled(SECOND)
+    def test_another_spotifast_installed_later_comes_and_goes(self):
+        self.assertSucceeded(self.install_like_the_updater(FIRST))
+        folder = self.install_other()
+        theirs = f'"{folder}\\spotifast.exe" "%1"'
+        self.assertEqual(value(LINK_COMMAND), theirs)
+        # Removing the mod leaves the links with the one that has them.
+        self.assertSucceeded(self.uninstall(FIRST))
+        self.assertEqual(value(LINK_COMMAND), theirs)
+        self.assertOtherInstalled(folder)
+        # And the other way round.
+        self.assertSucceeded(self.install_like_the_updater(FIRST))
+        self.assertSucceeded(self.msiexec("/x", self.other))
+        self.assertInstalled(FIRST)
+        self.assertFalse(folder.exists())
 
 
 if __name__ == "__main__":

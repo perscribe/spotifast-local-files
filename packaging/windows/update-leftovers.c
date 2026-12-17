@@ -4,9 +4,10 @@
  * RemoveUpdateLeftovers just before RemoveFiles, only when Spotifast itself
  * is being uninstalled).
  *
- * fastframe-update stages each update in a .spotifast-update-<suffix> folder
- * inside the installation folder: its helper, which runs the package, and a
- * copy of the previous version. It sweeps finished ones itself, but the last
+ * fastframe-update stages each update in a
+ * .spotifast-local-files-update-<suffix> folder inside the installation
+ * folder: its helper, which runs the package, and a copy of the previous
+ * version. It sweeps finished ones itself, but the last
  * one stays until the next update, and Windows Installer only removes the
  * files it installed. Without this, uninstalling would leave the folder
  * behind with those in it.
@@ -34,7 +35,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define PREFIX L".spotifast-update-"
+#define PREFIX L".spotifast-local-files-update-"
 
 static void *allocate(SIZE_T bytes)
 {

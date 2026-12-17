@@ -7,7 +7,8 @@ PAYLOAD is a folder holding spotifast.exe, README.md, LICENSE and
 spotifast-installer.txt; PACKAGE is the .msi to write; VERSION is the
 release (1.2.3, or 1.2.3-rc1); ARCH is amd64 or arm64. native-packages runs
 it this way for the windows-* targets in native-packages.yaml. NAME=VALUE
-pairs override the package's identity, which only test-msi.py does.
+pairs override the package's identity, which only test-msi.py does. The
+package's support and update addresses follow Cargo.toml's repository.
 
 Needs Windows, the WiX Toolset 5 command line
 (dotnet tool install --global wix --version 5.0.2) and the MSVC compiler for
@@ -24,6 +25,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 WIX = "5.0.2"
@@ -34,7 +36,7 @@ EXTENSIONS = (f"WixToolset.UI.wixext/{WIX}", f"WixToolset.Util.wixext/{WIX}")
 ARCHES = {"amd64": ("x64", 0x8664), "arm64": ("arm64", 0xAA64)}
 PAYLOAD = ("spotifast.exe", "README.md", "LICENSE", "spotifast-installer.txt")
 # Variables the build sets itself; the identity ones come from NAME=VALUE.
-BUILT = {"Version", "Payload", "CustomActions", "LicenseRtf", "Icon"}
+BUILT = {"Version", "Repository", "Payload", "CustomActions", "LicenseRtf", "Icon"}
 
 
 def numeric_version(version):
@@ -111,6 +113,12 @@ def license_rtf(text):
     )
 
 
+def repository():
+    """The address releases and issues are under, from Cargo.toml."""
+    manifest = tomllib.loads((HERE.parent.parent / "Cargo.toml").read_text(encoding="utf-8"))
+    return manifest["package"]["repository"]
+
+
 def run(command, cwd=None):
     """Runs a tool and shows its output; a failure ends the build with it."""
     try:
@@ -165,7 +173,8 @@ def build(payload, package, version, arch, defines=()):
         for extension in EXTENSIONS:
             run(["wix", "extension", "add", "-g", extension])
         variables.update(
-            Version=numeric, Payload=payload, CustomActions=actions, LicenseRtf=rtf, Icon=HERE / "spotifast.ico",
+            Version=numeric, Repository=repository(), Payload=payload, CustomActions=actions, LicenseRtf=rtf,
+            Icon=HERE / "spotifast.ico",
         )
         command = ["wix", "build", HERE / "spotifast.wxs", "-arch", wix_arch]
         for extension in EXTENSIONS:
