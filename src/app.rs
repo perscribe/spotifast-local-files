@@ -8366,6 +8366,18 @@ impl App {
         });
     }
 
+    /// Whether no player holds the rows on show, so a chosen one starts them
+    /// as a list. Our Soloist can jump to a row once it was given a play, or
+    /// songs to queue, even if it has yet to report anything.
+    pub(crate) fn plays_rows_alone(&self) -> bool {
+        let given = self.targets_own_soloist()
+            && (!self.manual_queue.is_empty()
+                || self.queue_start_pending.as_ref().is_some_and(|start| {
+                    start.at.elapsed() < QUEUE_START_HOLD && start.target == self.target()
+                }));
+        self.resume_only() && !given
+    }
+
     /// A chosen row of Next up plays at once, and the rows above it go
     /// with it: skips consume the queue, so the playing context and the
     /// songs queued after the chosen one stay intact. Loading the queue's
@@ -8373,7 +8385,7 @@ impl App {
     /// context away, and left Spotify's copy of the queue to reappear.
     fn play_queue_item(&mut self, index: usize, uri: String) {
         self.resume_load = None;
-        if self.resume_only() {
+        if self.plays_rows_alone() {
             let clicked = self
                 .queue
                 .get()
@@ -25622,6 +25634,39 @@ mod tests {
             }
         }
         assert_eq!(sent, [x, "Next", y, "Next"]);
+        app.backend.shutdown();
+    }
+
+    /// The first play since the app opened was still on its way when a queued
+    /// row was clicked: the rows played as a list of their own and stayed in
+    /// line as well.
+    #[test]
+    fn a_queued_row_clicked_during_the_first_play_is_jumped_to() {
+        let (ctx, mut app) = mixed_session_reopened("first-play-click");
+        app.mixed_resume = false;
+        app.resume_queue.clear();
+        app.remote = None;
+        let (a, x, y) = ("spotify:track:a", "spotify:track:x", "spotify:track:y");
+        app.start_play(
+            PlayRequest::context("spotify:album:other".to_string()).starting_at_uri(a),
+            false,
+        );
+        app.queue = loaded_queue(a, &[x, y]);
+        app.manual_queue = vec![x.into(), y.into()];
+        app.backend.take_sent_requests();
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Queue,
+                uri: x.into(),
+                index: 0,
+            },
+            &ctx,
+        );
+        assert_eq!(app.manual_queue, [y]);
+        assert!(matches!(
+            app.backend.take_sent_requests()[..],
+            [ApiRequest::QueueJump { index: 0, .. }]
+        ));
         app.backend.shutdown();
     }
 
