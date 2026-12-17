@@ -7,6 +7,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 
 - Closing in full screen lyrics no longer leaves the next start stuck in full screen (Spotifast #1536).
 - A sorted or filtered playlist playing on Soloist keeps its playing song marked (Spotifast #1517).
+- Starting again soon after quitting while Soloist played uses Soloist rather than the built-in player (Spotifast #1572).
 
 ## 1.0.0
 
