@@ -32775,7 +32775,7 @@ mod tests {
         // Where the app follows the system's word on reaching the internet.
         app.follows_reachability = true;
         app.update = Some(crate::updates::Release {
-            version: "0.999.0".into(),
+            version: concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".999.0").into(),
             url: "https://example.invalid/release".into(),
             published_at: None,
         });
@@ -32844,7 +32844,7 @@ mod tests {
             ("past it", next.clone(), true, Some(left.clone()), true),
         ];
         for (why, version, automatic, newest_run, downloads) in cases {
-            // The local-files mod never downloads an upstream release by
+            // The local-files mod never downloads a release by
             // itself (crate::updates::INSTALLS_ON_ITS_OWN).
             let downloads = downloads && crate::updates::INSTALLS_ON_ITS_OWN;
             let mut app = headless_app();
@@ -32893,7 +32893,7 @@ mod tests {
         app.settings.update_automatically = true;
         app.settings.check_for_updates = false;
         app.update = Some(crate::updates::Release {
-            version: "0.999.0".into(),
+            version: concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".999.0").into(),
             url: "https://example.invalid/release".into(),
             published_at: None,
         });
