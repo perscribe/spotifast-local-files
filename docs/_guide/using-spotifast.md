@@ -341,6 +341,7 @@ Winamp skins do not yet have equivalent accessibility coverage.
 | `Ctrl+↑` / `Ctrl+↓` | Volume |
 | `M` | Mute |
 | `B` | Like or unlike the playing song |
+| `J` | Go to the playing song in the playlist or album it plays from |
 | `S` / `R` | Shuffle / cycle repeat |
 | `Q` | Queue panel, or the queue column in full screen |
 | `F` | Enter or leave full screen lyrics |

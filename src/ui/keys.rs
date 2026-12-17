@@ -200,6 +200,15 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     {
         actions.push(Action::ToggleSaved(now.uri));
     }
+    // To the playing song in the playlist, album or radio it plays from.
+    if !editing_text
+        && app.dialog.is_none()
+        && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::J))
+        && app.now_playing().is_some()
+        && let Some(page) = app.playing_from().and_then(|from| from.page)
+    {
+        actions.push(Action::OpenAtPlayingSong(page));
+    }
     // Resolve the "open current artist/album" placeholders.
     for action in actions {
         match action {
@@ -328,6 +337,10 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
         (
             keys(platform_shortcut("B  /  Alt+Shift+B", "B")),
             gettext(locale, "Like or unlike the playing song"),
+        ),
+        (
+            keys("J"),
+            gettext(locale, "Go to the playing song in its playlist"),
         ),
         (
             keys(platform_shortcut("S  /  Ctrl+S", "S")),
@@ -795,6 +808,73 @@ mod tests {
         ));
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// J opens the playlist the song plays from, at the song, and stays a
+    /// letter while something is typed or a dialog is open.
+    #[test]
+    fn j_goes_to_the_playing_song_in_its_playlist() {
+        let root =
+            std::env::temp_dir().join(format!("spotifast-j-shortcut-test-{}", std::process::id()));
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        crate::demo::populate(&mut app);
+        let page = app
+            .playing_from()
+            .and_then(|from| from.page)
+            .expect("the demo song plays from somewhere");
+
+        let ctx = egui::Context::default();
+        let field = egui::Id::unique("j-test-field");
+        let mut text = String::new();
+        let mut press = |app: &mut App| {
+            app.actions.clear();
+            let events = vec![
+                egui::Event::Key {
+                    key: Key::J,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::Text("j".into()),
+            ];
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                handle(app, ui.ctx());
+                ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            });
+            output.textures_delta.clear();
+            format!("{:?}", app.actions)
+        };
+        let opens = format!("{:?}", [Action::OpenAtPlayingSong(page)]);
+        assert_eq!(press(&mut app), opens);
+        app.dialog = Some(Dialog::Shortcuts);
+        assert_eq!(press(&mut app), "[]", "a dialog is open");
+        app.dialog = None;
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        press(&mut app);
+        assert_eq!(press(&mut app), "[]", "the field takes the letter");
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(text.ends_with('j'));
     }
 
     /// egui ignores an extra Shift when it matches a shortcut, so the

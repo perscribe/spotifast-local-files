@@ -12,6 +12,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 - Local songs can be removed from a playlist, alone, with Spotify songs or through **Save in** (Spotifast #1535).
 - Files added while a local song plays can be played after **Refresh**, without restarting playback.
 - Hovering a grey local song says why it cannot play.
+- **J** goes to the playing song in its playlist.
 
 ## 1.0.0
 
