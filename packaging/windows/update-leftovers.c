@@ -12,8 +12,13 @@
  * files it installed. Without this, uninstalling would leave the folder
  * behind with those in it.
  *
+ * Versions of the mod before 1.0.0 staged theirs under upstream's name,
+ * .spotifast-update-<suffix>. Those go only from a folder with the mod's own
+ * name, where nothing but the mod can have left them. In any other folder
+ * they may be an upstream copy's, so they stay, and the log says so.
+ *
  * Only folders directly inside the installation folder whose names start
- * with that prefix go; anything else there is left alone. A link (junction
+ * with those prefixes go; anything else there is left alone. A link (junction
  * or symbolic link) is removed itself, never followed. Whatever cannot be
  * removed, such as a file another program holds, stays, and the uninstall
  * goes on: these are leftovers, never worth failing it for.
@@ -36,6 +41,9 @@
 #include <wchar.h>
 
 #define PREFIX L".spotifast-local-files-update-"
+#define UPSTREAM_PREFIX L".spotifast-update-"
+/* The default installation folder's name (spotifast.wxs), only the mod's. */
+#define OWN_FOLDER L"Spotifast-local-files"
 
 static void *allocate(SIZE_T bytes)
 {
@@ -140,6 +148,60 @@ static void remove_tree(MSIHANDLE install, const wchar_t *path, DWORD attributes
     }
 }
 
+/* Whether `folder`, a full path, ends with OWN_FOLDER. */
+static BOOL own_folder(const wchar_t *folder)
+{
+    size_t length = wcslen(folder);
+    size_t name = wcslen(OWN_FOLDER);
+    while (length > 0 && folder[length - 1] == L'\\') {
+        length -= 1;
+    }
+    return length > name && folder[length - name - 1] == L'\\'
+        && CompareStringOrdinal(folder + length - name, (int)name, OWN_FOLDER, (int)name, TRUE) == CSTR_EQUAL;
+}
+
+/* Removes the staging folders in `folder` whose names start with `prefix`,
+   or only names them in the log. */
+static void remove_staged(MSIHANDLE install, const wchar_t *folder, const wchar_t *prefix, BOOL ours)
+{
+    wchar_t *names = join(folder, prefix);
+    wchar_t *pattern = names ? allocate((wcslen(names) + 2) * sizeof *pattern) : NULL;
+    if (pattern) {
+        wcscpy_s(pattern, wcslen(names) + 2, names);
+        wcscat_s(pattern, wcslen(names) + 2, L"*");
+    }
+    release(names);
+    WIN32_FIND_DATAW entry = {0};
+    HANDLE find = pattern ? FindFirstFileExW(pattern, FindExInfoBasic, &entry,
+                                             FindExSearchNameMatch, NULL, 0)
+                          : INVALID_HANDLE_VALUE;
+    if (find != INVALID_HANDLE_VALUE) {
+        size_t length = wcslen(prefix);
+        do {
+            /* The long name, as the updater wrote it: a short name can match
+               a pattern its long name does not. */
+            if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                || wcslen(entry.cFileName) <= length
+                || CompareStringOrdinal(entry.cFileName, (int)length, prefix, (int)length, TRUE)
+                       != CSTR_EQUAL) {
+                continue;
+            }
+            wchar_t *path = join(folder, entry.cFileName);
+            if (path) {
+                note(install, ours ? L"removing" : L"left, it may be another Spotifast's:", path);
+                if (ours) {
+                    remove_tree(install, path, entry.dwFileAttributes, 0);
+                }
+                release(path);
+            }
+        } while (FindNextFileW(find, &entry));
+        FindClose(find);
+    } else {
+        note(install, L"nothing to remove for", pattern);
+    }
+    release(pattern);
+}
+
 __declspec(dllexport) UINT __stdcall RemoveUpdateLeftovers(MSIHANDLE install)
 {
     /* Deferred: the installation folder comes as CustomActionData. */
@@ -164,34 +226,8 @@ __declspec(dllexport) UINT __stdcall RemoveUpdateLeftovers(MSIHANDLE install)
         release(folder);
         return ERROR_SUCCESS;
     }
-    wchar_t *pattern = join(folder, PREFIX L"*");
-    WIN32_FIND_DATAW entry = {0};
-    HANDLE find = pattern ? FindFirstFileExW(pattern, FindExInfoBasic, &entry,
-                                             FindExSearchNameMatch, NULL, 0)
-                          : INVALID_HANDLE_VALUE;
-    if (find != INVALID_HANDLE_VALUE) {
-        size_t prefix = wcslen(PREFIX);
-        do {
-            /* The long name, as the updater wrote it: a short name can match
-               a pattern its long name does not. */
-            if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-                || wcslen(entry.cFileName) <= prefix
-                || CompareStringOrdinal(entry.cFileName, (int)prefix, PREFIX, (int)prefix, TRUE)
-                       != CSTR_EQUAL) {
-                continue;
-            }
-            wchar_t *path = join(folder, entry.cFileName);
-            if (path) {
-                note(install, L"removing", path);
-                remove_tree(install, path, entry.dwFileAttributes, 0);
-                release(path);
-            }
-        } while (FindNextFileW(find, &entry));
-        FindClose(find);
-    } else {
-        note(install, L"nothing to remove in", folder);
-    }
-    release(pattern);
+    remove_staged(install, folder, PREFIX, TRUE);
+    remove_staged(install, folder, UPSTREAM_PREFIX, own_folder(folder));
     release(folder);
     return ERROR_SUCCESS;
 }

@@ -288,6 +288,11 @@ INSTALLFOLDER="<the app's folder>"` and accepts exit codes 0 and 3010. The packa
 
 - installs per user, without elevation, to `%LOCALAPPDATA%\Programs\Spotifast-local-files`
   or `INSTALLFOLDER`. Run by hand, it finds the folder an earlier package used.
+  It refuses the folder an upstream package recorded, because the two would
+  replace and remove each other's files.
+- claims `spotify:` links only when no other program has them, and on an
+  uninstall removes them only while they still open this copy. It is always
+  listed in Windows' default apps, where a person can choose it.
 - keeps one `UpgradeCode`, `{18798A65-7745-4484-B446-42637580C15A}`, forever.
   An update replaces the earlier version in one transaction, so a failed
   update restores it.
@@ -300,6 +305,10 @@ INSTALLFOLDER="<the app's folder>"` and accepts exit codes 0 and 3010. The packa
   so the folder goes too. Never in an update: there the old version is
   uninstalled while the helper in one of them runs the package
   (`update-leftovers.c`, conditioned on `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE`).
+  Versions before 1.0.0 staged under upstream's name, `.spotifast-update-*`.
+  Those go too when the folder is named `Spotifast-local-files`, which only
+  the mod uses. Elsewhere they may be an upstream copy's, so they stay, with a
+  line in the installer's log.
 
 To build it on Windows, install WiX with
 `dotnet tool install --global wix --version 5.0.2` and open a Visual Studio
@@ -317,10 +326,12 @@ builds it as the release does.
 `python packaging\windows\test-msi.py` installs, updates and removes
 throwaway copies of the package, with an identity of their own, so it never
 touches a real installation. It covers a running installed copy, a portable
-copy, a missing executable, links another program took over, the updater's
+copy, a missing executable, links another program has, the updater's
 staging folders in an uninstall and an update, and a second Spotifast
 installed beside it. It also builds the package as released and reads it,
 without installing it, to check its identity. CI runs it on x64 and arm64.
+Run it from an ordinary terminal: in a shell inside a packaged (MSIX) app the
+registry writes it makes stay private to that app, and link tests fail.
 `python packaging\windows\test-uninstall.py ISCC.exe` covers the setup
 program's uninstaller.
 

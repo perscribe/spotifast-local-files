@@ -39,22 +39,24 @@ SCHEME = IDENTITY.lower()
 UPGRADE_CODE = "{%s}" % str(uuid.uuid4()).upper()
 
 
-def identity(name, display_name, upgrade_code):
+def identity(name, display_name, upgrade_code, upstream):
     """Every value that tells one package from another. They share the link
-    scheme, as every Spotify client does."""
+    scheme, as every Spotify client does. UPSTREAM is the one whose folder
+    the package keeps out of."""
     return [
         f"Identity={name}",
         f"DisplayName={display_name}",
         f"LinkScheme={SCHEME}",
+        f"UpstreamIdentity={upstream}",
         f"UpgradeCode={upgrade_code}",
         "ProgramComponent={%s}" % str(uuid.uuid4()).upper(),
     ]
 
 
-DEFINES = identity(IDENTITY, DISPLAY_NAME, UPGRADE_CODE)
 # A second program from the same sources, as upstream's Spotifast is to the mod.
 OTHER = "SpotifastOther" + uuid.uuid4().hex[:8]
 OTHER_UPGRADE_CODE = "{%s}" % str(uuid.uuid4()).upper()
+DEFINES = identity(IDENTITY, DISPLAY_NAME, UPGRADE_CODE, OTHER)
 # Upstream's identity, which the mod's package must never mention: its package's
 # UpgradeCode and program component, and its Inno Setup program's AppId.
 UPSTREAM = (
@@ -64,6 +66,7 @@ UPSTREAM = (
 )
 INSTALLER = rf"Software\{IDENTITY}\Installer"
 LINK_COMMAND = rf"Software\Classes\{SCHEME}\shell\open\command"
+LINK_CHOICE = rf"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{SCHEME}"
 OWN_LINK_COMMAND = rf"Software\Classes\{IDENTITY}.spotify\shell\open\command"
 FIRST, SECOND = "1.0.0", "1.0.1"
 FILES = {"spotifast.exe", "README.md", "LICENSE", "spotifast-installer.txt"}
@@ -286,7 +289,8 @@ class ReleaseIdentityTest(unittest.TestCase):
                     self.assertNotIn("unins000", text.lower(), table)
                     self.assertNotIn("inno setup", text.lower(), table)
         # What it writes, looks up and removes is under its own names, but for
-        # the link scheme and what Windows itself keeps.
+        # the link scheme and what Windows itself keeps. Of upstream's it only
+        # reads the folder, to keep out of it.
         own = (
             "software\\spotifast-local-files\\",
             "software\\classes\\spotifast-local-files.spotify",
@@ -295,6 +299,10 @@ class ReleaseIdentityTest(unittest.TestCase):
         written = [row[2].lower() for row in self.table("Registry")]
         looked_up = [row[2].lower() for row in self.table("RegLocator") if row[1] == "1"]  # HKCU
         self.assertTrue(written and looked_up)
+        looked_up.remove("software\\spotifast\\installer")
+        looked_up.remove(
+            "software\\microsoft\\windows\\shell\\associations\\urlassociations\\spotify\\userchoice"
+        )
         for key in written + looked_up:
             self.assertTrue(key.startswith(own) or key.startswith(shared), key)
         registered = [row[3] for row in self.table("Registry") if row[2].lower() == shared[1]]
@@ -320,7 +328,7 @@ class PackageTest(unittest.TestCase):
         cls.other = cls.root / f"{OTHER}.msi"
         build_msi.build(
             cls.payloads[FIRST], cls.other, FIRST, architecture(),
-            identity(OTHER, f"{OTHER} Display", OTHER_UPGRADE_CODE),
+            identity(OTHER, f"{OTHER} Display", OTHER_UPGRADE_CODE, f"{OTHER}None"),
         )
         programs = Path(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu", "Programs")
         cls.start_menu = programs / f"{DISPLAY_NAME}.lnk"
@@ -343,6 +351,7 @@ class PackageTest(unittest.TestCase):
         for product in installed_products() + installed_products(OTHER_UPGRADE_CODE):
             self.msiexec("/x", product)
         delete_tree(rf"Software\Classes\{SCHEME}")
+        delete_tree(LINK_CHOICE)
         for name in (IDENTITY, OTHER):
             delete_tree(rf"Software\Classes\{name}.spotify")
             delete_tree(rf"Software\{name}")
@@ -401,7 +410,9 @@ class PackageTest(unittest.TestCase):
     def contents(self):
         return {path.name: path.read_bytes() for path in self.folder.iterdir() if path.is_file()}
 
-    def assertInstalled(self, version):
+    def assertInstalled(self, version, links=None):
+        """VERSION is installed, with the links unless LINKS is the command
+        of another program that has them."""
         self.assertEqual({path.name for path in self.folder.iterdir() if path.is_file()}, FILES)
         self.assertEqual(
             (self.folder / "spotifast.exe").read_bytes(),
@@ -411,7 +422,7 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(len(installed_products()), 1)
         self.assertEqual(value(INSTALLER, "InstallFolder"), f"{self.folder}\\")
         command = f'"{self.folder}\\spotifast.exe" "%1"'
-        self.assertEqual(value(LINK_COMMAND), command)
+        self.assertEqual(value(LINK_COMMAND), links or command)
         self.assertEqual(value(OWN_LINK_COMMAND), command)
         self.assertEqual(value(rf"Software\{IDENTITY}\Capabilities\URLAssociations", SCHEME), f"{IDENTITY}.spotify")
         self.assertEqual(value(r"Software\RegisteredApplications", IDENTITY), rf"Software\{IDENTITY}\Capabilities")
@@ -419,10 +430,10 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(value(rf"Software\{IDENTITY}\Capabilities", "ApplicationName"), DISPLAY_NAME)
         self.assertFalse(self.default_folder.exists())
 
-    def stage_update(self, name="0123456789abcdef"):
+    def stage_update(self, name="0123456789abcdef", prefix=".spotifast-local-files-update-"):
         """A staging folder as fastframe-update leaves one: its helper and
         the previous version, some of it nested and read-only."""
-        staging = self.folder / f".spotifast-local-files-update-{name}"
+        staging = self.folder / f"{prefix}{name}"
         (staging / "previous").mkdir(parents=True)
         (staging / "helper.exe").write_bytes(b"helper")
         (staging / "result.txt").write_text("Updated to 1.0.0")
@@ -443,10 +454,12 @@ class PackageTest(unittest.TestCase):
             left = sorted(str(path.relative_to(self.folder)) for path in self.folder.rglob("*"))
             self.fail(f"{self.folder} still holds {left}\n" + read_log(self.logs[-1])[-20000:])
 
-    def assertRemoved(self):
+    def assertRemoved(self, links=None):
         self.assertFalse(self.folder.exists() and any(p.name in FILES for p in self.folder.iterdir()))
         self.assertEqual(installed_products(), [])
-        for key in (LINK_COMMAND, rf"Software\Classes\{IDENTITY}.spotify", rf"Software\{IDENTITY}"):
+        self.assertEqual(value(LINK_COMMAND), links)
+        self.assertEqual(key_exists(rf"Software\Classes\{SCHEME}"), links is not None)
+        for key in (rf"Software\Classes\{IDENTITY}.spotify", rf"Software\{IDENTITY}"):
             self.assertFalse(key_exists(key), key)
         self.assertIsNone(value(r"Software\RegisteredApplications", IDENTITY))
         self.assertFalse(self.start_menu.exists())
@@ -487,6 +500,28 @@ class PackageTest(unittest.TestCase):
         self.assertTrue((self.folder / ".spotifast-local-files-updater").is_dir())
         handle.close()
 
+    def test_uninstall_removes_what_the_mod_staged_under_upstreams_name(self):
+        # Before 1.0.0 the mod used upstream's name. Only the mod's own folder
+        # name tells that it was the mod.
+        self.folder = self.folder.parent / "Spotifast-local-files"
+        self.assertSucceeded(self.install_like_the_updater(FIRST))
+        self.stage_update()
+        self.stage_update(prefix=".spotifast-update-")
+        self.assertSucceeded(self.uninstall(FIRST))
+        self.assertRemoved()
+        self.assertFolderGone()
+
+    def test_uninstall_leaves_what_another_spotifast_may_have_staged(self):
+        self.assertSucceeded(self.install_like_the_updater(FIRST))
+        mine = self.stage_update()
+        theirs = self.stage_update(prefix=".spotifast-update-")
+        self.assertSucceeded(self.uninstall(FIRST))
+        self.assertRemoved()
+        self.assertFalse(mine.exists())
+        self.assertTrue((theirs / "previous" / "spotifast.exe").exists())
+        self.assertIn(f"may be another Spotifast's: {theirs}", read_log(self.logs[-1]))
+        os.chmod(theirs / "previous" / "spotifast.exe", 0o644)  # So the cleanup can.
+
     def test_update_keeps_what_the_updater_staged(self):
         # The old version is uninstalled inside the update, while the
         # updater's helper runs it from its staging folder.
@@ -512,6 +547,55 @@ class PackageTest(unittest.TestCase):
         self.assertSucceeded(self.uninstall(FIRST))
         self.assertEqual(value(LINK_COMMAND), other)
         self.assertFalse(key_exists(rf"Software\Classes\{IDENTITY}.spotify"))
+
+    def test_links_another_program_has_stay_with_it(self):
+        # The official client, installed before.
+        official = r'"C:\Other\Spotify.exe" --protocol-uri="%1"'
+        set_value(LINK_COMMAND, "", official)
+        self.assertSucceeded(self.install_like_the_updater(FIRST))
+        self.assertInstalled(FIRST, links=official)
+        self.assertSucceeded(self.install_like_the_updater(SECOND))
+        self.assertInstalled(SECOND, links=official)
+        self.assertSucceeded(self.uninstall(SECOND))
+        self.assertRemoved(links=official)
+
+    def test_an_update_does_not_take_back_links_another_program_took_over(self):
+        self.assertSucceeded(self.install_like_the_updater(FIRST))
+        self.assertInstalled(FIRST)
+        official = r'"C:\Other\Spotify.exe" --protocol-uri="%1"'
+        set_value(LINK_COMMAND, "", official)
+        self.assertSucceeded(self.install_like_the_updater(SECOND))
+        self.assertInstalled(SECOND, links=official)
+        self.assertSucceeded(self.uninstall(SECOND))
+        self.assertRemoved(links=official)
+        # Once that program is gone nobody has them, for an update as well.
+        delete_tree(rf"Software\Classes\{SCHEME}")
+        self.assertSucceeded(self.install_like_the_updater(FIRST))
+        self.assertInstalled(FIRST)
+        delete_tree(rf"Software\Classes\{SCHEME}")
+        self.assertSucceeded(self.install_like_the_updater(SECOND))
+        self.assertInstalled(SECOND)
+
+    def test_links_chosen_in_windows_settings_are_not_claimed(self):
+        # All that shows for an app from the Store.
+        set_value(rf"{LINK_CHOICE}\UserChoice", "ProgId", "AppXother")
+        self.assertSucceeded(self.install_like_the_updater(FIRST))
+        self.assertIsNone(value(LINK_COMMAND))
+        self.assertEqual(value(r"Software\RegisteredApplications", IDENTITY), rf"Software\{IDENTITY}\Capabilities")
+
+    def test_it_refuses_the_folder_of_the_original(self):
+        folder = self.install_other()
+        before = {path.name: path.read_bytes() for path in folder.iterdir()}
+        self.folder = folder
+        self.assertNotEqual(self.install_like_the_updater(FIRST), 0)
+        self.assertIn(f"The original Spotifast is installed in {folder}", read_log(self.logs[-1]))
+        self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir()}, before)
+        self.assertEqual(installed_products(), [])
+        self.assertOtherInstalled(folder)
+        # Spelled another way it is the same folder.
+        self.folder = Path(str(folder).upper())
+        self.assertNotEqual(self.install_like_the_updater(FIRST), 0)
+        self.assertEqual(installed_products(), [])
 
     def test_running_copy_stops_a_silent_uninstall_before_anything_goes(self):
         self.assertSucceeded(self.install_like_the_updater(FIRST))
@@ -575,34 +659,40 @@ class PackageTest(unittest.TestCase):
 
     def test_another_spotifast_installed_first_is_left_alone(self):
         # Upstream's, then the mod, updated and removed beside it, with
-        # upstream's running: only the shared links change hands.
+        # upstream's running. The links stay upstream's throughout.
         folder = self.install_other()
+        theirs = f'"{folder}\\spotifast.exe" "%1"'
         running = self.start(folder / "spotifast.exe")
         self.assertSucceeded(self.install_like_the_updater(FIRST))
-        self.assertInstalled(FIRST)
+        self.assertInstalled(FIRST, links=theirs)
         self.assertOtherInstalled(folder)
         self.assertSucceeded(self.install_like_the_updater(SECOND))
-        self.assertInstalled(SECOND)
+        self.assertInstalled(SECOND, links=theirs)
         self.assertOtherInstalled(folder)
         self.assertSucceeded(self.uninstall(SECOND))
-        self.assertRemoved()
+        self.assertRemoved(links=theirs)
         self.assertOtherInstalled(folder)
         self.assertIsNone(running.poll())
 
     def test_another_spotifast_installed_later_comes_and_goes(self):
         self.assertSucceeded(self.install_like_the_updater(FIRST))
         folder = self.install_other()
+        self.assertInstalled(FIRST)
+        # The original's own package takes the links whoever has them.
         theirs = f'"{folder}\\spotifast.exe" "%1"'
-        self.assertEqual(value(LINK_COMMAND), theirs)
+        set_value(LINK_COMMAND, "", theirs)
         # Removing the mod leaves the links with the one that has them.
         self.assertSucceeded(self.uninstall(FIRST))
-        self.assertEqual(value(LINK_COMMAND), theirs)
+        self.assertRemoved(links=theirs)
         self.assertOtherInstalled(folder)
         # And the other way round.
         self.assertSucceeded(self.install_like_the_updater(FIRST))
+        self.assertInstalled(FIRST, links=theirs)
         self.assertSucceeded(self.msiexec("/x", self.other))
-        self.assertInstalled(FIRST)
+        self.assertIsNone(value(LINK_COMMAND))
         self.assertFalse(folder.exists())
+        self.assertSucceeded(self.install_like_the_updater(SECOND))
+        self.assertInstalled(SECOND)
 
 
 if __name__ == "__main__":

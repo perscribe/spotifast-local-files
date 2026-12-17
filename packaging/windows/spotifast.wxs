@@ -11,7 +11,8 @@
 
   It needs no administrator rights: Spotifast goes to the user's own
   Programs folder (%LOCALAPPDATA%\Programs\Spotifast-local-files) with a
-  Start menu shortcut, an optional desktop shortcut and the spotify: links.
+  Start menu shortcut, an optional desktop shortcut and, when no other
+  program has them, the spotify: links.
   A running copy is closed before
   an update replaces it, and uninstalling never leaves part of Spotifast
   behind while it runs (running-copy.c). Uninstalling also removes what the
@@ -34,12 +35,15 @@
 
     UpgradeCode and ProgramComponent never change: they are how Windows tells
     an update from a new program. They are the mod's own, not upstream's.
-    build-msi.py sets Repository from Cargo.toml.
+    build-msi.py sets Repository from Cargo.toml. UpstreamIdentity is the
+    original's: the package only reads the folder that one recorded, so as
+    never to install over it.
   -->
   <?ifndef Identity ?>
     <?define Identity = "Spotifast-local-files" ?>
     <?define DisplayName = "Spotifast Local Files" ?>
     <?define LinkScheme = "spotify" ?>
+    <?define UpstreamIdentity = "Spotifast" ?>
     <?define UpgradeCode = "{18798A65-7745-4484-B446-42637580C15A}" ?>
     <?define ProgramComponent = "{107F057C-BF9E-4576-AAD6-CEA138656E90}" ?>
   <?endif?>
@@ -113,6 +117,18 @@
       After="AppSearch" Sequence="first" Condition="NOT INSTALLFOLDER AND PREVIOUSFOLDER" />
 
     <!--
+      Never into the folder of an upstream install: the two would replace and
+      remove each other's files. A folder that no longer exists is not found,
+      and both paths end with a backslash after costing.
+    -->
+    <Property Id="UPSTREAMFOLDER">
+      <RegistrySearch Id="UpstreamFolder" Root="HKCU" Key="Software\$(UpstreamIdentity)\Installer"
+        Name="InstallFolder" Type="directory" />
+    </Property>
+    <CustomAction Id="RefuseUpstreamFolder"
+      Error="The original Spotifast is installed in [INSTALLFOLDER]. Choose another folder for [ProductName], or uninstall the original first." />
+
+    <!--
       The desktop shortcut is optional and off by default. An update keeps
       the choice made before. DESKTOPSHORTCUT=1 or =0 on the command line
       decides instead.
@@ -128,7 +144,9 @@
 
     <!--
       The spotify: link command as it is now, and as this installation wrote
-      it, read before anything is removed.
+      it, read before anything is removed. Then who else may have the links:
+      a program installed for every user, or the choice made in Windows'
+      default apps, which is all that shows for the Store's Spotify.
     -->
     <Property Id="LINKCOMMAND">
       <RegistrySearch Id="LinkCommand" Root="HKCU" Key="Software\Classes\$(LinkScheme)\shell\open\command"
@@ -137,6 +155,15 @@
     <Property Id="OWNLINKCOMMAND">
       <RegistrySearch Id="OwnLinkCommand" Root="HKCU"
         Key="Software\Classes\$(Identity).spotify\shell\open\command" Type="raw" />
+    </Property>
+    <Property Id="MACHINELINKCOMMAND">
+      <RegistrySearch Id="MachineLinkCommand" Root="HKLM"
+        Key="Software\Classes\$(LinkScheme)\shell\open\command" Type="raw" />
+    </Property>
+    <Property Id="LINKCHOICE">
+      <RegistrySearch Id="LinkChoice" Root="HKCU"
+        Key="Software\Microsoft\Windows\Shell\Associations\UrlAssociations\$(LinkScheme)\UserChoice"
+        Name="ProgId" Type="raw" />
     </Property>
 
     <ComponentGroup Id="Program" Directory="INSTALLFOLDER">
@@ -185,14 +212,15 @@
       </Component>
 
       <!--
-        Spotify links (spotify:track:…) open in Spotifast, for this user only.
-        The official client and upstream's Spotifast register the same scheme
-        when they are installed; whichever was set up last has the links, and
-        Settings > Apps > Default apps can hand them to the other. Windows Installer never removes this
-        key on its own (no component GUID): the Links component above does,
-        and only while it still names this installation.
+        Spotify links (spotify:track:…) open in Spotifast, for this user only,
+        when nothing else opens them or this installation already does. They
+        stay with the official client or an upstream Spotifast otherwise, and
+        Settings > Apps > Default apps can hand them over. Windows Installer
+        never removes this key on its own (no component GUID): the Links
+        component above does, and only while it still names this installation.
       -->
-      <Component Id="SharedLinks" Guid="">
+      <Component Id="SharedLinks" Guid=""
+        Condition='(LINKCOMMAND AND LINKCOMMAND ~= OWNLINKCOMMAND) OR (NOT LINKCOMMAND AND NOT MACHINELINKCOMMAND AND (NOT LINKCHOICE OR LINKCHOICE ~= "$(Identity).spotify"))'>
         <RegistryKey Root="HKCU" Key="Software\Classes\$(LinkScheme)">
           <RegistryValue Type="string" Value="URL:Spotify link" />
           <RegistryValue Name="URL Protocol" Type="string" Value="" />
@@ -268,6 +296,8 @@
       Execute="deferred" Impersonate="yes" Return="ignore" />
 
     <InstallExecuteSequence>
+      <Custom Action="RefuseUpstreamFolder" After="CostFinalize"
+        Condition="NOT Installed AND UPSTREAMFOLDER AND INSTALLFOLDER ~= UPSTREAMFOLDER" />
       <!-- The package being replaced in an update has nothing to check. -->
       <Custom Action="CheckRunningCopy" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="RemoveUpdateLeftovers" Before="RemoveFiles"
