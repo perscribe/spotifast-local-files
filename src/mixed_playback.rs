@@ -2748,7 +2748,12 @@ mod tests {
         let add = |title: &str| {
             let file = folder.join(format!("{title}.mp3"));
             let tag = crate::local_tags::tests::title(title);
-            std::fs::write(&file, crate::local_tags::tests::mp3_with(&[tag])).unwrap();
+            let mut mp3 = crate::local_tags::tests::mp3_with(&[tag]);
+            // About two seconds: the length of a file of a few frames cannot
+            // be told, and the scan leaves it out.
+            let frames = mp3.split_off(mp3.len() - 4 * 417);
+            mp3.extend(frames.repeat(20));
+            std::fs::write(&file, mp3).unwrap();
             librespot_playback::local_file::create_local_file_lookup(std::slice::from_ref(&folder))
                 .iter()
                 .find(|(_, path)| *path == file)
