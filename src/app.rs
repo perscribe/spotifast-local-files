@@ -9617,6 +9617,18 @@ impl App {
                     self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
                     return;
                 }
+                if let Err(error) = &result
+                    && matches!(self.queue, Loadable::Loaded(_))
+                {
+                    // A read that failed says nothing about the queue. The
+                    // rows on show stay, and it is asked for again.
+                    log::debug!("queue unavailable: {error}");
+                    if self.queue_stale_retries < QUEUE_STALE_RETRIES {
+                        self.queue_stale_retries += 1;
+                        self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+                    }
+                    return;
+                }
                 self.queue_stale_retries = 0;
                 if result.is_ok() {
                     self.queue_cleared = None;
@@ -24431,6 +24443,37 @@ mod tests {
                 .map(|item| item.uri().to_string())
                 .collect(),
         )
+    }
+
+    /// The app on the built-in player, with `current` playing over `next`.
+    fn playing_here(current: &str, next: &[&str]) -> App {
+        let mut app = headless_app();
+        heard(&mut app, current);
+        app.queue = loaded_queue(current, next);
+        app
+    }
+
+    fn heard(app: &mut App, uri: &str) {
+        let mut state = app.local.clone();
+        state.track = Some(crate::player::LocalTrack {
+            uri: uri.into(),
+            ..Default::default()
+        });
+        state.track_sequence += 1;
+        state.playback = Playback::Playing;
+        app.handle_local(state);
+    }
+
+    /// One lost answer used to swap the whole list for an error.
+    #[test]
+    fn a_failed_queue_read_keeps_the_rows_on_show() {
+        let mut app = playing_here("spotify:track:a", &["spotify:track:b"]);
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Err(crate::api::ApiError::Network("lost".into())),
+        });
+        assert_eq!(queue_uris(&app).1, ["spotify:track:b"]);
+        assert!(app.queue_recheck_at.is_some(), "and it is asked for again");
     }
 
     /// Next moves the queue head to the playing row immediately.
