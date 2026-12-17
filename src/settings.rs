@@ -376,10 +376,16 @@ pub struct Settings {
     /// downloaded and was off by default; that key is no longer read, so
     /// every copy starts with this on.
     pub update_automatically: bool,
-    /// The newest version that ran on this computer, so a person who went
-    /// back to an older one is not updated past it on its own.
+    /// Upstream's own `newest_run`, kept as it was read. The mod never writes
+    /// its version here: upstream shares this file, and would take the mod's
+    /// higher number for a version the person went back from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub newest_run: Option<String>,
+    /// The newest version of the local-files mod that ran on this computer,
+    /// so a person who went back to an older one is not updated past it on
+    /// its own. Upstream ignores it, and drops it when it saves this file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_files_newest_run: Option<String>,
     /// Context URIs and the local Liked Songs key, in pin order.
     pub pinned_contexts: Vec<String>,
     /// Older settings keep Liked Songs first until it is moved or unpinned.
@@ -551,6 +557,7 @@ impl Default for Settings {
             check_for_updates: true,
             update_automatically: true,
             newest_run: None,
+            local_files_newest_run: None,
             pinned_contexts: Vec::new(),
             liked_songs_pinned: true,
             sidebar_order: Vec::new(),
@@ -1546,19 +1553,79 @@ mod tests {
                 }
             )]
         );
+        let by = |page: &str, column, ascending| {
+            let page = page.to_string();
+            (page, TableSort { column, ascending })
+        };
         let session = crate::settings::SessionState {
-            sorts: vec![(
-                "playlist:p".into(),
-                TableSort {
-                    column: SortColumn::Artist,
-                    ascending: true,
-                },
-            )],
+            last_page: Some("home".into()),
+            sorts: vec![
+                by("liked", SortColumn::Title, false),
+                by("playlist:p", SortColumn::Artist, true),
+                by("playlist:q", SortColumn::Artist, false),
+            ],
             ..crate::settings::SessionState::default()
         };
-        let restored: crate::settings::SessionState =
-            serde_json::from_str(&session.encode().unwrap()).unwrap();
-        assert_eq!(restored.sorts, session.sorts);
+        let text = session.encode().unwrap();
+        let restored = crate::settings::SessionState::decode(&text).unwrap();
+        assert_eq!(restored, session);
+        // Saved before they had a field of their own.
+        let mixed = r#"{"sorts":[["playlist:p",{"column":"Artist","ascending":true}]]}"#;
+        let restored = crate::settings::SessionState::decode(mixed).unwrap();
+        assert_eq!(restored.sorts, [by("playlist:p", SortColumn::Artist, true)]);
+        // A field of another shape loses only itself.
+        let odd = r#"{"last_page":"home","artist_sorts":"?"}"#;
+        let restored = crate::settings::SessionState::decode(odd).unwrap();
+        assert_eq!(restored.last_page.as_deref(), Some("home"));
+    }
+
+    /// Upstream shares the session file. It reads `sorts` with the columns
+    /// it has and gives up the whole session over another one, so a sort by
+    /// artist must never be among them.
+    #[test]
+    fn upstream_can_read_a_session_with_an_artist_sort() {
+        use crate::model::{SortColumn, TableSort};
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        enum UpstreamColumn {
+            Title,
+            Album,
+            Added,
+            Duration,
+            AddedBy,
+            Plays,
+            Index,
+        }
+        #[derive(serde::Deserialize)]
+        struct UpstreamSort {
+            column: UpstreamColumn,
+            ascending: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct UpstreamSession {
+            last_page: Option<String>,
+            sorts: Vec<(String, UpstreamSort)>,
+        }
+        let sort = |column| TableSort {
+            column,
+            ascending: true,
+        };
+        let session = crate::settings::SessionState {
+            last_page: Some("home".into()),
+            sorts: vec![
+                ("playlist:p".into(), sort(SortColumn::Artist)),
+                ("liked".into(), sort(SortColumn::Album)),
+            ],
+            ..crate::settings::SessionState::default()
+        };
+        let read: UpstreamSession = serde_json::from_str(&session.encode().unwrap()).unwrap();
+        assert_eq!(read.last_page.as_deref(), Some("home"));
+        assert_eq!(read.sorts.len(), 1);
+        assert_eq!(read.sorts[0].0, "liked");
+        assert_eq!(read.sorts[0].1.column, UpstreamColumn::Album);
+        assert!(read.sorts[0].1.ascending);
+        // Without one the file has nothing of the mod's.
+        let plain = crate::settings::SessionState::default().encode().unwrap();
+        assert!(!plain.contains("artist_sorts"));
     }
 
     /// Older sessions show the song's length; the remaining time, once
@@ -1954,7 +2021,9 @@ pub struct SessionState {
     /// Local repeat mode ("off", "context" or "track") saved across
     /// restarts. Sessions saved before it existed read as off.
     pub repeat: String,
-    /// Each table's chosen sort, by encoded page, restored at start.
+    /// Each table's chosen sort, by encoded page, restored at start. The
+    /// file has the sorts by artist apart ([`ArtistSorts`]).
+    #[serde(serialize_with = "sorts_upstream_reads")]
     pub sorts: Vec<(String, crate::model::TableSort)>,
     /// The player bar's right time shows what is left of the song rather
     /// than its length. Clicking the time switches it; sessions without it
@@ -2015,17 +2084,73 @@ pub struct WindowMode {
     pub maximized: bool,
 }
 
+/// The tables sorted by artist, each with whether it ascends. Only the
+/// local-files mod has that sort. Upstream shares the session file and would
+/// drop the whole session over a column it doesn't know, so these have a
+/// field of their own, which it ignores.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ArtistSorts {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artist_sorts: Vec<(String, bool)>,
+}
+
+/// [`SessionState::sorts`] without the ones in [`ArtistSorts`].
+fn sorts_upstream_reads<S: serde::Serializer>(
+    sorts: &[(String, crate::model::TableSort)],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(
+        sorts
+            .iter()
+            .filter(|(_, sort)| sort.column != crate::model::SortColumn::Artist),
+    )
+}
+
 impl SessionState {
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| Self::decode(&text))
             .unwrap_or_default()
+    }
+
+    /// The session from its file. Sessions saved while sorts by artist were
+    /// still among the others read as well.
+    fn decode(text: &str) -> Option<Self> {
+        let mut session: Self = serde_json::from_str(text).ok()?;
+        let ArtistSorts { artist_sorts } = serde_json::from_str(text).unwrap_or_default();
+        for (page, ascending) in artist_sorts {
+            if !session.sorts.iter().any(|(sorted, _)| *sorted == page) {
+                let column = crate::model::SortColumn::Artist;
+                session
+                    .sorts
+                    .push((page, crate::model::TableSort { column, ascending }));
+            }
+        }
+        Some(session)
     }
 
     /// The session as its file holds it.
     pub fn encode(&self) -> Option<String> {
-        serde_json::to_string(self)
+        #[derive(Serialize)]
+        struct File<'a> {
+            #[serde(flatten)]
+            session: &'a SessionState,
+            #[serde(flatten)]
+            artists: ArtistSorts,
+        }
+        let artist_sorts = self
+            .sorts
+            .iter()
+            .filter(|(_, sort)| sort.column == crate::model::SortColumn::Artist)
+            .map(|(page, sort)| (page.clone(), sort.ascending))
+            .collect();
+        let file = File {
+            session: self,
+            artists: ArtistSorts { artist_sorts },
+        };
+        serde_json::to_string(&file)
             .map_err(|error| log::warn!("unable to encode session: {error}"))
             .ok()
     }

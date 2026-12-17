@@ -225,6 +225,8 @@ no raw network address, adds no
 background request, and is cleared on sign-out. Older session files without
 it remain readable.
 
+Tables sorted by artist are kept in `session.json` as `artist_sorts`, apart from the other sorts in `sorts`, because upstream's Spotifast shares the file and has no such sort.
+
 Whether the player bar shows the time left of the song (`-2:29`) instead of its length is kept in `session.json` as `show_remaining_time`, written only while `true`. Clicking the time changes it.
 
 The last good playlist folder tree is kept in `session.json`, scoped to the
@@ -440,8 +442,9 @@ main fields are:
 | `mac_notch_widget` | `false` | Show interactive Now Playing widget when hovering over the MacBook notch (macOS only) |
 | `mac_show_in_dock` | `true` | macOS only: show Spotifast in the Dock and Cmd+Tab. `false` keeps it in the menu bar only; the menu-bar icon always stays |
 | `check_for_updates` | `true` | Ask GitHub once a day for a newer release |
-| `update_automatically` | `true` | Download a newer release on the same major version in the background and install it at the next start. Replaces `download_updates_automatically` (off by default, downloads only), which is no longer read |
-| `newest_run` | none | The newest version that ran on this computer, so a person who went back to an older one is not updated past it on its own. Kept by the app, not a preference |
+| `update_automatically` | `true` | Read by upstream's Spotifast, which shares this file: download a newer release in the background and install it at the next start. The local-files mod keeps the value and never installs a release by itself |
+| `newest_run` | none | Upstream's record of the newest version of its own that ran on this computer. The local-files mod keeps it as it is and never writes it |
+| `local_files_newest_run` | none | The newest version of the local-files mod that ran on this computer, so a person who went back to an older one is not updated past it on its own. Kept by the app, not a preference |
 | `web_client_id` | none | The Client ID you got by registering Spotifast, which it signs in with |
 | `personal_app_nudge_at` | none | Legacy daily-reminder timestamp, retained for older releases |
 | `personal_app_intro_seen` | `false` | Whether the Premium personal-app introduction was dismissed or followed (available since 0.8.0) |

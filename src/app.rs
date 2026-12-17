@@ -17395,21 +17395,22 @@ impl App {
             crate::updates::offer(
                 &release.version,
                 self.settings.update_automatically,
-                self.settings.newest_run.as_deref(),
+                self.settings.local_files_newest_run.as_deref(),
             )
         })
     }
 
-    /// Remembers the newest version that ran here, for
+    /// Remembers the newest version of the mod that ran here, for
     /// [`crate::updates::policy`]: a person who went back to an older
-    /// version is not updated past the one they left on its own.
+    /// version is not updated past the one they left on its own. Never in
+    /// `newest_run`, which upstream reads from the same file.
     pub fn remember_newest_run(&mut self) {
         let newest = crate::updates::policy::newest_run(
             crate::updates::VERSION,
-            self.settings.newest_run.as_deref(),
+            self.settings.local_files_newest_run.as_deref(),
         );
-        if self.settings.newest_run.as_deref() != Some(newest.as_str()) {
-            self.settings.newest_run = Some(newest);
+        if self.settings.local_files_newest_run.as_deref() != Some(newest.as_str()) {
+            self.settings.local_files_newest_run = Some(newest);
             self.mark_settings_dirty();
         }
     }
@@ -32849,7 +32850,7 @@ mod tests {
             let downloads = downloads && crate::updates::INSTALLS_ON_ITS_OWN;
             let mut app = headless_app();
             app.settings.update_automatically = automatic;
-            app.settings.newest_run = newest_run;
+            app.settings.local_files_newest_run = newest_run;
             app.update = Some(crate::updates::Release {
                 version,
                 url: "https://example.invalid/release".into(),
@@ -32873,15 +32874,26 @@ mod tests {
         }
         // The newest version that ran only moves forward.
         let mut app = headless_app();
-        app.settings.newest_run = Some(format!("{major}.998.0"));
+        app.settings.local_files_newest_run = Some(format!("{major}.998.0"));
         app.remember_newest_run();
         assert_eq!(
-            app.settings.newest_run,
+            app.settings.local_files_newest_run,
             Some(policy::newest_run(VERSION, Some(&left)))
         );
-        app.settings.newest_run = Some("0.0.1".into());
+        app.settings.local_files_newest_run = Some("0.0.1".into());
         app.remember_newest_run();
-        assert_eq!(app.settings.newest_run.as_deref(), Some(VERSION));
+        assert_eq!(
+            app.settings.local_files_newest_run.as_deref(),
+            Some(VERSION)
+        );
+        // Upstream shares the file, and would stop updating itself if it
+        // read the mod's version as its own.
+        assert_eq!(app.settings.newest_run, None);
+        app.settings.newest_run = Some("0.18.0".into());
+        app.remember_newest_run();
+        let saved = serde_json::to_value(&app.settings).unwrap();
+        assert_eq!(saved["newest_run"], "0.18.0");
+        assert_eq!(saved["local_files_newest_run"], VERSION);
     }
 
     /// A step held while automatic downloads are off waits for them to be

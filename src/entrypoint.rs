@@ -492,7 +492,7 @@ pub(crate) fn run() -> eframe::Result<()> {
     if guarded {
         let newest_run = spotifast::updates::policy::newest_run(
             spotifast::updates::VERSION,
-            settings.newest_run.as_deref(),
+            settings.local_files_newest_run.as_deref(),
         );
         let relaunch =
             relaunch_arguments(cli.link.as_deref(), cli.device_name.as_deref(), cli.verbose);
