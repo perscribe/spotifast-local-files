@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::Color32;
+use rand::Rng as _;
 
 use crate::api::PlayRequest;
 use crate::api::models::{
@@ -4902,7 +4903,7 @@ impl App {
             if choices.is_empty() {
                 return false;
             }
-            choices[rand::random_range(0..choices.len())].clone()
+            choices[dice().random_range(0..choices.len())].clone()
         } else {
             let Some(index) = uris.iter().position(|uri| *uri == current) else {
                 return false;
@@ -12636,7 +12637,7 @@ impl App {
 
     fn random_track_in(&self, context_uri: &str) -> Option<String> {
         let uris = self.context_track_uris(context_uri)?;
-        Some(uris[rand::random_range(0..uris.len())].clone())
+        Some(uris[dice().random_range(0..uris.len())].clone())
     }
 
     /// Last known context length from the library.
@@ -12697,7 +12698,7 @@ impl App {
             && let Some(len) = self.context_len(context_uri)
             && len > 0
         {
-            return (None, Some(rand::random_range(0..len)));
+            return (None, Some(dice().random_range(0..len)));
         }
         (None, None)
     }
@@ -14744,7 +14745,7 @@ impl App {
             let at = self.queued_rows_len();
             if let Loadable::Loaded(queue) = &mut self.queue {
                 use rand::seq::SliceRandom as _;
-                queue.queue[at..].shuffle(&mut rand::rng());
+                queue.queue[at..].shuffle(&mut dice());
             }
             self.shuffle_wanted = true;
             self.session_dirty = true;
@@ -16424,7 +16425,7 @@ impl App {
                     // `shuffle_start`; a clicked row still plays first.
                     let shuffled_start = uri.is_empty() && self.shuffle_wanted && !uris.is_empty();
                     let index = if shuffled_start {
-                        rand::random_range(0..uris.len()) as u32
+                        dice().random_range(0..uris.len()) as u32
                     } else {
                         index
                     };
@@ -19858,7 +19859,34 @@ fn cover_error(locale: Locale, error: &crate::api::client::ApiError) -> String {
     }
 }
 
+#[cfg(test)]
+mod queue_sim;
 mod radio;
+
+/// The chance behind shuffled starts and orders made here.
+#[cfg(not(test))]
+fn dice() -> impl rand::Rng {
+    rand::rng()
+}
+
+#[cfg(test)]
+thread_local! {
+    static DICE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes every `dice` on this thread fall the same way again.
+#[cfg(test)]
+fn seed_dice(seed: u64) {
+    DICE.set(Some(seed));
+}
+
+#[cfg(test)]
+fn dice() -> impl rand::Rng {
+    use rand::SeedableRng as _;
+    let seed = DICE.get();
+    DICE.set(seed.map(|seed| seed.wrapping_add(1)));
+    rand::rngs::StdRng::seed_from_u64(seed.unwrap_or_else(rand::random))
+}
 
 /// A list read before the playback session is up may come from a personal
 /// app, which cannot see Spotify's own playlists. The ones shown keep their

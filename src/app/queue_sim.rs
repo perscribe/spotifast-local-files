@@ -1,0 +1,2529 @@
+//! Plays thousands of made-up listening sessions against the real [`App`] and
+//! checks the promises in `docs/_reference/queue.md` after every answer.
+//!
+//! The app runs without a window or a network. A model player stands behind
+//! it and owns the truth; what the app sends changes the model after a delay,
+//! and what the model says comes back late, out of order, or not at all.
+//! Time is simulated: [`App::age`] moves every moment the app remembers into
+//! the past.
+//!
+//! Three players are modelled:
+//!
+//! - the built-in player, after librespot's `ConnectState` (the revision in
+//!   `Cargo.lock`), including a context song that Previous puts back in front
+//!   of the queued songs;
+//! - an ordinary Soloist, assumed to follow the same rules except that queued
+//!   songs always stay first, and to play a list to its end and pause there;
+//! - the mixed queue, which is `crate::mixed_queue` itself, driven as
+//!   `mixed_playback::Controller` drives it.
+//!
+//! Also assumed: Autoplay is off, every song can be played, and Spotify lists
+//! at most the next 20 songs. A mixed start takes Soloist's queued songs with
+//! it and leaves none behind.
+//!
+//! Long runs still find a few sessions in ten thousand that fail. They need
+//! changes within the same second, mostly with one song both queued by hand
+//! and next in the playlist, which no answer of Spotify's tells apart.
+//!
+//! `QUEUE_SIM_SESSIONS`, `QUEUE_SIM_SEED` and `QUEUE_SIM_MODE` ("built-in",
+//! "soloist" or "mixed") run more sessions, or one seed again:
+//!
+//! ```text
+//! QUEUE_SIM_SESSIONS=100000 cargo test --lib queue_sim
+//! QUEUE_SIM_SEED=1234 QUEUE_SIM_SESSIONS=1 cargo test --lib queue_sim
+//! ```
+
+use super::*;
+use crate::api::ApiError;
+use crate::api::models::Context;
+use crate::mixed_queue::{Queue as Line, Repeat};
+use crate::player::LocalTrack;
+
+/// Songs are named by links that live as long as the test.
+type Song = &'static str;
+
+const LENGTH_MS: u32 = 180_000;
+/// How many rows Spotify lists.
+const LISTED: usize = 20;
+/// librespot holds this many songs ahead, and this many behind.
+const AHEAD: usize = 80;
+const BEHIND: usize = 10;
+
+const LOCAL_ONE: Song = "spotify:local:Artist:Album:One:180";
+const LOCAL_TWO: Song = "spotify:local:Artist:Album:Two:180";
+
+const PLAYLIST: Song = "spotify:playlist:long";
+const REPEATS: Song = "spotify:playlist:repeats";
+const SINGLE: Song = "spotify:playlist:single";
+const ALBUM: Song = "spotify:album:album";
+const MIXED: Song = "spotify:playlist:mixed";
+const MIXED_REPEATS: Song = "spotify:playlist:mixedrepeats";
+
+const CONTEXTS: [(Song, &[Song]); 6] = [
+    (
+        PLAYLIST,
+        &[
+            "spotify:track:a1",
+            "spotify:track:a2",
+            "spotify:track:a3",
+            "spotify:track:a4",
+            "spotify:track:a5",
+            "spotify:track:a6",
+            "spotify:track:a7",
+        ],
+    ),
+    (
+        REPEATS,
+        &[
+            "spotify:track:b1",
+            "spotify:track:b2",
+            "spotify:track:b1",
+            "spotify:track:b3",
+        ],
+    ),
+    (SINGLE, &["spotify:track:c1"]),
+    (
+        ALBUM,
+        &["spotify:track:d1", "spotify:track:d2", "spotify:track:d3"],
+    ),
+    (
+        MIXED,
+        &[
+            LOCAL_ONE,
+            "spotify:track:m1",
+            "spotify:track:m2",
+            LOCAL_TWO,
+            "spotify:track:m3",
+            "spotify:track:m4",
+        ],
+    ),
+    (
+        MIXED_REPEATS,
+        &[
+            "spotify:track:n1",
+            LOCAL_ONE,
+            "spotify:track:n1",
+            "spotify:track:n2",
+        ],
+    ),
+];
+
+/// What gets queued by hand: songs from nowhere else, then songs the
+/// contexts hold too, then local files.
+const QUEUED: [Song; 10] = [
+    "spotify:track:x1",
+    "spotify:track:x2",
+    "spotify:track:x3",
+    "spotify:track:x4",
+    "spotify:track:a2",
+    "spotify:track:b1",
+    "spotify:track:d2",
+    "spotify:track:m2",
+    LOCAL_ONE,
+    LOCAL_TWO,
+];
+
+fn known(uri: &str) -> Song {
+    CONTEXTS
+        .iter()
+        .flat_map(|(context, songs)| std::iter::once(context).chain(songs.iter()))
+        .chain(&QUEUED)
+        .copied()
+        .find(|song| *song == uri)
+        .unwrap_or_else(|| panic!("the app named {uri}, which nothing holds"))
+}
+
+fn songs_of(context: &str) -> &'static [Song] {
+    CONTEXTS
+        .iter()
+        .find(|(uri, _)| *uri == context)
+        .map_or(&[], |(_, songs)| songs)
+}
+
+fn is_local(song: &str) -> bool {
+    song.starts_with(LOCAL_URI_PREFIX)
+}
+
+fn item(song: &str) -> PlayableItem {
+    let mut item = crate::mixed_playback::item_from_uri(song);
+    if let PlayableItem::Track(track) = &mut item {
+        track.duration_ms = LENGTH_MS;
+    }
+    item
+}
+
+/// A song without its common beginning, for reading.
+fn short(song: &str) -> &str {
+    song.rsplit(':')
+        .find(|part| part.parse::<u32>().is_err())
+        .unwrap_or(song)
+}
+
+fn shorts<S: AsRef<str>>(songs: &[S]) -> String {
+    let songs: Vec<&str> = songs.iter().map(|song| short(song.as_ref())).collect();
+    format!("[{}]", songs.join(" "))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    BuiltIn,
+    Soloist,
+    Mixed,
+}
+
+#[derive(Clone)]
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Self {
+        // Neighbouring seeds must not start alike.
+        let mut dice = Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        for _ in 0..4 {
+            dice.roll();
+        }
+        dice
+    }
+
+    fn roll(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        (self.roll() % limit.max(1) as u64) as usize
+    }
+
+    fn one_in(&mut self, odds: usize) -> bool {
+        self.below(odds) == 0
+    }
+
+    fn deal<T>(&mut self, rows: &mut [T]) {
+        for at in (1..rows.len()).rev() {
+            rows.swap(at, self.below(at + 1));
+        }
+    }
+
+    /// Most answers are quick, some take seconds.
+    fn delay(&mut self) -> u64 {
+        (match self.below(20) {
+            0..=12 => 10 + self.below(150),
+            13..=18 => 150 + self.below(1_200),
+            _ => 1_400 + self.below(1_500),
+        }) as u64
+    }
+}
+
+// The model players
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum From {
+    /// The song's place in its playlist, album or list.
+    Context(usize),
+    Hand,
+    /// Where a repeated context starts over. Never shown.
+    Lap,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    song: Song,
+    from: From,
+}
+
+/// Spotify's own queue, as librespot keeps it.
+#[derive(Clone, Default)]
+struct Spotify {
+    /// Whether queued songs stay ahead of a song Previous left. librespot
+    /// puts that song in front of them.
+    queued_first: bool,
+    context: Option<Song>,
+    original: Vec<Song>,
+    /// The context in the order it plays.
+    order: Vec<Slot>,
+    /// The song a shuffle started with, which its first lap leaves out.
+    first: Option<Song>,
+    fill: usize,
+    next: Vec<Slot>,
+    behind: Vec<Slot>,
+    current: Option<Slot>,
+    shuffle: bool,
+    repeat_context: bool,
+    repeat_track: bool,
+}
+
+impl Spotify {
+    fn queued(&self) -> usize {
+        self.next
+            .iter()
+            .take_while(|slot| slot.from == From::Hand)
+            .count()
+    }
+
+    fn fill_up(&mut self) {
+        let mut lap = 0;
+        while self.next.len() < AHEAD {
+            match self.order.get(self.fill) {
+                Some(slot) if lap == 0 && self.first == Some(slot.song) => self.fill += 1,
+                Some(slot) => {
+                    self.next.push(*slot);
+                    self.fill += 1;
+                }
+                None if self.repeat_context && !self.order.is_empty() => {
+                    self.next.push(Slot {
+                        song: "",
+                        from: From::Lap,
+                    });
+                    self.fill = 0;
+                    lap += 1;
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn clear_ahead(&mut self) {
+        self.next.truncate(self.queued());
+    }
+
+    fn unshuffle(&mut self) {
+        self.order = self
+            .original
+            .iter()
+            .enumerate()
+            .map(|(at, song)| Slot {
+                song,
+                from: From::Context(at),
+            })
+            .collect();
+        self.first = None;
+        self.fill = 0;
+    }
+
+    /// Carries on from this place of the context.
+    fn settle_at(&mut self, at: usize) {
+        self.fill = at + 1;
+        let stays = self
+            .current
+            .is_some_and(|slot| slot.from == From::Hand || self.first == Some(slot.song));
+        if !stays {
+            self.current = self.order.get(at).copied();
+        }
+        self.behind = self.order[..at.min(self.order.len())].to_vec();
+        let extra = self.behind.len().saturating_sub(BEHIND);
+        self.behind.drain(..extra);
+        self.clear_ahead();
+        self.fill_up();
+    }
+
+    fn deal(&mut self, dice: &mut Dice) {
+        self.behind.clear();
+        self.clear_ahead();
+        self.unshuffle();
+        dice.deal(&mut self.order);
+        if let Some(current) = self.current {
+            if let Some(at) = self.order.iter().position(|slot| slot.song == current.song) {
+                self.order.swap(0, at);
+            }
+            self.first = Some(current.song);
+        }
+        self.fill_up();
+    }
+
+    fn set_shuffle(&mut self, on: bool, dice: &mut Dice) {
+        self.shuffle = on;
+        if on {
+            self.deal(dice);
+            return;
+        }
+        self.unshuffle();
+        let Some(current) = self.current else {
+            return;
+        };
+        let at = match current.from {
+            From::Context(at) => Some(at),
+            _ => self.order.iter().position(|slot| slot.song == current.song),
+        };
+        if let Some(at) = at {
+            self.settle_at(at);
+        } else if self.queued_first {
+            // A queued song from outside the context plays: assume the
+            // context starts over after it.
+            self.clear_ahead();
+            self.fill_up();
+        }
+    }
+
+    fn set_repeat(&mut self, mode: RepeatMode) {
+        self.repeat_track = mode == RepeatMode::Track;
+        let context = mode == RepeatMode::Context;
+        self.repeat_context = context;
+        let Some(current) = self.current else {
+            return;
+        };
+        if let Some(at) = self.order.iter().position(|slot| slot.song == current.song) {
+            self.settle_at(at);
+        } else {
+            // The laps ahead come and go with the mode. librespot keeps those
+            // it has already dealt when a song from outside the context
+            // plays, which the app cannot see.
+            if !context && let Some(lap) = self.next.iter().position(|s| s.from == From::Lap) {
+                self.next.truncate(lap);
+                self.fill = self.order.len();
+            }
+            self.fill_up();
+        }
+    }
+
+    fn load(
+        &mut self,
+        context: Option<Song>,
+        songs: Vec<Song>,
+        start: Option<usize>,
+        (shuffle, repeat): (bool, RepeatMode),
+        dice: &mut Dice,
+    ) {
+        self.context = context;
+        self.original = songs;
+        self.unshuffle();
+        self.clear_ahead();
+        self.shuffle = shuffle;
+        self.repeat_context = repeat == RepeatMode::Context;
+        self.repeat_track = repeat == RepeatMode::Track;
+        let start = start
+            .filter(|at| *at < self.order.len())
+            .unwrap_or_else(|| {
+                if shuffle {
+                    dice.below(self.order.len())
+                } else {
+                    0
+                }
+            });
+        self.current = self.order.get(start).copied();
+        if shuffle {
+            self.deal(dice);
+        } else {
+            self.settle_at(start);
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        self.repeat_track = false;
+        if self.queued_first && self.next.iter().all(|slot| slot.from == From::Lap) {
+            return false;
+        }
+        if let Some(old) = self.current.take().filter(|slot| slot.from != From::Hand) {
+            self.behind.push(old);
+        }
+        while !self.next.is_empty() {
+            let slot = self.next.remove(0);
+            if slot.from == From::Lap {
+                self.behind.push(slot);
+            } else {
+                self.current = Some(slot);
+                break;
+            }
+        }
+        let extra = self.behind.len().saturating_sub(BEHIND);
+        self.behind.drain(..extra);
+        if self.current.is_none() {
+            return false;
+        }
+        self.fill_up();
+        true
+    }
+
+    /// `false` when nothing came before.
+    fn back(&mut self) -> bool {
+        while self.queued_first && self.behind.last().is_some_and(|s| s.from == From::Lap) {
+            self.behind.pop();
+        }
+        if self.queued_first && self.behind.is_empty() {
+            return false;
+        }
+        if let Some(old) = self.current.take().filter(|slot| slot.from != From::Hand) {
+            let at = if self.queued_first { self.queued() } else { 0 };
+            self.next.insert(at, old);
+        }
+        if let Some(lap) = self.behind.pop_if(|slot| slot.from == From::Lap) {
+            self.next.insert(0, lap);
+        }
+        // Taking out a whole lap leaves two marks in a row, and librespot
+        // would go back to a mark. Assumed here: to the song before it.
+        while self.behind.last().is_some_and(|s| s.from == From::Lap) {
+            self.behind.pop();
+        }
+        self.next.truncate(AHEAD);
+        let Some(previous) = self.behind.pop() else {
+            return false;
+        };
+        self.fill_up();
+        self.current = Some(previous);
+        true
+    }
+
+    fn queue(&mut self, song: Song) {
+        let at = self.queued();
+        let from = From::Hand;
+        self.next.insert(at, Slot { song, from });
+        self.next.truncate(AHEAD);
+    }
+
+    fn clear_queued(&mut self) {
+        self.next.retain(|slot| slot.from != From::Hand);
+        self.fill_up();
+    }
+
+    fn remove(&mut self, index: usize, song: Song) {
+        let at = self
+            .next
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.from != From::Lap)
+            .nth(index)
+            .map(|(at, _)| at);
+        if let Some(at) = at
+            && self.next[at].song == song
+        {
+            self.next.remove(at);
+            self.fill_up();
+        }
+    }
+
+    fn jump(&mut self, index: usize, song: Song) -> bool {
+        let rows: Vec<Slot> = self.rows().collect();
+        let holds = rows.get(index).is_some_and(|slot| slot.song == song);
+        let Some(index) = holds
+            .then_some(index)
+            .or_else(|| rows.iter().position(|slot| slot.song == song))
+        else {
+            return false;
+        };
+        for skipped in &rows[..index] {
+            self.remove(0, skipped.song);
+        }
+        self.advance()
+    }
+
+    fn rows(&self) -> impl Iterator<Item = Slot> + '_ {
+        self.next
+            .iter()
+            .copied()
+            .filter(|slot| slot.from != From::Lap)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    song: Song,
+    hand: bool,
+}
+
+/// The mixed queue as its controller runs it.
+struct MixedPlayer {
+    line: Line<Row>,
+    context: Option<Song>,
+    shuffle: bool,
+    finished: bool,
+}
+
+impl MixedPlayer {
+    fn set_shuffle(&mut self, on: bool, dice: &mut Dice) {
+        let mut order = self.line.context_order();
+        order.sort_unstable();
+        if on {
+            dice.deal(&mut order);
+            let anchor = self.line.anchor();
+            if let Some(at) = order.iter().position(|index| *index == anchor) {
+                order.swap(0, at);
+            }
+        }
+        if self.line.reorder(order) {
+            self.shuffle = on;
+        }
+    }
+}
+
+/// What a player says about itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Told {
+    current: Option<Song>,
+    context: Option<Song>,
+    /// Every row ahead, and whether it was queued by hand.
+    rows: Vec<(Song, bool)>,
+    shuffle: bool,
+    repeat: RepeatMode,
+    playing: bool,
+}
+
+impl Told {
+    fn hand(&self) -> Vec<Song> {
+        self.rows
+            .iter()
+            .filter_map(|(song, hand)| hand.then_some(*song))
+            .collect()
+    }
+
+    fn listed(&self) -> Vec<Song> {
+        let rows = self.rows.iter().take(LISTED);
+        rows.map(|(song, _)| *song).collect()
+    }
+
+    /// The queued rows at the top.
+    fn queued(&self) -> usize {
+        self.rows.iter().take_while(|(_, hand)| *hand).count()
+    }
+}
+
+struct Player {
+    spotify: Spotify,
+    mixed: Option<MixedPlayer>,
+    playing: bool,
+    position: u32,
+    since: u64,
+}
+
+impl Player {
+    fn new(mode: Mode) -> Self {
+        Self {
+            spotify: Spotify {
+                queued_first: mode != Mode::BuiltIn,
+                ..Spotify::default()
+            },
+            mixed: None,
+            playing: false,
+            position: 0,
+            since: 0,
+        }
+    }
+
+    fn position(&self, now: u64) -> u32 {
+        if self.playing {
+            (self.position + (now - self.since) as u32).min(LENGTH_MS - 1_000)
+        } else {
+            self.position
+        }
+    }
+
+    fn at(&mut self, position: u32, now: u64) {
+        self.position = position;
+        self.since = now;
+    }
+
+    fn told(&self) -> Told {
+        if let Some(mixed) = &self.mixed {
+            let upcoming = mixed.line.upcoming();
+            return Told {
+                current: Some(mixed.line.current().song),
+                context: mixed.context,
+                rows: upcoming.map(|row| (row.song, row.hand)).collect(),
+                shuffle: mixed.shuffle,
+                repeat: match mixed.line.repeat {
+                    Repeat::Off => RepeatMode::Off,
+                    Repeat::Context => RepeatMode::Context,
+                    Repeat::Track => RepeatMode::Track,
+                },
+                playing: self.playing,
+            };
+        }
+        let spotify = &self.spotify;
+        Told {
+            current: spotify.current.map(|slot| slot.song),
+            context: spotify.context,
+            rows: spotify
+                .rows()
+                .map(|slot| (slot.song, slot.from == From::Hand))
+                .collect(),
+            shuffle: spotify.shuffle,
+            repeat: if spotify.repeat_track {
+                RepeatMode::Track
+            } else if spotify.repeat_context {
+                RepeatMode::Context
+            } else {
+                RepeatMode::Off
+            },
+            playing: self.playing,
+        }
+    }
+}
+
+// The app's side
+
+impl App {
+    /// Moves every moment the queue and the player bar remember `by` further
+    /// into the past, as if that much time had gone by.
+    fn age(&mut self, by: Duration) {
+        let mut all: Vec<&mut Instant> = vec![
+            &mut self.remote_polled_at,
+            &mut self.last_session_save,
+            &mut self.soloist_status_at,
+        ];
+        for at in [
+            &mut self.queue_reorder_pending,
+            &mut self.queue_recheck_at,
+            &mut self.queue_fetched_at,
+            &mut self.remote_recheck_at,
+            &mut self.remote_command_at,
+            &mut self.remote_end_polled_at,
+            &mut self.remote_pushed_at,
+            &mut self.shuffle_set_at,
+            &mut self.repeat_set_at,
+            &mut self.pending_play_at,
+            &mut self.local.position_at,
+            &mut self.soloist_bound_at,
+        ] {
+            all.extend(at.as_mut());
+        }
+        all.extend(self.intent_track.as_mut().map(|intent| &mut intent.at));
+        all.extend(self.queue_start_pending.as_mut().map(|start| &mut start.at));
+        all.extend(self.optimistic_playing.as_mut().map(|(_, at)| at));
+        all.extend(self.queue_shuffle_pending.as_mut().map(|held| &mut held.at));
+        all.extend(self.queue_started.as_mut().map(|(_, at)| at));
+        all.extend(self.queue_removed.as_mut().map(|(_, at)| at));
+        all.extend(self.queue_cleared.as_mut().map(|(_, at)| at));
+        all.extend(self.assumed_context.as_mut().map(|held| &mut held.at));
+        all.extend(self.pending_remote_position.as_mut().map(|(_, at)| at));
+        all.extend(self.pending_local_position.as_mut().map(|(_, at)| at));
+        all.extend(self.last_album_queue.as_mut().map(|(_, at)| at));
+        all.extend(self.remote.as_mut().map(|remote| &mut remote.received_at));
+        all.extend(self.pending_queue_adds.iter_mut().map(|add| &mut add.at));
+        all.extend(&mut self.starts_unanswered);
+        all.extend(self.toasts.iter_mut().map(|toast| &mut toast.created));
+        for at in all {
+            *at = at.checked_sub(by).unwrap_or(*at);
+        }
+    }
+}
+
+/// The app as it opens on what `root` holds, signed in, with the queue panel
+/// on show and its player there.
+fn open(mode: Mode, root: &std::path::Path) -> App {
+    use crate::soloist::{Status, Update};
+    let mut app = App::new(
+        &Waker::default(),
+        AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        },
+        Settings {
+            check_for_updates: false,
+            soloist_enabled: mode != Mode::BuiltIn,
+            ..Settings::default()
+        },
+        AppOptions {
+            media_controls: false,
+            restore_sign_in: false,
+            tray: false,
+            autostart: false,
+        },
+    );
+    app.backend.set_offline(true);
+    app.backend.take_sent_requests();
+    app.reveal_theme_changes = false;
+    app.network_reachable = true;
+    app.show_queue_panel = true;
+    app.auth = AuthStatus::Connected {
+        username: "listener".into(),
+    };
+    app.user = Some(User {
+        id: "listener".into(),
+        product: Some("premium".into()),
+        ..User::default()
+    });
+    for (context, songs) in CONTEXTS {
+        let id = util::uri_id(context).expect("a context link").to_string();
+        if context == ALBUM {
+            let page = app.album_pages.entry(id).or_default();
+            page.tracks.loaded_once = true;
+            page.tracks.next_offset = None;
+            page.tracks.total = Some(songs.len() as u32);
+            page.tracks.items = songs
+                .iter()
+                .filter_map(|song| match item(song) {
+                    PlayableItem::Track(track) => Some(track),
+                    PlayableItem::Episode(_) => None,
+                })
+                .collect();
+        } else {
+            let page = app.playlist_pages.entry(id).or_default();
+            page.items.loaded_once = true;
+            page.items.next_offset = None;
+            page.items.total = Some(songs.len() as u32);
+            page.items.items = songs
+                .iter()
+                .map(|song| PlaylistItem {
+                    is_local: is_local(song),
+                    item: Some(item(song)),
+                    ..PlaylistItem::default()
+                })
+                .collect();
+        }
+    }
+    if mode == Mode::BuiltIn {
+        app.local_ready = true;
+        app.local_device_id = Some("here".into());
+        app.local.connected = true;
+    } else {
+        app.soloist_onboarding = crate::settings::SoloistOnboarding::Complete;
+        app.on_soloist(Update::Status(Status::Ready {
+            name: "owned".into(),
+            version: "test".into(),
+            expires: u64::MAX,
+        }));
+        app.devices = vec![own_device()];
+        app.bind_soloist_device();
+    }
+    if mode != Mode::Soloist {
+        let files = [LOCAL_ONE, LOCAL_TWO].map(|song| (local_file_key(song), song.into()));
+        app.local_files = Some(("music".into(), Arc::new(files.into_iter().collect())));
+    }
+    app
+}
+
+fn own_device() -> Device {
+    Device {
+        id: Some("own".into()),
+        name: "owned".into(),
+        is_active: true,
+        ..Device::default()
+    }
+}
+
+// The session
+
+/// Something the listener does. The numbers are rolled once and fitted to
+/// what is on screen, so a step means something wherever it ends up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    Wait,
+    Next,
+    Previous,
+    TogglePlay,
+    ToggleShuffle,
+    ShuffleQueue,
+    Repeat(usize),
+    Add(usize),
+    AddMany(usize),
+    PlayNext(usize),
+    Insert(usize, usize),
+    Remove(usize),
+    Move(usize, usize),
+    Clear,
+    Undo,
+    ClickRow(usize),
+    Start(usize, usize),
+    StartHeader(usize),
+    ShufflePlay(usize),
+    SongEnds,
+    Reopen,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    act: Act,
+    /// How long until the next step.
+    then: u64,
+    /// Decides every delay and shuffle until the next step.
+    luck: u64,
+}
+
+fn script(seed: u64) -> Vec<Step> {
+    let mut dice = Dice::new(seed);
+    let steps = 4 + dice.below(26);
+    let mut script = vec![Step {
+        act: Act::Start(dice.below(64), dice.below(64)),
+        then: 800,
+        luck: dice.roll(),
+    }];
+    for _ in 0..steps {
+        let (one, two) = (dice.below(64), dice.below(64));
+        let act = match dice.below(62) {
+            0..=8 => Act::Next,
+            9..=12 => Act::Previous,
+            13..=15 => Act::TogglePlay,
+            16..=17 => Act::ToggleShuffle,
+            18..=20 => Act::ShuffleQueue,
+            21..=22 => Act::Repeat(one),
+            23..=30 => Act::Add(one),
+            31..=32 => Act::AddMany(one),
+            33..=34 => Act::PlayNext(one),
+            35 => Act::Insert(one, two),
+            36..=38 => Act::Remove(one),
+            39..=41 => Act::Move(one, two),
+            42 => Act::Clear,
+            43 => Act::Undo,
+            44..=47 => Act::ClickRow(one),
+            48..=49 => Act::Start(one, two),
+            50 => Act::StartHeader(one),
+            51 => Act::ShufflePlay(one),
+            52..=57 => Act::SongEnds,
+            58..=59 => Act::Reopen,
+            _ => Act::Wait,
+        };
+        let then = match dice.below(10) {
+            0..=3 => 40 + dice.below(300),
+            4..=7 => 300 + dice.below(2_500),
+            _ => 3_000 + dice.below(12_000),
+        } as u64;
+        let luck = dice.roll();
+        script.push(Step { act, then, luck });
+    }
+    script
+}
+
+enum Due {
+    /// A command reaches the built-in player.
+    Engine(PlayerCommand),
+    /// The built-in player is heard playing the song of this load.
+    Heard(u64),
+    /// A request that changes something reaches Spotify or the mixed queue.
+    Change(ApiRequest),
+    /// A question is answered, and the answer sets off.
+    Ask(ApiRequest),
+    Local(Box<LocalState>),
+    MixedPlayback(bool),
+    SoloistChanged,
+    Answer(Box<ApiResponse>),
+}
+
+struct Session<'a> {
+    mode: Mode,
+    root: &'a std::path::Path,
+    ctx: &'a egui::Context,
+    app: App,
+    player: Player,
+    dice: Dice,
+    now: u64,
+    order: u64,
+    due: Vec<(u64, u64, Due)>,
+    /// When the last command of each lane lands: the player's own commands,
+    /// and the Web API's queue writes.
+    commands_until: u64,
+    writes_until: u64,
+    local_until: u64,
+    /// What the player would have said, and when.
+    past: Vec<(u64, Told, u32)>,
+    asked_queue: u64,
+    asked_state: u64,
+    calm: bool,
+
+    // The built-in player's sound.
+    heard: LocalState,
+    load: u64,
+    loading: Option<u32>,
+
+    /// The songs the listener queued and still waits for, as the screen
+    /// should show them.
+    wanted: Vec<Song>,
+    /// How many of those may leave from the top: songs that started without
+    /// the app having shown it yet.
+    starting: usize,
+    /// Queued songs Previous went back past, which wait again.
+    returning: Vec<Song>,
+    /// The listener changed the queue in the moment between a song starting
+    /// and the app hearing of it, so nobody can say what was meant.
+    raced: bool,
+    /// Context rows that left from the top.
+    gone: Vec<Song>,
+    /// The app has yet to learn of something that decides what comes next: a
+    /// song that ended, Previous, a start. What Next takes meanwhile is a
+    /// guess.
+    unsure: bool,
+    /// Something was started since the app opened, or opened with it.
+    started: bool,
+    /// Another song was started over the saved one: the saved songs go when
+    /// it plays, unless it turns out to be the same song.
+    saved_may_go: bool,
+    /// How many songs were in the saved queue when the app opened.
+    saved: usize,
+    /// The mixed queue gave way to an ordinary playlist, whose queue refuses
+    /// local files.
+    files_may_go: bool,
+    /// A mixed queue gave way to a plain one. What was queued since the play
+    /// is there already, so the older songs line up behind it.
+    old_go_last: bool,
+    /// Previous was pressed since the list last settled.
+    gone_back: bool,
+    /// A queued copy of the playing song may have been taken for the song of
+    /// the playlist, or the other way round: no answer marks queued rows. The
+    /// rows stay right, the line below Playing next may be a copy off.
+    split_unclear: bool,
+    /// The listener started something else before a clicked row could start.
+    /// Nobody tells the app that its song still waits, so it may be listed
+    /// with the playlist's.
+    unclaimed: bool,
+    was_loaded: bool,
+    added_at: HashMap<Song, u64>,
+    log: Option<Vec<String>>,
+}
+
+type Outcome = Result<(), String>;
+
+impl<'a> Session<'a> {
+    fn new(mode: Mode, root: &'a std::path::Path, ctx: &'a egui::Context) -> Self {
+        let app = open(mode, root);
+        let heard = app.local.clone();
+        Self {
+            mode,
+            root,
+            ctx,
+            app,
+            player: Player::new(mode),
+            dice: Dice::new(1),
+            now: 0,
+            order: 0,
+            due: Vec::new(),
+            commands_until: 0,
+            writes_until: 0,
+            local_until: 0,
+            past: vec![(0, Told::default(), 0)],
+            asked_queue: 0,
+            asked_state: 0,
+            calm: false,
+            heard,
+            load: 0,
+            loading: None,
+            wanted: Vec::new(),
+            starting: 0,
+            returning: Vec::new(),
+            raced: false,
+            gone: Vec::new(),
+            unsure: false,
+            started: false,
+            saved_may_go: false,
+            saved: 0,
+            files_may_go: false,
+            old_go_last: false,
+            gone_back: false,
+            split_unclear: false,
+            unclaimed: false,
+            was_loaded: false,
+            added_at: HashMap::new(),
+            log: None,
+        }
+    }
+
+    fn note(&mut self, line: impl FnOnce(&Self) -> String) {
+        if self.log.is_none() {
+            return;
+        }
+        let line = format!("{:>6} {}", self.now, line(self));
+        if let Some(log) = &mut self.log {
+            // Most moments change nothing on screen.
+            let same = |before: &String| before.get(6..) == line.get(6..);
+            if !log.iter().rev().take(3).any(same) {
+                log.push(line);
+            }
+        }
+    }
+
+    fn later(&mut self, at: u64, due: Due) {
+        self.order += 1;
+        self.due.push((at, self.order, due));
+    }
+
+    fn delay(&mut self) -> u64 {
+        if self.calm {
+            10 + self.dice.below(60) as u64
+        } else {
+            self.dice.delay()
+        }
+    }
+
+    // What the screen shows
+
+    fn shown(&self) -> Option<Vec<Song>> {
+        let queue = self.app.queue.get()?;
+        Some(queue.queue.iter().map(|row| known(row.uri())).collect())
+    }
+
+    /// The frame on screen must be one the listener's own actions and the
+    /// songs that started explain.
+    fn look(&mut self) -> Outcome {
+        let Some(rows) = self.shown() else {
+            if self.was_loaded {
+                return Err("the whole list vanished".into());
+            }
+            return Ok(());
+        };
+        self.was_loaded = true;
+        let (hand, rest) = rows.split_at(self.app.queued_rows_len());
+        if self.saved_may_go
+            && let Some(saved) =
+                (1..=self.saved.min(self.wanted.len())).find(|saved| self.wanted[*saved..] == *hand)
+        {
+            self.wanted.drain(..saved);
+            self.saved_may_go = false;
+        }
+        // A queued copy of the playing song may start without a trace: no
+        // answer tells it from the copy before it. The list has to come
+        // right by itself, which `compare` checks.
+        let told = self.player.told();
+        self.raced |= told.current.is_some() && told.hand().first() == told.current.as_ref();
+        if self.files_may_go && !hand.iter().any(|song| is_local(song)) {
+            self.wanted.retain(|song| !is_local(song));
+        }
+        let explained = self.explain(hand);
+        if !self.raced && !self.unclaimed && !self.split_unclear {
+            explained?;
+        }
+        let mut due = self.due.iter();
+        if self.unsure && !due.any(|(_, _, due)| matches!(due, Due::Change(_) | Due::Engine(_))) {
+            let told = self.player.told();
+            self.unsure =
+                self.app.current_track_uri().as_deref() != told.current || rows != told.listed();
+        }
+        if !self.unsure {
+            // With nothing on its way, the player itself lists it again, in
+            // another round of the playlist.
+            let listed = self.player.told().listed();
+            self.gone.retain(|song| !listed.contains(song));
+        }
+        if let Some(back) = rest.iter().find(|song| self.gone.contains(song)) {
+            return Err(format!("{} left and came back to Next up", short(back)));
+        }
+        Ok(())
+    }
+
+    fn explain(&mut self, hand: &[Song]) -> Outcome {
+        let most = self.starting.min(self.wanted.len());
+        for started in 0..=most {
+            if self.wanted[started..] == *hand {
+                self.wanted.drain(..started);
+                self.starting -= started;
+                return Ok(());
+            }
+        }
+        for count in 1..=self.returning.len() {
+            let back = self.returning.iter().rev().take(count);
+            for started in 0..=most {
+                if back.clone().chain(&self.wanted[started..]).eq(hand) {
+                    self.returning.clear();
+                    self.wanted = hand.to_vec();
+                    self.starting -= started;
+                    return Ok(());
+                }
+            }
+        }
+        if self.old_go_last {
+            for started in 0..=most {
+                let (mut mine, mut theirs) = (self.wanted[started..].to_vec(), hand.to_vec());
+                mine.sort_unstable();
+                theirs.sort_unstable();
+                if mine == theirs {
+                    self.wanted = hand.to_vec();
+                    self.starting -= started;
+                    return Ok(());
+                }
+            }
+        }
+        Err(format!(
+            "Playing next shows {}, not {} (up to {most} may have started)",
+            shorts(hand),
+            shorts(&self.wanted),
+        ))
+    }
+
+    // Time
+
+    fn pass(&mut self, until: u64) -> Outcome {
+        loop {
+            let next = self
+                .due
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (at, order, _))| (*at, *order))
+                .map(|(index, (at, _, _))| (index, *at));
+            let frame = if self.calm { 700 } else { 250 };
+            let to = next
+                .map_or(until, |(_, at)| at.min(until))
+                .min(self.now + frame)
+                .max(self.now);
+            if to > self.now {
+                self.app.age(Duration::from_millis(to - self.now));
+                self.now = to;
+            }
+            if let Some((index, at)) = next
+                && at <= self.now
+            {
+                let (_, _, due) = self.due.remove(index);
+                self.happen(due);
+            }
+            self.app.tick(self.ctx);
+            self.collect();
+            self.look()?;
+            if self.now >= until && self.due.iter().all(|(at, _, _)| *at > self.now) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Takes what the app sent and puts it on its way.
+    fn collect(&mut self) {
+        while !self.app.actions.is_empty() {
+            for action in std::mem::take(&mut self.app.actions) {
+                self.app.apply(action, self.ctx);
+            }
+        }
+        for command in self.app.backend.take_player_commands() {
+            let at = (self.now + 1 + self.dice.below(20) as u64).max(self.commands_until);
+            self.commands_until = at;
+            self.later(at, Due::Engine(command));
+        }
+        for request in self.app.backend.take_sent_requests() {
+            match &request {
+                ApiRequest::PlaybackState { .. } | ApiRequest::Queue { .. } => {
+                    let mut at = self.now + self.delay() / 2;
+                    if self.mode == Mode::Mixed {
+                        // One lock holds the mixed queue, taken in turn.
+                        at = at.max(self.commands_until);
+                    }
+                    self.later(at, Due::Ask(request));
+                }
+                ApiRequest::AddToQueue { .. } | ApiRequest::AddManyToQueue { .. } => {
+                    // Assumed: an add never lands before a command given
+                    // earlier. The other way round happens.
+                    let at = (self.now + self.delay()).max(self.commands_until);
+                    let lane = if self.mode == Mode::Mixed {
+                        &mut self.commands_until
+                    } else {
+                        &mut self.writes_until
+                    };
+                    *lane = at.max(*lane);
+                    let at = *lane;
+                    self.later(at, Due::Change(request));
+                }
+                ApiRequest::Remote { .. }
+                | ApiRequest::ShufflePlay { .. }
+                | ApiRequest::Reshuffle { .. }
+                | ApiRequest::QueueJump { .. }
+                | ApiRequest::RemoveFromQueue { .. }
+                | ApiRequest::MoveInQueue { .. } => {
+                    if replaces(&request) {
+                        self.supersede();
+                    }
+                    let at = (self.now + self.delay()).max(self.commands_until);
+                    self.commands_until = at;
+                    self.later(at, Due::Change(request));
+                }
+                // Covers, names, Liked: nothing the queue waits for.
+                _ => {}
+            }
+        }
+    }
+
+    /// A newer choice drops the plays still on their way.
+    fn supersede(&mut self) {
+        let before = self.due.len();
+        self.unclaimed |= self
+            .due
+            .iter()
+            .any(|(_, _, due)| matches!(due, Due::Change(ApiRequest::QueueJump { .. })));
+        self.due
+            .retain(|(_, _, due)| !matches!(due, Due::Change(request) if replaces(request)));
+        if self.mode == Mode::Mixed && self.due.len() < before && self.dice.one_in(2) {
+            let at = self.now + self.delay();
+            let error = "A newer playback choice replaced this request";
+            self.later(
+                at,
+                Due::Answer(Box::new(ApiResponse::Remote {
+                    action: RemoteAction::Play,
+                    result: Err(ApiError::Network(error.into())),
+                })),
+            );
+        }
+    }
+
+    fn happen(&mut self, due: Due) {
+        match due {
+            Due::Engine(command) => {
+                self.note(|_| format!("  player: {}", brief(&command)));
+                self.engine(command);
+                self.remember();
+            }
+            Due::Heard(load) if load == self.load => {
+                let Some(position) = self.loading.take() else {
+                    return;
+                };
+                self.player.at(position, self.now);
+                let song = self.player.told().current.expect("a song loads");
+                self.heard.track = Some(LocalTrack {
+                    uri: song.into(),
+                    title: short(song).into(),
+                    duration_ms: LENGTH_MS,
+                    ..LocalTrack::default()
+                });
+                self.heard.track_sequence += 1;
+                self.heard.loading = false;
+                self.heard.loading_uri = None;
+                self.say_local();
+            }
+            Due::Heard(_) => {}
+            Due::Change(request) => {
+                self.note(|_| format!("  asked: {}", brief(&request)));
+                self.change(request);
+                self.remember();
+            }
+            Due::Ask(request) => self.ask(request),
+            Due::Local(mut state) => {
+                state.position_at = state.position_at.map(|_| Instant::now());
+                self.note(|_| {
+                    format!(
+                        "  local: {} {:?}, loading {:?}",
+                        state.track.as_ref().map_or("-", |track| short(&track.uri)),
+                        state.playback,
+                        state.loading_uri.as_deref().map(short)
+                    )
+                });
+                self.app.handle_local(*state);
+            }
+            Due::MixedPlayback(active) => {
+                self.note(|_| format!("  mixed: {active}"));
+                self.app.on_mixed_playback(active);
+            }
+            Due::SoloistChanged => self
+                .app
+                .on_soloist(crate::soloist::Update::Changed { queue: true }),
+            Due::Answer(response) => {
+                self.note(|_| format!("  answer: {}", answer(&response)));
+                self.app.handle_api(*response);
+            }
+        }
+        self.note(|session| format!("         app: {}", session.screen()));
+    }
+
+    fn screen(&self) -> String {
+        let current = self.app.current_track_uri();
+        let current = current.as_deref().map_or("-", short);
+        match self.shown() {
+            Some(rows) => {
+                let (hand, rest) = rows.split_at(self.app.queued_rows_len());
+                format!(
+                    "{current} | {} {}; holds {}",
+                    shorts(hand),
+                    shorts(rest),
+                    shorts(self.app.queued_by_hand())
+                )
+            }
+            None => format!("{current} | no list"),
+        }
+    }
+
+    fn remember(&mut self) {
+        let told = self.player.told();
+        self.note(|_| {
+            let rows: Vec<Song> = told.rows.iter().map(|(song, _)| *song).collect();
+            let (hand, rest) = rows.split_at(told.queued());
+            format!(
+                "         truth: {} | {} {}",
+                told.current.map_or("-", short),
+                shorts(hand),
+                shorts(&rest[..rest.len().min(LISTED)])
+            )
+        });
+        let position = self.player.position(self.now);
+        self.past.push((self.now, told, position));
+        if self.past.len() > 64 {
+            self.past.remove(0);
+        }
+    }
+
+    // The model's side
+
+    /// What was true at `at`.
+    fn recall(&self, at: u64) -> (Told, u32) {
+        let mut past = self.past.iter().rev();
+        let found = past.find(|(when, _, _)| *when <= at);
+        let (_, told, position) = found.unwrap_or(&self.past[0]);
+        (told.clone(), *position)
+    }
+
+    fn ask(&mut self, request: ApiRequest) {
+        let lag = if self.calm || self.player.mixed.is_some() || !self.dice.one_in(4) {
+            0
+        } else {
+            self.dice.below(1_200) as u64
+        };
+        let seen = self.now.saturating_sub(lag);
+        let lost = !self.calm && self.dice.one_in(12);
+        let twice = self.dice.one_in(15);
+        let failed = || ApiError::Network("the answer was lost".into());
+        let responses: Vec<ApiResponse> = match request {
+            ApiRequest::Queue { seq } => {
+                // Spotify never takes back what it has said already.
+                self.asked_queue = self.asked_queue.max(seen);
+                let (told, _) = self.recall(self.asked_queue);
+                let queue = Queue {
+                    currently_playing: told.current.map(item),
+                    queue: told.listed().into_iter().map(item).collect(),
+                };
+                let result = || {
+                    if lost {
+                        Err(failed())
+                    } else {
+                        Ok(queue.clone())
+                    }
+                };
+                let mixed = self.player.mixed.is_some();
+                let answer = || match result() {
+                    // The mixed queue is Spotifast's own and marks its rows.
+                    Ok(queue) if mixed => ApiResponse::MixedQueue {
+                        seq,
+                        by_hand: told.hand().len(),
+                        queue,
+                    },
+                    result => ApiResponse::Queue { seq, result },
+                };
+                std::iter::repeat_with(answer).take(2).collect()
+            }
+            ApiRequest::PlaybackState { seq } => {
+                self.asked_state = self.asked_state.max(seen);
+                let (told, then) = self.recall(self.asked_state);
+                let position = if lag == 0 {
+                    self.player.position(self.now)
+                } else {
+                    then
+                };
+                let device = if self.mode == Mode::BuiltIn {
+                    Device {
+                        id: Some("here".into()),
+                        ..Device::default()
+                    }
+                } else {
+                    own_device()
+                };
+                let state = told.current.map(|song| PlaybackState {
+                    device: Some(device),
+                    repeat_state: told.repeat.api_name().into(),
+                    shuffle_state: told.shuffle,
+                    context: told.context.map(|uri| Context {
+                        uri: uri.into(),
+                        kind: "playlist".into(),
+                    }),
+                    progress_ms: Some(position),
+                    is_playing: told.playing,
+                    item: Some(item(song)),
+                    ..PlaybackState::default()
+                });
+                let result = || {
+                    if lost {
+                        Err(failed())
+                    } else {
+                        Ok(state.clone())
+                    }
+                };
+                let answer = || ApiResponse::PlaybackState {
+                    seq,
+                    result: result(),
+                };
+                std::iter::repeat_with(answer).take(2).collect()
+            }
+            _ => unreachable!("only questions are asked"),
+        };
+        // Now and then the same answer comes twice.
+        for response in responses.into_iter().take(1 + usize::from(twice)) {
+            let at = self.now + self.delay();
+            self.later(at, Due::Answer(Box::new(response)));
+        }
+    }
+
+    fn engine(&mut self, command: PlayerCommand) {
+        let now = self.now;
+        match command {
+            PlayerCommand::Toggle => {
+                if self.player.spotify.current.is_none() || self.heard.playback == Playback::Stopped
+                {
+                    return;
+                }
+                let position = self.player.position(now);
+                self.player.at(position, now);
+                self.player.playing = !self.player.playing;
+                if self.loading.is_none() {
+                    self.say_local();
+                }
+            }
+            PlayerCommand::Next => {
+                if self.player.spotify.advance() {
+                    self.load_song(0);
+                } else {
+                    self.stop();
+                }
+            }
+            PlayerCommand::Previous => {
+                if self.player.spotify.current.is_none() {
+                    return;
+                }
+                if self.player.position(now) >= 3_000 {
+                    self.player.at(0, now);
+                    self.say_local();
+                } else if self.player.spotify.back() {
+                    self.load_song(0);
+                } else {
+                    self.player.spotify.settle_at(0);
+                    if self.player.spotify.repeat_context {
+                        self.load_song(0);
+                    } else {
+                        self.stop();
+                    }
+                }
+            }
+            PlayerCommand::ClearQueue => self.player.spotify.clear_queued(),
+            PlayerCommand::AddToQueue(uri) => self.player.spotify.queue(known(&uri)),
+            PlayerCommand::RemoveNextTrack { index, uri } => {
+                self.player.spotify.remove(index, known(&uri));
+            }
+            PlayerCommand::Seek(position) => {
+                self.player.at(position, now);
+                self.say_local();
+            }
+            PlayerCommand::Shuffle(on) => {
+                self.player.spotify.set_shuffle(on, &mut self.dice);
+                self.say_local();
+            }
+            PlayerCommand::Repeat(mode) => {
+                self.player.spotify.set_repeat(mode);
+                self.say_local();
+            }
+            PlayerCommand::Load(spec) => {
+                let (context, songs) = match &spec.context_uri {
+                    Some(uri) if uri.starts_with("spotify:track:") => {
+                        (Some(known(uri)), vec![known(uri)])
+                    }
+                    Some(uri) => {
+                        let songs = songs_of(uri).iter().copied();
+                        (
+                            Some(known(uri)),
+                            songs.filter(|song| !is_local(song)).collect(),
+                        )
+                    }
+                    None => (None, spec.uris.iter().map(|uri| known(uri)).collect()),
+                };
+                let start = match &spec.offset_uri {
+                    Some(uri) => Some(songs.iter().position(|song| song == uri).unwrap_or(0)),
+                    None => spec.offset_index.map(|at| at as usize),
+                };
+                let repeat = spec.repeat.unwrap_or(self.heard.repeat);
+                let modes = (spec.shuffle.unwrap_or(false), repeat);
+                self.player
+                    .spotify
+                    .load(context, songs, start, modes, &mut self.dice);
+                self.player.playing = spec.play;
+                self.load_song(spec.position_ms);
+            }
+            PlayerCommand::Volume(_) | PlayerCommand::VolumePreview(_) => {}
+            PlayerCommand::Transfer => unreachable!("nothing is transferred here"),
+        }
+    }
+
+    fn load_song(&mut self, position: u32) {
+        self.load += 1;
+        self.loading = Some(position);
+        self.player.at(position, self.now);
+        self.heard.loading = true;
+        self.heard.loading_uri = self.player.told().current.map(String::from);
+        if self.heard.playback == Playback::Stopped {
+            self.heard.playback = Playback::Loading;
+        }
+        self.say_local();
+        let at = self.now + self.delay();
+        self.later(at, Due::Heard(self.load));
+    }
+
+    fn stop(&mut self) {
+        self.load += 1;
+        self.loading = None;
+        self.player.playing = false;
+        self.player.at(0, self.now);
+        self.heard.loading = false;
+        self.heard.loading_uri = None;
+        self.heard.playback = Playback::Stopped;
+        self.say_local();
+    }
+
+    fn say_local(&mut self) {
+        let told = self.player.told();
+        self.heard.shuffle = told.shuffle;
+        self.heard.repeat = told.repeat;
+        self.heard.position_ms = self.player.position(self.now);
+        self.heard.position_at = None;
+        if self.loading.is_none() && self.heard.playback != Playback::Stopped {
+            self.heard.playback = if self.player.playing {
+                self.heard.position_at = Some(Instant::now());
+                Playback::Playing
+            } else {
+                Playback::Paused
+            };
+        }
+        let at = (self.now + 1 + self.dice.below(40) as u64).max(self.local_until);
+        self.local_until = at;
+        self.later(at, Due::Local(Box::new(self.heard.clone())));
+    }
+
+    fn change(&mut self, request: ApiRequest) {
+        let now = self.now;
+        let before = self.player.told();
+        let done = |done: bool| {
+            done.then_some(())
+                .ok_or_else(|| ApiError::Network("The queue changed.".into()))
+        };
+        let play = |result| ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result,
+        };
+        let response = match request {
+            ApiRequest::Remote {
+                action: RemoteAction::Play,
+                play: Some(request),
+                ..
+            } => {
+                self.start(request, false);
+                play(Ok(()))
+            }
+            ApiRequest::ShufflePlay {
+                play: request,
+                shuffle,
+                ..
+            } => {
+                self.start(request, shuffle);
+                play(Ok(()))
+            }
+            ApiRequest::QueueJump { index, uri, .. } => {
+                let song = known(&uri);
+                let jumped = match &mut self.player.mixed {
+                    Some(mixed) => {
+                        let rows: Vec<Song> = mixed.line.upcoming().map(|row| row.song).collect();
+                        let named = [(index, song.to_owned())];
+                        let at = crate::mixed_queue::moved_up(&named, &rows)
+                            .first()
+                            .copied()
+                            .or_else(|| rows.iter().position(|row| *row == song));
+                        if index == 0
+                            && rows.first() != Some(&song)
+                            && mixed.line.current().song == song
+                        {
+                            // It started by itself before the click arrived.
+                            true
+                        } else {
+                            mixed.finished = false;
+                            at.is_some_and(|at| mixed.line.jump(at))
+                        }
+                    }
+                    None => self.player.spotify.jump(index, song),
+                };
+                if jumped {
+                    self.player.playing = true;
+                    self.player.at(0, now);
+                }
+                self.unclaimed |= !jumped;
+                play(done(jumped))
+            }
+            ApiRequest::Remote {
+                action,
+                flag,
+                repeat,
+                position_ms,
+                ..
+            } => {
+                self.remote(action, flag, &repeat, position_ms);
+                let result = Ok(());
+                ApiResponse::Remote { action, result }
+            }
+            ApiRequest::Reshuffle { .. } => {
+                let dice = &mut self.dice;
+                match &mut self.player.mixed {
+                    Some(mixed) => {
+                        mixed.line.deal_ahead(|rows| dice.deal(rows));
+                        mixed.shuffle = true;
+                    }
+                    None => {
+                        self.player.spotify.set_shuffle(false, dice);
+                        self.player.spotify.set_shuffle(true, dice);
+                    }
+                }
+                ApiResponse::Remote {
+                    action: RemoteAction::Shuffle,
+                    result: Ok(()),
+                }
+            }
+            ApiRequest::RemoveFromQueue { rows, .. } => {
+                let mut held: Vec<usize> = Vec::new();
+                if let Some(mixed) = &mut self.player.mixed {
+                    let line: Vec<Song> = mixed.line.upcoming().map(|row| row.song).collect();
+                    held = crate::mixed_queue::moved_up(&rows, &line);
+                    held.sort_unstable();
+                    held.dedup();
+                    for index in held.iter().rev() {
+                        mixed.line.remove(*index);
+                    }
+                }
+                ApiResponse::QueueRemoved {
+                    result: done(!held.is_empty()),
+                }
+            }
+            ApiRequest::MoveInQueue { from, to, uri, .. } => {
+                let moved = self.player.mixed.as_mut().is_some_and(|mixed| {
+                    let manual = mixed.line.manual_len();
+                    let row = mixed.line.upcoming().nth(from).map(|row| row.song);
+                    from < manual
+                        && to <= manual
+                        && row == Some(known(&uri))
+                        && mixed.line.move_manual(from, to)
+                });
+                ApiResponse::QueueMoved {
+                    result: done(moved),
+                }
+            }
+            ApiRequest::AddToQueue { uri, label, .. } => {
+                let added = self.add(known(&uri));
+                ApiResponse::QueueAdded {
+                    label,
+                    result: done(added),
+                }
+            }
+            ApiRequest::AddManyToQueue { request, uris, .. } => {
+                let added = uris.iter().take_while(|uri| self.add(known(uri))).count();
+                ApiResponse::QueueBatchAdded {
+                    request,
+                    added,
+                    result: done(added == uris.len()),
+                }
+            }
+            _ => unreachable!("only changes are made here"),
+        };
+        if self.player.mixed.is_none() && self.player.told() != before {
+            let at = now + 20 + self.delay() / 2;
+            self.later(at, Due::SoloistChanged);
+        }
+        let at = now + self.delay();
+        self.later(at, Due::Answer(Box::new(response)));
+    }
+
+    fn add(&mut self, song: Song) -> bool {
+        match &mut self.player.mixed {
+            Some(mixed) => mixed.line.add(Row { song, hand: true }),
+            None if is_local(song) => {
+                // Spotify's queue refuses local files. The app offers one
+                // only until it hears that the mixed queue has ended.
+                assert!(self.mode == Mode::Mixed, "a local file queued on Spotify");
+                self.files_may_go = true;
+                self.old_go_last = true;
+                return false;
+            }
+            None => self.player.spotify.queue(song),
+        }
+        true
+    }
+
+    fn start(&mut self, request: PlayRequest, shuffle: bool) {
+        let now = self.now;
+        let context = request.context_uri.as_deref().map(known);
+        let songs: Vec<Song> = match context {
+            Some(context) if request.uris.is_empty() => songs_of(context).to_vec(),
+            _ => request.uris.iter().map(|uri| known(uri)).collect(),
+        };
+        assert!(!songs.is_empty(), "a play of nothing");
+        let start = request.offset_position.map(|at| at as usize).or_else(|| {
+            let uri = request.offset_uri.as_deref()?;
+            songs.iter().position(|song| *song == uri)
+        });
+        self.player.playing = true;
+        if self.mode == Mode::Mixed && songs.iter().any(|song| is_local(song)) {
+            let rows = songs.iter().map(|song| Row { song, hand: false });
+            let mut line = Line::new(rows.collect(), start.unwrap_or(0)).expect("a song to start");
+            let queued: Vec<Row> = match self.player.mixed.take() {
+                Some(previous) => previous.line.into_manual(),
+                None => {
+                    let queued = self.player.told().hand().into_iter();
+                    self.player.spotify = Player::new(self.mode).spotify;
+                    queued.map(|song| Row { song, hand: true }).collect()
+                }
+            };
+            line.repeat = match request.repeat.as_deref() {
+                Some("track") => Repeat::Track,
+                Some("context") => Repeat::Context,
+                _ => Repeat::Off,
+            };
+            queued.into_iter().for_each(|row| line.add(row));
+            let mut mixed = MixedPlayer {
+                line,
+                context,
+                shuffle,
+                finished: false,
+            };
+            if shuffle {
+                mixed.set_shuffle(true, &mut self.dice);
+                if let Some(upcoming) = &request.upcoming {
+                    let same = |row: &Row, uri: &String| row.song == uri.as_str();
+                    mixed.line.put_first(upcoming, same);
+                }
+            }
+            self.player.mixed = Some(mixed);
+            self.player.at(request.position_ms, now);
+            self.later(now + 5, Due::MixedPlayback(true));
+            self.later(now + 5, Due::SoloistChanged);
+            return;
+        }
+        // After reopening, too: the app still holds those of a mixed queue.
+        self.files_may_go |= self.mode == Mode::Mixed;
+        if self.player.mixed.take().is_some() {
+            self.old_go_last = true;
+            self.later(now + 5, Due::MixedPlayback(false));
+        }
+        let modes = (shuffle, self.player.told().repeat);
+        self.player
+            .spotify
+            .load(context, songs, start, modes, &mut self.dice);
+        self.player.at(request.position_ms, now);
+    }
+
+    fn remote(&mut self, action: RemoteAction, flag: bool, repeat: &str, position: u32) {
+        let now = self.now;
+        let place = self.player.position(now);
+        let dice = &mut self.dice;
+        let mut restart = None;
+        match (action, &mut self.player.mixed) {
+            (RemoteAction::Next, Some(mixed)) => {
+                mixed.finished = !mixed.line.advance(false);
+                self.player.playing = !mixed.finished;
+                restart = Some(0);
+            }
+            (RemoteAction::Next, None) => {
+                // Assumed: Next past the end stops there.
+                self.player.playing = self.player.spotify.advance();
+                restart = Some(0);
+            }
+            (RemoteAction::Previous, Some(mixed)) => {
+                if std::mem::take(&mut mixed.finished) {
+                    self.player.playing = true;
+                }
+                if place <= 3_000 {
+                    let left = *mixed.line.current();
+                    if mixed.line.previous() && left.hand {
+                        self.returning.push(left.song);
+                    }
+                }
+                restart = Some(0);
+            }
+            (RemoteAction::Previous, None) => {
+                if place <= 3_000 {
+                    self.player.spotify.back();
+                }
+                restart = Some(0);
+            }
+            (RemoteAction::Play | RemoteAction::Pause, mixed) => {
+                let playing = action == RemoteAction::Play;
+                let over = mixed
+                    .as_mut()
+                    .is_some_and(|mixed| playing && std::mem::take(&mut mixed.finished));
+                restart = Some(if over { 0 } else { place });
+                let empty = mixed.is_none() && self.player.spotify.current.is_none();
+                self.player.playing = playing && !empty;
+            }
+            (RemoteAction::Seek, _) => restart = Some(position),
+            (RemoteAction::Shuffle, Some(mixed)) => mixed.set_shuffle(flag, dice),
+            (RemoteAction::Shuffle, None) => self.player.spotify.set_shuffle(flag, dice),
+            (RemoteAction::Repeat, Some(mixed)) => {
+                mixed.line.repeat = match RepeatMode::from_api(repeat) {
+                    RepeatMode::Off => Repeat::Off,
+                    RepeatMode::Context => Repeat::Context,
+                    RepeatMode::Track => Repeat::Track,
+                };
+            }
+            (RemoteAction::Repeat, None) => {
+                self.player.spotify.set_repeat(RepeatMode::from_api(repeat));
+            }
+            (RemoteAction::Volume { .. }, _) => {}
+        }
+        if let Some(position) = restart {
+            self.player.at(position, now);
+        }
+    }
+
+    fn song_ends(&mut self) {
+        if !self.player.playing || self.loading.is_some() {
+            return;
+        }
+        let before = self.player.told().hand().len();
+        if self.mode == Mode::BuiltIn {
+            if self.player.spotify.repeat_track || self.player.spotify.advance() {
+                self.load_song(0);
+            } else {
+                self.stop();
+            }
+        } else if let Some(mixed) = &mut self.player.mixed {
+            if !mixed.line.advance(true) {
+                mixed.finished = true;
+                self.player.playing = false;
+            }
+            self.player.at(0, self.now);
+            self.later(self.now + 5, Due::MixedPlayback(true));
+            self.later(self.now + 5, Due::SoloistChanged);
+        } else {
+            if !self.player.spotify.repeat_track {
+                self.player.playing = self.player.spotify.advance();
+            }
+            self.player.at(0, self.now);
+            let at = self.now + 20 + self.delay() / 2;
+            self.later(at, Due::SoloistChanged);
+        }
+        self.unsure = true;
+        // A move names its row by its place, which just moved.
+        self.raced |= self
+            .due
+            .iter()
+            .any(|(_, _, due)| matches!(due, Due::Change(ApiRequest::MoveInQueue { .. })));
+        self.starting += before.saturating_sub(self.player.told().hand().len());
+        self.remember();
+    }
+
+    // The listener's side
+
+    fn act(&mut self, act: Act) -> Outcome {
+        let rows = self.shown().unwrap_or_default();
+        let queued = self.app.queued_rows_len();
+        let label = |song: Song| short(song).to_string();
+        if !self.started
+            && !matches!(
+                act,
+                Act::Start(..) | Act::StartHeader(_) | Act::ShufflePlay(_)
+            )
+        {
+            // What a player does with a queue before it ever played is not
+            // written down anywhere here.
+            return Ok(());
+        }
+        // A song started that the app has not heard of yet.
+        let behind = self.starting > 0
+            // Nor which queued song Previous put back.
+            || (self.mode == Mode::Mixed && self.unsure && self.gone_back);
+        // Adding the very song that has just started, unheard of as well.
+        let unheard = self.player.told().current;
+        let unheard = unheard.filter(|song| self.app.current_track_uri().as_deref() != Some(*song));
+        let resuming = self.app.resume_only();
+        match act {
+            Act::Wait => {}
+            Act::Next => {
+                if self.mode == Mode::Mixed && !resuming {
+                    // Pressed before the mixed queue gives way, it takes the
+                    // top song off while the queue is being handed over.
+                    let mut due = self.due.iter();
+                    self.raced |= due
+                        .any(|(_, _, due)| matches!(due, Due::Change(change) if replaces(change)));
+                    // Previous has yet to say which queued song waits again.
+                    self.raced |= self.unsure && self.gone_back;
+                }
+                self.apply(Action::Next);
+                // The top row goes at once, or when the app learns what plays.
+                if !resuming {
+                    self.starting += usize::from(!self.wanted.is_empty());
+                    self.went(&rows, queued);
+                }
+            }
+            Act::Previous => {
+                self.gone.clear();
+                self.unsure = true;
+                self.gone_back = true;
+                self.apply(Action::Previous);
+            }
+            Act::TogglePlay => self.apply(Action::TogglePlay),
+            Act::ToggleShuffle => {
+                self.gone.clear();
+                self.unsure = true;
+                self.apply(Action::ToggleShuffle);
+            }
+            Act::ShuffleQueue => {
+                if self.app.can_shuffle_queue() {
+                    self.unsure = true;
+                    if !self.app.mixed_playback {
+                        // Spotify deals the whole playlist again.
+                        self.gone.clear();
+                    }
+                    self.apply(Action::ShuffleQueue);
+                }
+            }
+            Act::Repeat(roll) => {
+                self.gone.clear();
+                self.unsure = true;
+                let modes = [RepeatMode::Off, RepeatMode::Context, RepeatMode::Track];
+                self.apply(Action::SetRepeat(modes[roll % 3]));
+            }
+            Act::Add(roll) => {
+                let song = QUEUED[roll % QUEUED.len()];
+                if self.may_add(&[song]) {
+                    self.apply(Action::AddToQueue {
+                        uri: song.into(),
+                        label: label(song),
+                    });
+                    self.wanted.push(song);
+                    self.raced |= unheard == Some(song);
+                }
+            }
+            Act::AddMany(roll) => {
+                // The same song twice in one choice is wanted twice.
+                let picked = [roll, roll / 7, roll].map(|roll| QUEUED[roll % QUEUED.len()]);
+                if self.may_add(&picked) {
+                    let songs = picked.iter().map(|s| (s.to_string(), label(s))).collect();
+                    self.apply(Action::QueueMany { songs });
+                    self.wanted.extend(picked);
+                    self.raced |= unheard.is_some_and(|song| picked.contains(&song));
+                }
+            }
+            Act::PlayNext(roll) | Act::Insert(roll, _) => {
+                let song = QUEUED[roll % QUEUED.len()];
+                if self.app.queue_locally_reorderable() && self.may_add(&[song]) {
+                    let items = vec![item(song)];
+                    let position = match act {
+                        Act::Insert(_, at) => at % (queued + 1),
+                        _ => 0,
+                    };
+                    self.apply(match act {
+                        Act::PlayNext(_) => Action::PlayNext { items },
+                        _ => Action::InsertInQueue { items, position },
+                    });
+                    self.raced |= behind;
+                    self.wanted.insert(position.min(self.wanted.len()), song);
+                }
+            }
+            Act::Remove(roll) => {
+                let index = roll % rows.len().max(1);
+                if self.app.can_remove_from_queue(index) {
+                    self.apply(Action::RemoveFromQueue {
+                        rows: vec![(index, rows[index].into())],
+                    });
+                    self.raced |= behind;
+                    if index < queued.min(self.wanted.len()) {
+                        self.wanted.remove(index);
+                    }
+                }
+            }
+            Act::Move(from, to) => {
+                let (from, to) = (from % queued.max(1), to % (queued + 1));
+                if self.app.queued_rows_movable()
+                    && queued == self.wanted.len()
+                    && queued > 1
+                    && to != from
+                    && to != from + 1
+                {
+                    self.apply(Action::MoveInQueue { from, to });
+                    self.raced |= behind;
+                    let song = self.wanted.remove(from);
+                    let at = if to > from { to - 1 } else { to };
+                    self.wanted.insert(at, song);
+                }
+            }
+            Act::Clear => {
+                if self.app.can_clear_queue() {
+                    self.apply(Action::ClearQueue);
+                    self.raced |= behind;
+                    self.wanted.clear();
+                }
+            }
+            Act::Undo => self.undo(),
+            Act::ClickRow(roll) => {
+                if !rows.is_empty() {
+                    let index = roll % rows.len();
+                    // The row may name a song that has started by now.
+                    self.raced |= behind;
+                    self.gone.clear();
+                    self.unsure = true;
+                    let alone = self.app.plays_rows_alone();
+                    // A row of the old playlist, clicked before the new one
+                    // is listed, names nothing the player can look for.
+                    self.unclaimed |= !alone && self.unsure_rows() && index >= queued;
+                    self.apply(Action::PlayFromRow {
+                        context: RowContext::Queue,
+                        uri: rows[index].into(),
+                        index: index as u32,
+                    });
+                    if alone {
+                        self.wanted.clear();
+                    } else if self.shown().is_some_and(|now| now != rows) {
+                        let skipped = (index + 1).min(self.wanted.len());
+                        self.wanted.drain(..skipped);
+                        self.starting = self.starting.min(self.wanted.len());
+                    }
+                }
+            }
+            Act::Start(roll, place) => {
+                let context = self.context(roll);
+                let songs = songs_of(context);
+                let at = place % songs.len();
+                self.starts(Action::PlayContext {
+                    uri: context.into(),
+                    offset_uri: Some(songs[at].into()),
+                    offset_index: None,
+                });
+            }
+            Act::StartHeader(roll) => {
+                let uri = self.context(roll).into();
+                self.starts(Action::PlayContext {
+                    uri,
+                    offset_uri: None,
+                    offset_index: None,
+                });
+            }
+            Act::ShufflePlay(roll) => {
+                let context = self.context(roll);
+                self.starts(Action::ShufflePlay(context.into()));
+            }
+            Act::SongEnds => self.song_ends(),
+            Act::Reopen => self.reopen(),
+        }
+        self.collect();
+        self.note(|session| format!("         app: {}", session.screen()));
+        self.look()
+    }
+
+    fn apply(&mut self, action: Action) {
+        self.app.apply(action, self.ctx);
+    }
+
+    /// Whether the rows on show are those of a playlist played before.
+    fn unsure_rows(&self) -> bool {
+        let rows = self.shown().unwrap_or_default();
+        let told = self.player.told().listed();
+        rows[self.app.queued_rows_len()..]
+            .iter()
+            .any(|song| !told.contains(song))
+    }
+
+    /// The context row Next took must not return by itself.
+    fn went(&mut self, rows: &[Song], queued: usize) {
+        if queued == 0
+            && !self.unsure
+            && let Some((top, rest)) = rows.split_first()
+            && !rest.contains(top)
+            && self.player.told().repeat == RepeatMode::Off
+            && self.shown().is_some_and(|now| now.len() + 1 == rows.len())
+        {
+            self.gone.push(top);
+        }
+    }
+
+    fn undo(&mut self) {
+        let undo = self.app.toasts.iter().position(|toast| {
+            let action = toast.action.as_ref().map(|button| &button.action);
+            matches!(action, Some(Action::RestoreQueue { .. }))
+        });
+        let Some(Action::RestoreQueue { songs }) = undo
+            .and_then(|at| self.app.toasts.remove(at).action)
+            .map(|button| button.action)
+        else {
+            return;
+        };
+        for (uri, _) in &songs {
+            let song = known(uri);
+            if self.app.can_queue(song) {
+                self.wanted.push(song);
+                self.added_at.insert(song, self.now);
+            }
+        }
+        self.apply(Action::RestoreQueue { songs });
+    }
+
+    fn context(&self, roll: usize) -> Song {
+        if self.mode != Mode::Mixed {
+            return CONTEXTS[roll % 4].0;
+        }
+        // Most plays are of a playlist with local files.
+        match roll % 8 {
+            0..=2 => MIXED,
+            3..=4 => MIXED_REPEATS,
+            other => [PLAYLIST, REPEATS, ALBUM][other - 5],
+        }
+    }
+
+    /// Whether these songs can be queued now, and noted as queued.
+    fn may_add(&mut self, songs: &[Song]) -> bool {
+        let refused = songs.iter().any(|song| !self.app.can_queue(song))
+            || self.wanted.len() > 12
+            // What Spotify does with an add while no player is active is not
+            // written down anywhere here.
+            || (self.mode == Mode::BuiltIn && !self.app.local.is_active())
+            // A second click within a moment is a double click, which
+            // counts once.
+            || songs.iter().any(|song| {
+                let at = self.added_at.get(song);
+                at.is_some_and(|at| self.now - at < 1_700)
+            })
+            // The app counts that moment from Spotify's confirmation.
+            || songs.iter().any(|song| {
+                let at = self.added_at.get(song);
+                let mut pending = self.app.pending_queue_adds.iter();
+                at.is_some_and(|at| self.now - at < 8_000)
+                    && pending.any(|add| {
+                        add.item.uri() == *song && add.at.elapsed() < QUEUE_ADD_DEBOUNCE
+                    })
+            });
+        if !refused {
+            let now = self.now;
+            self.added_at.extend(songs.iter().map(|song| (*song, now)));
+        }
+        !refused
+    }
+
+    fn starts(&mut self, action: Action) {
+        self.saved_may_go |= !self.app.resume_queue.is_empty();
+        // One that still waited for its song is never sent.
+        self.unclaimed |= !self.app.skips_after_adds.is_empty();
+        self.gone.clear();
+        self.unsure = true;
+        self.started = true;
+        self.apply(action);
+    }
+
+    fn reopen(&mut self) {
+        let hand = match self.shown() {
+            Some(mut rows) => {
+                rows.truncate(self.app.queued_rows_len());
+                rows
+            }
+            None => {
+                let hand = self.app.queued_by_hand().iter();
+                hand.map(|song| known(song)).collect()
+            }
+        };
+        self.app.save_session();
+        self.app.flush_files();
+        self.app.backend.shutdown();
+        self.app = open(self.mode, self.root);
+        self.due.clear();
+        self.commands_until = self.now;
+        self.writes_until = self.now;
+        self.local_until = self.now;
+        self.load += 1;
+        self.loading = None;
+        // Soloist opens on its last song, paused, with nothing ahead.
+        let last = self.player.told().current.filter(|song| !is_local(song));
+        self.player = Player::new(self.mode);
+        if self.mode != Mode::BuiltIn {
+            let spotify = &mut self.player.spotify;
+            spotify.original = last.into_iter().collect();
+            spotify.unshuffle();
+            spotify.current = spotify.order.first().copied();
+            spotify.fill = 1;
+        }
+        self.heard = self.app.local.clone();
+        self.past = vec![(self.now, self.player.told(), 0)];
+        self.asked_queue = self.now;
+        self.asked_state = self.now;
+        self.saved = hand.len();
+        self.wanted = hand;
+        self.starting = 0;
+        self.returning.clear();
+        self.gone.clear();
+        self.unsure = true;
+        self.started = self.app.resume_track.is_some();
+        self.saved_may_go = false;
+        self.files_may_go = false;
+        self.old_go_last = false;
+        self.unclaimed = false;
+        self.split_unclear = false;
+        self.gone_back = false;
+        self.was_loaded = self.app.queue.get().is_some();
+        self.added_at.clear();
+    }
+
+    /// Everything on its way arrives, and nothing else happens for a while.
+    fn settle(&mut self) -> Outcome {
+        self.calm = true;
+        self.pass(self.now + 45_000)?;
+        self.calm = false;
+        self.compare()
+    }
+
+    fn compare(&mut self) -> Outcome {
+        if self.app.now_playing_live().is_none() {
+            // Nothing plays: the list is what was saved.
+            return Ok(());
+        }
+        if !self.app.resume_queue.is_empty() {
+            // Nothing has played since the app opened: the songs still wait.
+            if !self.raced && !self.unclaimed && self.app.resume_queue != self.wanted {
+                let kept = shorts(&self.wanted);
+                return Err(format!("the saved {kept} changed while nothing played"));
+            }
+            return Ok(());
+        }
+        let told = self.player.told();
+        let hand = told.hand();
+        // The rows may not have told which of the same songs started.
+        let most = self.starting.min(self.wanted.len());
+        let started = (0..=most).any(|started| self.wanted[started..] == hand);
+        let kept = self.wanted == hand || (self.split_unclear && started);
+        if !self.raced && !self.unclaimed && !kept {
+            return Err(format!(
+                "{} were queued and wait, but the player holds {}",
+                shorts(&self.wanted),
+                shorts(&hand)
+            ));
+        }
+        self.wanted.clone_from(&hand);
+        self.starting = 0;
+        self.returning.clear();
+        // With the playing song queued as well, the rows may be right and the
+        // split between them a copy off: answers do not mark queued rows.
+        self.split_unclear |= std::mem::take(&mut self.raced)
+            && (told.current.is_some_and(|song| hand.contains(&song))
+                // Or the playlist's next song is one the app had queued.
+                || told.listed().get(hand.len()).is_some_and(|song| {
+                    self.app.manual_queue.iter().any(|queued| queued == song)
+                }));
+        self.split_unclear &= !hand.is_empty() || !self.app.manual_queue.is_empty();
+        self.gone_back = false;
+        self.saved_may_go = false;
+        self.files_may_go = false;
+        self.old_go_last = false;
+        let shown = self.shown().unwrap_or_default();
+        let mut played_once: Vec<PlayableItem> = told
+            .listed()
+            .into_iter()
+            .map(crate::mixed_playback::item_from_uri)
+            .collect();
+        if told.repeat == RepeatMode::Off && self.player.mixed.is_none() {
+            // librespot can deal the list again with Repeat off. The app
+            // takes that for padding and hides it.
+            let current = told.current.unwrap_or_default();
+            App::drop_wraparound(&mut played_once, told.queued(), current);
+        }
+        let played_once: Vec<Song> = played_once.iter().map(|row| known(row.uri())).collect();
+        if shown != told.listed() && shown != played_once {
+            return Err(format!(
+                "the list settled on {}, but {} play",
+                shorts(&shown),
+                shorts(&told.listed())
+            ));
+        }
+        if self.unclaimed || self.split_unclear {
+            return Ok(());
+        }
+        if self.app.queued_by_hand() != hand {
+            return Err(format!(
+                "the app holds {} as queued, the player {}",
+                shorts(self.app.queued_by_hand()),
+                shorts(&hand)
+            ));
+        }
+        if self.app.queued_rows_len() != told.queued() {
+            return Err(format!(
+                "Playing next holds {} rows of {}, not {}",
+                self.app.queued_rows_len(),
+                shorts(&shown),
+                told.queued()
+            ));
+        }
+        if self.app.current_track_uri().as_deref() != told.current {
+            return Err(format!(
+                "{:?} shows as playing, not {:?}",
+                self.app.current_track_uri(),
+                told.current
+            ));
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, script: &[Step]) -> Outcome {
+        for (index, step) in script.iter().enumerate() {
+            self.dice = Dice::new(step.luck);
+            seed_dice(step.luck);
+            self.note(|_| format!("step {index}: {:?}", step.act));
+            self.act(step.act)
+                .and_then(|()| self.pass(self.now + step.then))
+                .and_then(|()| {
+                    // Now and then the listener only listens.
+                    if step.luck % 7 == 0 {
+                        self.settle()
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|error| format!("after step {index} ({:?}): {error}", step.act))?;
+        }
+        self.dice = Dice::new(99);
+        self.settle()
+            .map_err(|error| format!("at the end: {error}"))
+    }
+}
+
+fn replaces(request: &ApiRequest) -> bool {
+    matches!(
+        request,
+        ApiRequest::Remote {
+            action: RemoteAction::Play,
+            play: Some(_),
+            ..
+        } | ApiRequest::ShufflePlay { .. }
+            | ApiRequest::QueueJump { .. }
+    )
+}
+
+fn brief(value: &impl std::fmt::Debug) -> String {
+    let text = format!("{value:?}");
+    let end = text.find("local_playlist").unwrap_or(text.len());
+    text[..end].chars().take(220).collect()
+}
+
+fn answer(response: &ApiResponse) -> String {
+    match response {
+        ApiResponse::Queue {
+            seq,
+            result: Ok(queue),
+        }
+        | ApiResponse::MixedQueue { seq, queue, .. } => {
+            let current = queue.currently_playing.as_ref();
+            let rows: Vec<&str> = queue.queue.iter().map(PlayableItem::uri).collect();
+            format!(
+                "Queue {seq}: {} | {}",
+                current.map_or("-", |item| short(item.uri())),
+                shorts(&rows)
+            )
+        }
+        ApiResponse::PlaybackState {
+            seq,
+            result: Ok(Some(state)),
+        } => {
+            let current = state.item.as_ref();
+            format!(
+                "State {seq}: {} playing {}",
+                current.map_or("-", |item| short(item.uri())),
+                state.is_playing
+            )
+        }
+        other => brief(other),
+    }
+}
+
+/// Plays one session, and says what went wrong with the log that led there.
+fn play(
+    mode: Mode,
+    script: &[Step],
+    root: &std::path::Path,
+    ctx: &egui::Context,
+    log: bool,
+) -> Result<(), (String, Vec<String>)> {
+    // A folder of its own: the last app may still be writing to the others.
+    static FOLDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let folder = FOLDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = &root.join(folder.to_string());
+    let mut session = Session::new(mode, root, ctx);
+    session.log = log.then(Vec::new);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run(script)))
+        .unwrap_or_else(|panic| {
+            let text = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+            Err(format!("panicked: {}", text.unwrap_or_default()))
+        });
+    session.app.backend.shutdown();
+    let log = session.log.take().unwrap_or_default();
+    drop(session);
+    let _ = std::fs::remove_dir_all(root);
+    outcome.map_err(|error| (error, log))
+}
+
+/// Drops steps for as long as the session still goes wrong.
+fn shrink(
+    mode: Mode,
+    mut script: Vec<Step>,
+    root: &std::path::Path,
+    ctx: &egui::Context,
+) -> Vec<Step> {
+    let mut size = script.len().div_ceil(2);
+    loop {
+        let mut at = 0;
+        let mut dropped = false;
+        while at < script.len() {
+            let mut fewer = script.clone();
+            fewer.drain(at..(at + size).min(script.len()));
+            if play(mode, &fewer, root, ctx, false).is_err() {
+                script = fewer;
+                dropped = true;
+            } else {
+                at += size;
+            }
+        }
+        if size > 1 {
+            size = size.div_ceil(2);
+        } else if !dropped {
+            return script;
+        }
+    }
+}
+
+fn number(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+fn listen(mode: Mode, name: &str) {
+    if std::env::var("QUEUE_SIM_MODE").is_ok_and(|only| only != name) {
+        return;
+    }
+    let sessions = number("QUEUE_SIM_SESSIONS").unwrap_or(120);
+    let first = number("QUEUE_SIM_SEED").unwrap_or(1);
+    let most = number("QUEUE_SIM_FAILURES").unwrap_or(1) as usize;
+    let threads = number("QUEUE_SIM_THREADS").unwrap_or(2);
+    let next = std::sync::atomic::AtomicU64::new(first);
+    let failures = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for thread in 0..threads {
+            let (next, failures) = (&next, &failures);
+            scope.spawn(move || {
+                let root = std::env::temp_dir().join(format!(
+                    "spotifast-queue-sim-{name}-{}-{thread}",
+                    std::process::id()
+                ));
+                let ctx = egui::Context::default();
+                let _ = std::fs::remove_dir_all(&root);
+                loop {
+                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed >= first + sessions || failures.lock().unwrap().len() >= most {
+                        break;
+                    }
+                    let steps = script(seed);
+                    let Err(whole) = play(mode, &steps, &root, &ctx, true) else {
+                        continue;
+                    };
+                    let steps = shrink(mode, steps, &root, &ctx);
+                    let (error, log) = play(mode, &steps, &root, &ctx, true).err().unwrap_or(whole);
+                    failures.lock().unwrap().push((seed, steps, error, log));
+                }
+                let _ = std::fs::remove_dir_all(&root);
+            });
+        }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort_by_key(|(_, steps, _, _)| steps.len());
+    let report: Vec<String> = failures
+        .iter()
+        .map(|(seed, steps, error, log)| {
+            let steps: Vec<String> = steps
+                .iter()
+                .map(|step| format!("  {:?}, then {} ms", step.act, step.then))
+                .collect();
+            format!(
+                "\n{name} session, seed {seed}: {error}\nsteps:\n{}\nlog:\n{}",
+                steps.join("\n"),
+                log.join("\n")
+            )
+        })
+        .collect();
+    assert!(report.is_empty(), "{}", report.join("\n"));
+}
+
+#[test]
+fn the_built_in_player_keeps_every_promise_about_the_queue() {
+    listen(Mode::BuiltIn, "built-in");
+}
+
+#[test]
+fn soloist_keeps_every_promise_about_the_queue() {
+    listen(Mode::Soloist, "soloist");
+}
+
+#[test]
+fn the_mixed_queue_keeps_every_promise_about_the_queue() {
+    listen(Mode::Mixed, "mixed");
+}
