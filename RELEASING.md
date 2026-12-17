@@ -13,7 +13,13 @@ Once, by the owner:
 
 1. Complete the local history. A shallow clone (`git rev-parse
    --is-shallow-repository` says `true`) cannot be pushed to a repository that
-   lacks the missing commits: `git fetch --unshallow upstream`.
+   lacks the missing commits. Keep upstream's tags out of it:
+
+   ```sh
+   git config remote.upstream.tagOpt --no-tags
+   git fetch --unshallow --no-tags upstream
+   ```
+
 2. Put the full source on `main`. It shares no history with the patch-only
    `main` that was there, so this replaces that branch. Keep the old one under
    another name first.
@@ -27,15 +33,15 @@ Once, by the owner:
 
 1. On `main`, in one commit:
    - set the version in `Cargo.toml` and run `cargo check`, so `Cargo.lock` follows;
-   - write `packaging/release-notes/vX.Y.Z.md`;
-   - point the two download links in `README.md` at the new version.
+   - write `packaging/release-notes/vX.Y.Z.md`. Name the Spotifast version it is
+     based on, and check that it is in: `git log --oneline --grep "Merge upstream"`.
 2. Push `main` and wait for **CI** to pass.
 3. Run **Release** by hand on `main` (Actions, Release, Run workflow). This is a
-   dry run. It stops if the notes or the README links are missing, runs the
-   tests, builds and installs the package, and creates no release. Download its
+   dry run. It stops if the notes are missing, runs the tests, builds and installs the package, and creates no release. Download its
    artifact and try the MSI on a real PC: play a Spotify song, a local file,
    and a playlist with both.
-4. Tag that commit and push that one tag:
+4. Tag that commit and push that one tag. If the first command says the tag
+   exists, stop: it may be upstream's.
 
    ```sh
    git tag -a vX.Y.Z -m "Spotifast Local Files X.Y.Z"
@@ -47,8 +53,9 @@ Once, by the owner:
 5. The tag builds everything again and leaves a **draft** release. Open it under
    Releases, check the notes and the files, then choose **Publish release**.
    Until then nobody else sees it and `install.ps1` does not find it.
-6. Check the published release: both README links download, and this installs
-   the new version:
+6. Point the two download links in `README.md` at the new version and push. Not
+   earlier: they would lead nowhere while the release is a draft.
+7. Check that both links download, and that this installs the new version:
 
    ```powershell
    irm https://raw.githubusercontent.com/perscribe/spotifast-local-files/main/install.ps1 | iex
@@ -69,17 +76,23 @@ key whose public half is in `assets/update-public-key.hex`. That needs a key
 pair of this fork's own, because upstream's private key is upstream's. To make one:
 
 ```sh
-openssl genpkey -algorithm ed25519 -out update-key.pem
-openssl pkey -in update-key.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n' > assets/update-public-key.hex
+openssl genpkey -algorithm ed25519 -out ~/update-key.pem
+openssl pkey -in ~/update-key.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n' > assets/update-public-key.hex
 ```
 
-Commit the public key. Paste the whole `update-key.pem` into a repository secret
+The private key stays outside the repository. Commit the public key. Paste the whole `update-key.pem` into a repository secret
 named `UPDATE_SIGNING_KEY`, keep a copy offline, and never commit it. Installed
 copies trust only that key, so losing it ends their updates.
 
 While the public key file is empty, releases are made unsigned and the app only
 announces them. Once it holds a key, the workflow stops if the secret is missing
-or does not match.
+or does not match. The dry run does not sign, so try the pair before tagging (in
+Git Bash, put `/usr/bin` first on `PATH`; its other openssl cannot do this):
+
+```sh
+echo test > /tmp/test.txt
+UPDATE_SIGNING_KEY="$(cat ~/update-key.pem)" packaging/sign-checksums.sh /tmp/test.txt assets/update-public-key.hex
+```
 
 ## Names
 

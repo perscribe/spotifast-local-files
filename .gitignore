@@ -13,3 +13,6 @@ docs/.bundle/
 /.cache/
 
 /dist/
+
+# Private signing keys (RELEASING.md)
+*.pem

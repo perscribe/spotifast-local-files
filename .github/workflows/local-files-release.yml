@@ -27,7 +27,7 @@ env:
 jobs:
   # Everything that can be wrong before a build, without spending a build.
   check:
-    name: Version, notes and links
+    name: Version and notes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -54,15 +54,6 @@ jobs:
           if [ ! -s "packaging/release-notes/$tag.md" ]; then
             echo "::error::Write packaging/release-notes/$tag.md first."
             exit 1
-          fi
-          # The README links the newest stable downloads directly.
-          if [[ "$version" != *-* ]]; then
-            for extension in msi zip; do
-              if ! grep -qF "/releases/download/$tag/$PACKAGE-$tag-$TARGET.$extension" README.md; then
-                echo "::error::README.md does not link $PACKAGE-$tag-$TARGET.$extension."
-                exit 1
-              fi
-            done
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"

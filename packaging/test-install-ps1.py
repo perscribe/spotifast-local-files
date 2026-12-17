@@ -21,15 +21,21 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 
 sys.dont_write_bytecode = True
+if sys.platform == "win32":
+    import winreg
 
 SCRIPT = (Path(__file__).resolve().parent.parent / "install.ps1").read_text(encoding="ascii")
 REPO = "perscribe/spotifast-local-files"
 LATEST = f"/repos/{REPO}/releases/latest"
 MSI = b"not really an installer" * 1000
 SHELLS = [path for path in dict.fromkeys([
-    shutil.which("powershell"), os.environ.get("PWSH"), shutil.which("pwsh"),
+    shutil.which("powershell"),
+    # A 32-bit shell sees less of 64-bit processes.
+    shutil.which("powershell", path=str(Path(os.environ.get("SystemRoot", ""), "SysWOW64", "WindowsPowerShell", "v1.0"))),
+    os.environ.get("PWSH"), shutil.which("pwsh"),
 ]) if path]
 
 
@@ -78,16 +84,23 @@ class Result:
         self.kept_log = kept_log
 
 
-def run(shell, routes, version=None, exit_code=0, offline=False, running=False, processor=None, edits=(), before=""):
+def run(shell, routes, version=None, exit_code=0, offline=False, running=False, processor=None, edits=(), before="",
+        folder=None, placed=True):
     with tempfile.TemporaryDirectory(prefix="spotifast install test ") as directory:
         root = Path(directory)
         temp = root / "temp"
         temp.mkdir()
+        # Where the program goes: the default folder, or one chosen earlier.
+        programs = root / (folder or "default")
+        programs.mkdir()
+        key = f"Software\\spotifast-install-test-{uuid.uuid4().hex}"
         stub = root / "msiexec.cmd"
         # Records its arguments, checks the package is there, writes a log.
         stub.write_text(
             f'@echo %*>>"{root}\\calls.txt"\n@if exist "%~2" echo present>>"{root}\\calls.txt"\n'
-            f'@echo details>"%~6"\n@exit /b {exit_code}\n'
+            f'@echo details>"%~6"\n'
+            + (f'@if not exist "{programs}\\spotifast.exe" echo program>"{programs}\\spotifast.exe"\n' if placed else "")
+            + f"@exit /b {exit_code}\n"
         )
         server = Server(dict(routes))
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -99,7 +112,8 @@ def run(shell, routes, version=None, exit_code=0, offline=False, running=False, 
             ("$GitHub = 'https://github.com'", f"$GitHub = '{remote}'"),
             ("$GitHubApi = 'https://api.github.com'", f"$GitHubApi = '{remote}'"),
             ("$Msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'", f"$Msiexec = '{stub}'"),
-            ("$InstallFolder = Join-Path $env:LOCALAPPDATA 'Programs\\Spotifast-local-files'", f"$InstallFolder = '{root}'"),
+            ("$InstallFolder = Join-Path $env:LOCALAPPDATA 'Programs\\Spotifast-local-files'", f"$InstallFolder = '{root / 'default'}'"),
+            ("$InstallerKey = 'HKCU:\\Software\\Spotifast-local-files\\Installer'", f"$InstallerKey = 'HKCU:\\{key}'"),
             *edits,
         ):
             if script.count(old) != 1:
@@ -122,11 +136,14 @@ def run(shell, routes, version=None, exit_code=0, offline=False, running=False, 
             environment.pop("PROCESSOR_ARCHITEW6432", None)
         sleeper = None
         try:
+            if folder:
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as chosen:
+                    winreg.SetValueEx(chosen, "InstallFolder", 0, winreg.REG_SZ, f"{programs}\\")
             if running:
                 # Any console program will do; it is hidden and ends below.
-                shutil.copy2(Path(os.environ["SystemRoot"], "System32", "ping.exe"), root / "spotifast.exe")
+                shutil.copy2(Path(os.environ["SystemRoot"], "System32", "ping.exe"), programs / "spotifast.exe")
                 sleeper = subprocess.Popen(
-                    [root / "spotifast.exe", "-n", "120", "127.0.0.1"],
+                    [programs / "spotifast.exe", "-n", "120", "127.0.0.1"],
                     stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             process = subprocess.run(
@@ -135,6 +152,8 @@ def run(shell, routes, version=None, exit_code=0, offline=False, running=False, 
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         finally:
+            if folder:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
             if sleeper:
                 sleeper.kill()
                 sleeper.wait()
@@ -153,7 +172,7 @@ class InstallScript(unittest.TestCase):
     def each(self, *args, **kwargs):
         self.assertTrue(SHELLS, "no PowerShell found")
         for shell in SHELLS:
-            with self.subTest(shell=Path(shell).name):
+            with self.subTest(shell=shell):
                 result = run(shell, *args, **kwargs)
                 self.assertIn("still here", result.output)
                 self.assertEqual(result.leftovers, [], "temporary files were left behind")
@@ -245,6 +264,13 @@ class InstallScript(unittest.TestCase):
         for result in self.refused("is running. Quit it first", self.newest(), running=True):
             self.assertEqual(result.requests, [])
 
+    def test_a_running_copy_in_a_chosen_folder_is_not_closed(self):
+        for result in self.refused("is running. Quit it first", self.newest(), running=True, folder="chosen"):
+            self.assertEqual(result.requests, [])
+
+    def test_a_listed_version_whose_program_is_gone_is_not_called_installed(self):
+        list(self.refused("its program is missing", self.newest(), installs=True, placed=False))
+
     def test_windows_installer_errors(self):
         for code, text in ((1602, "cancelled"), (1618, "another installation"), (1625, "policy on this PC"), (1603, "(code 1603)")):
             for result in self.refused(text, self.newest(), installs=True, exit_code=code):
@@ -252,17 +278,17 @@ class InstallScript(unittest.TestCase):
 
     def test_the_shell_that_ran_it_is_left_as_it_was(self):
         before = (
-            "Set-StrictMode -Version Latest\n$ErrorActionPreference = 'Continue'\n$folder = 'mine'\n"
+            "Set-StrictMode -Version Latest\n$ErrorActionPreference = 'Continue'\n$folder = 'mine'\n$Version = 'mine too'\n"
             "$tls = [Net.ServicePointManager]::SecurityProtocol\n"
         )
         after = (
-            "\"kept: $folder $ErrorActionPreference $ProgressPreference "
+            "\"kept: $folder $Version $ErrorActionPreference $ProgressPreference "
             "$($tls -eq [Net.ServicePointManager]::SecurityProtocol) "
             "$(Test-Path function:Install-Release)\""
         )
-        for result in self.each(self.newest(), before=before, edits=[("} $Version\n", "} $Version\n" + after + "\n")]):
+        for result in self.each(self.newest(), before=before, edits=[("} @args\n", "} @args\n" + after + "\n")]):
             self.assertEqual(result.code, 0, result.output)
-            self.assertIn("kept: mine Continue Continue True False", result.output)
+            self.assertIn("kept: mine mine too Continue Continue True False", result.output)
 
 
 class Script(unittest.TestCase):

@@ -20,9 +20,10 @@ $LASTEXITCODE is 0 when Spotifast was installed and 1 when it was not.
 .PARAMETER Version
 The release to install, such as 1.0.0. The newest one when left out.
 #>
-param([string]$Version)
 
-# A scope of its own, so nothing here stays behind in the shell that ran it.
+# A scope of its own, so nothing here stays behind in the shell that ran it. The
+# arguments pass through $args: a param block out here would, under iex, replace
+# a $Version the shell already had.
 & {
     param([string]$Version)
 
@@ -31,6 +32,7 @@ param([string]$Version)
     $Package = 'spotifast-local-files'
     $Target = 'x86_64-pc-windows-msvc'
     $InstallFolder = Join-Path $env:LOCALAPPDATA 'Programs\Spotifast-local-files'
+    $InstallerKey = 'HKCU:\Software\Spotifast-local-files\Installer'
     $GitHub = 'https://github.com'
     $GitHubApi = 'https://api.github.com'
     $Msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
@@ -58,11 +60,26 @@ param([string]$Version)
         }
     }
 
-    # The package would close a running copy without asking.
+    # Where the package puts the program: the folder chosen in an earlier
+    # installation, which it remembers, or the default one.
+    function Get-Program {
+        $folder = (Get-ItemProperty -LiteralPath $InstallerKey -ErrorAction SilentlyContinue).InstallFolder
+        if (-not $folder) { $folder = $InstallFolder }
+        Join-Path $folder 'spotifast.exe'
+    }
+
+    # The package would close a running copy without asking. Windows refuses to
+    # open a running program for writing; a 32-bit shell cannot see the path of
+    # a 64-bit process, so the list of processes would not do.
     function Assert-NotRunning {
-        $program = Join-Path $InstallFolder 'spotifast.exe'
-        $running = @(Get-Process -Name 'spotifast' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $program })
-        if ($running.Count -gt 0) {
+        $program = Get-Program
+        if (-not (Test-Path -LiteralPath $program)) { return }
+        try {
+            [IO.File]::Open($program, 'Open', 'ReadWrite', 'ReadWrite, Delete').Dispose()
+        } catch {
+            if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) {
+                throw "This account cannot replace $program. Check the file's permissions."
+            }
             throw "$DisplayName is running. Quit it first (look in the notification area by the clock too), then run this again."
         }
     }
@@ -141,6 +158,11 @@ param([string]$Version)
         $process = Start-Process -FilePath $Msiexec -ArgumentList "/i `"$installer`" /qn /norestart /l*v `"$log`"" -NoNewWindow -Wait -PassThru
         $code = $process.ExitCode
         if ($code -eq 0 -or $code -eq 3010) {
+            # Windows Installer leaves a version it already lists as it is, even
+            # when its program has been deleted.
+            if ($code -eq 0 -and -not (Test-Path -LiteralPath (Get-Program))) {
+                throw "Windows already lists $DisplayName $($tag.Substring(1)), but its program is missing. Uninstall it in Settings > Apps, then run this again."
+            }
             Write-Host "$DisplayName $($tag.Substring(1)) is installed. Open it from the Start menu." -ForegroundColor Green
             if ($code -eq 3010) { Write-Host 'Restart Windows to finish the installation.' }
             return
@@ -181,4 +203,4 @@ param([string]$Version)
             Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-} $Version
+} @args
