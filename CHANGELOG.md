@@ -27,5 +27,7 @@ First public release, based on Spotifast 0.18.0.
 - **J** goes to the playing song in its playlist.
 - **Ctrl+Z** undoes removing songs from a playlist while the notice with **Undo** shows.
 - **Playing next** shows how many songs it holds and how long they last.
+- Choosing a song while your phone or another device plays starts it sooner, and the old song no longer flashes back while that device catches up.
+- Pressing **Previous** twice quickly keeps every queued song, however many there are.
 
 More in the [release notes](packaging/release-notes/v1.0.0.md).
