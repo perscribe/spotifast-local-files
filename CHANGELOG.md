@@ -3,6 +3,10 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## Unreleased
+
+- Closing in full screen lyrics no longer leaves the next start stuck in full screen (Spotifast #1536).
+
 ## 1.0.0
 
 First public release, based on Spotifast 0.18.0.
