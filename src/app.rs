@@ -14572,6 +14572,44 @@ impl App {
                 .is_some_and(|(_, uris)| uris.contains_key(&local_file_key(item.uri())))
     }
 
+    /// Why a local song cannot play here; `None` for one that can, and for
+    /// a Spotify song. Looks through every song of the folder for a near
+    /// match, so ask only when someone wants to know.
+    pub(crate) fn local_song_problem(&self, item: &PlayableItem) -> Option<LocalSongProblem> {
+        use crate::text_match::fold_fields;
+        if !item.uri().starts_with(LOCAL_URI_PREFIX) || self.row_playable(item) {
+            return None;
+        }
+        if self.settings.local_files_folder().is_none() {
+            return Some(LocalSongProblem::NoFolder);
+        }
+        if self.local_files.is_none() {
+            return Some(LocalSongProblem::Reading);
+        }
+        let names = |item: &PlayableItem| {
+            let PlayableItem::Track(track) = item else {
+                return None;
+            };
+            let title = fold_fields([track.name.as_str()]);
+            (!title.is_empty()).then(|| (title, fold_fields([track.artist_names().as_str()])))
+        };
+        let wanted = names(item);
+        // The length in the URI, in whole seconds, is what a file must match.
+        let length = crate::mixed_playback::item_from_uri(item.uri()).duration_ms();
+        let near = wanted.and_then(|wanted| {
+            self.local_file_rows
+                .iter()
+                .map(|(file, _, _)| file)
+                .filter(|file| names(file).is_some_and(|names| names == wanted))
+                .map(PlayableItem::duration_ms)
+                .min_by_key(|file| file.abs_diff(length))
+        });
+        Some(match near {
+            Some(file) if file != length => LocalSongProblem::OtherLength { file, song: length },
+            _ => LocalSongProblem::NoFile,
+        })
+    }
+
     /// The picked rows to remove one by one, when the removal includes a
     /// song the loaded rows hold more than once: by URI, Spotify would
     /// remove every copy (#937). A local file takes the same way, since the
@@ -18248,6 +18286,20 @@ fn engine_queues(uri: &str) -> bool {
     ["spotify:track:", "spotify:episode:", LOCAL_URI_PREFIX]
         .iter()
         .any(|prefix| uri.starts_with(prefix))
+}
+
+/// Why a local song shows grey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalSongProblem {
+    /// No local files folder is chosen.
+    NoFolder,
+    /// The folder is still being read.
+    Reading,
+    /// The folder's closest file with this title and artist does not last
+    /// as long as the song. Both in milliseconds.
+    OtherLength { file: u32, song: u32 },
+    /// The folder holds nothing like the song.
+    NoFile,
 }
 
 /// A `spotify:local:` URI as the player keys it, parsed and written back as

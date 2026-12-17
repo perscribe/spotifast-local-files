@@ -6892,6 +6892,90 @@ mod tests {
         assert_eq!(rows(&app), [true, true, true, true, false]);
     }
 
+    /// A grey local song says why under the pointer, in the song table and
+    /// in the rows every other list draws; one that plays says nothing.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn a_grey_local_song_says_why_when_hovered() {
+        fn playlist(app: &mut App, ui: &mut egui::Ui) {
+            crate::ui::collection::playlist(app, ui, "pl1");
+        }
+        let (ctx, mut app) = accessible_app("local-why");
+        ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        apply_flags(&mut app, Some("playlist:pl1"), Some("local-files"));
+        let row = |app: &App, index: usize| {
+            let page = &app.playlist_pages["pl1"];
+            page.items.items[index].playable().unwrap().clone()
+        };
+        let (found, missing) = (row(&app, 2), row(&app, 4));
+        let PlayableItem::Track(track) = &missing else {
+            panic!("a local file is a track");
+        };
+        let (title, artist) = (track.name.clone(), track.artist_names());
+        if let Loadable::Loaded(queue) = &mut app.queue {
+            queue.queue = vec![found.clone(), missing.clone()];
+        }
+
+        let mut time = 0.0;
+        let mut hovered = |app: &mut App, view: fn(&mut App, &mut egui::Ui), name: &str| {
+            let mut painted = Vec::new();
+            for _ in 0..2 {
+                painted = view_frame(&ctx, app, vec![egui::Event::PointerGone], view);
+            }
+            let at = painted
+                .iter()
+                .find(|(text, _)| text == name)
+                .unwrap_or_else(|| panic!("{name} is not drawn: {painted:?}"))
+                .1
+                .center();
+            for _ in 0..4 {
+                time += 1.0;
+                painted = view_frame(&ctx, app, vec![egui::Event::PointerMoved(at)], view);
+            }
+            painted
+                .into_iter()
+                .map(|(text, _)| text)
+                .filter(|text| text.contains("local files folder"))
+                .collect::<Vec<_>>()
+        };
+        let folder = app.settings.local_files_folder.clone();
+        let files = app.local_files.clone();
+        let near = format!("spotify:local:{artist}:Elsewhere:{title}:61").replace(' ', "+");
+        for view in [playlist, crate::ui::queue::page] {
+            app.settings.local_files_folder = None;
+            app.local_files = None;
+            app.local_files_revision += 1;
+            assert_eq!(
+                hovered(&mut app, view, &title),
+                ["Choose a local files folder in Settings to play this song."]
+            );
+            app.settings.local_files_folder = folder.clone();
+            app.local_files_revision += 1;
+            assert_eq!(
+                hovered(&mut app, view, &title),
+                ["Your local files folder is still being read."]
+            );
+            app.local_files = files.clone();
+            app.local_file_rows = Arc::new(Vec::new());
+            app.local_files_revision += 1;
+            assert_eq!(
+                hovered(&mut app, view, &title),
+                [
+                    "No file in your local files folder has this song's title, artist, album and length."
+                ]
+            );
+            app.local_file_rows = Arc::new(crate::local_library::rows([&near].into_iter()));
+            app.local_files_revision += 1;
+            let said = hovered(&mut app, view, &title);
+            assert!(
+                matches!(said.as_slice(), [only] if only.contains("that file is 1:01 long")),
+                "{said:?}"
+            );
+            assert!(hovered(&mut app, view, found.name()).is_empty());
+        }
+        app.backend.shutdown();
+    }
+
     #[cfg(feature = "demo")]
     #[test]
     fn the_rtl_demo_shows_right_to_left_titles() {

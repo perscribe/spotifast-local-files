@@ -37,7 +37,9 @@ Press Play as usual. With Soloist, Spotify songs play through Soloist and local
 songs through a small player inside the app, from one queue. Shuffle, repeat,
 Previous and the queue cover both.
 
-Local songs whose file is missing are skipped.
+Local songs whose file is missing are grey and are skipped. Rest the pointer on
+one to see why: no folder is chosen, no file matches the song, or the file with
+its title and artist has a different length.
 
 ## Limits
 

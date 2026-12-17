@@ -2964,6 +2964,59 @@ fn more_menu(more: &egui::Response, app: &mut App, row: &TrackRow<'_>, menu_id: 
     });
 }
 
+/// Says why a grey local song cannot play, while the pointer rests on it.
+fn local_song_tooltip(app: &App, item: &PlayableItem, response: &egui::Response) {
+    use crate::app::LocalSongProblem;
+    let locale = app.locale;
+    let _ = response.clone().on_hover_ui_at_pointer(|ui| {
+        // The tooltip draws every frame, and a near match means reading
+        // through the whole folder's songs: once per song and scan is enough.
+        let id = egui::Id::unique("local-song-problem");
+        let key = (
+            item.uri().to_string(),
+            app.local_files_revision,
+            app.local_files.is_some(),
+        );
+        type Kept = ((String, u64, bool), Option<LocalSongProblem>);
+        let kept = ui
+            .data(|data| data.get_temp::<Kept>(id))
+            .filter(|(of, _)| *of == key);
+        let problem = match kept {
+            Some((_, problem)) => problem,
+            None => {
+                let problem = app.local_song_problem(item);
+                ui.data_mut(|data| data.insert_temp::<Kept>(id, (key, problem)));
+                problem
+            }
+        };
+        let Some(problem) = problem else {
+            return;
+        };
+        let text = match problem {
+            LocalSongProblem::NoFolder => gettext(
+                locale,
+                "Choose a local files folder in Settings to play this song.",
+            ),
+            LocalSongProblem::Reading => {
+                gettext(locale, "Your local files folder is still being read.")
+            }
+            LocalSongProblem::OtherLength { file, song } => gettext(
+                locale,
+                // Translators: {file} and {song} are lengths, such as "3:45".
+                "Your local files folder has this song, but that file is {file} long instead of {song}.",
+            )
+            .replace("{file}", &util::format_duration_ms(file))
+            .replace("{song}", &util::format_duration_ms(song))
+            .into(),
+            LocalSongProblem::NoFile => gettext(
+                locale,
+                "No file in your local files folder has this song's title, artist, album and length.",
+            ),
+        };
+        ui.label(text.as_ref());
+    });
+}
+
 /// What a click on the row did: a double click (or the keyboard) plays
 /// it, a click on its play `control` plays or pauses it, and a click on
 /// its body picks it, as the returned pick says. Also opens the row's
@@ -2978,6 +3031,9 @@ pub(crate) fn row_clicks(
 ) -> Option<RowPick> {
     let mut pick = None;
     let unavailable = look.unavailable;
+    if unavailable && look.hovered && row.item.uri().starts_with("spotify:local:") {
+        local_song_tooltip(app, row.item, response);
+    }
     let accessible_click = response.clicked() && response.interact_pointer_pos().is_none();
     // A third click queues the song instead of playing it, where it can be
     // queued. The queue's own rows are already queued: there a double
