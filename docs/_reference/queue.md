@@ -9,6 +9,10 @@ under **Playing next**, are the songs you queued yourself. Below them,
 under **Next up**, are the songs that come next in whatever playlist or
 album is playing. Your songs always play first.
 
+Beside **Playing next** is how many songs it holds and how long they last. The
+length is left out while that of any of them is unknown. **Next up** has no
+total, because the rows on show are not all that will play.
+
 Above both, **Playing from** names where the playing song came from: the
 playlist, album, artist, or podcast, which opens when clicked, Liked
 Songs, or a radio named after the song, playlist, album, or artist it is

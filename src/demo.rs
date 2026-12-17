@@ -6886,6 +6886,90 @@ mod tests {
         assert_eq!(rows(&app), [true, true, true, true, false]);
     }
 
+    /// A grey local song says why under the pointer, in the song table and
+    /// in the rows every other list draws; one that plays says nothing.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn a_grey_local_song_says_why_when_hovered() {
+        fn playlist(app: &mut App, ui: &mut egui::Ui) {
+            crate::ui::collection::playlist(app, ui, "pl1");
+        }
+        let (ctx, mut app) = accessible_app("local-why");
+        ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        apply_flags(&mut app, Some("playlist:pl1"), Some("local-files"));
+        let row = |app: &App, index: usize| {
+            let page = &app.playlist_pages["pl1"];
+            page.items.items[index].playable().unwrap().clone()
+        };
+        let (found, missing) = (row(&app, 2), row(&app, 4));
+        let PlayableItem::Track(track) = &missing else {
+            panic!("a local file is a track");
+        };
+        let (title, artist) = (track.name.clone(), track.artist_names());
+        if let Loadable::Loaded(queue) = &mut app.queue {
+            queue.queue = vec![found.clone(), missing.clone()];
+        }
+
+        let mut time = 0.0;
+        let mut hovered = |app: &mut App, view: fn(&mut App, &mut egui::Ui), name: &str| {
+            let mut painted = Vec::new();
+            for _ in 0..2 {
+                painted = view_frame(&ctx, app, vec![egui::Event::PointerGone], view);
+            }
+            let at = painted
+                .iter()
+                .find(|(text, _)| text == name)
+                .unwrap_or_else(|| panic!("{name} is not drawn: {painted:?}"))
+                .1
+                .center();
+            for _ in 0..4 {
+                time += 1.0;
+                painted = view_frame(&ctx, app, vec![egui::Event::PointerMoved(at)], view);
+            }
+            painted
+                .into_iter()
+                .map(|(text, _)| text)
+                .filter(|text| text.contains("local files folder"))
+                .collect::<Vec<_>>()
+        };
+        let folder = app.settings.local_files_folder.clone();
+        let files = app.local_files.clone();
+        let near = format!("spotify:local:{artist}:Elsewhere:{title}:61").replace(' ', "+");
+        for view in [playlist, crate::ui::queue::page] {
+            app.settings.local_files_folder = None;
+            app.local_files = None;
+            app.local_files_revision += 1;
+            assert_eq!(
+                hovered(&mut app, view, &title),
+                ["Choose a local files folder in Settings to play this song."]
+            );
+            app.settings.local_files_folder = folder.clone();
+            app.local_files_revision += 1;
+            assert_eq!(
+                hovered(&mut app, view, &title),
+                ["Your local files folder is still being read."]
+            );
+            app.local_files = files.clone();
+            app.local_file_rows = Arc::new(Vec::new());
+            app.local_files_revision += 1;
+            assert_eq!(
+                hovered(&mut app, view, &title),
+                [
+                    "No file in your local files folder has this song's title, artist, album and length."
+                ]
+            );
+            app.local_file_rows = Arc::new(crate::local_library::rows([&near].into_iter()));
+            app.local_files_revision += 1;
+            let said = hovered(&mut app, view, &title);
+            assert!(
+                matches!(said.as_slice(), [only] if only.contains("that file is 1:01 long")),
+                "{said:?}"
+            );
+            assert!(hovered(&mut app, view, found.name()).is_empty());
+        }
+        app.backend.shutdown();
+    }
+
     #[cfg(feature = "demo")]
     #[test]
     fn the_rtl_demo_shows_right_to_left_titles() {
@@ -12230,6 +12314,59 @@ mod tests {
             vec![uris[1].clone(), uris[2].clone(), uris[0].clone()],
             "moved, not duplicated"
         );
+        app.backend.shutdown();
+    }
+
+    /// Playing next says how many songs it holds and how long they last,
+    /// only how many while one's length is unknown, and Next up says neither.
+    #[test]
+    fn playing_next_shows_its_count_and_length() {
+        let (ctx, mut app) = accessible_app("queue-total");
+        let song = |n: usize, duration_ms: u32| {
+            let mut song = track(n);
+            song.duration_ms = duration_ms;
+            PlayableItem::Track(song)
+        };
+        let totals = |app: &mut App, view: fn(&mut App, &mut egui::Ui)| {
+            view_frame(&ctx, app, vec![], view);
+            let painted = view_frame(&ctx, app, vec![], view);
+            let heading = painted
+                .iter()
+                .find(|(text, _)| text == "Playing next")
+                .expect("the heading")
+                .1;
+            let totals: Vec<_> = painted
+                .into_iter()
+                .filter(|(text, _)| text.contains(" songs"))
+                .collect();
+            for (_, rect) in &totals {
+                assert!(rect.left() > heading.right(), "beside the heading");
+                assert!(
+                    (rect.center().y - heading.center().y).abs() < 4.0,
+                    "{rect:?} {heading:?}"
+                );
+            }
+            totals.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        for (lengths, shown) in [
+            ([60_000, 125_000], "2 songs, 3 min 5 sec"),
+            ([60_000, 0], "2 songs"),
+        ] {
+            let queued = [song(1, lengths[0]), song(2, lengths[1])];
+            app.manual_queue = queued.iter().map(|item| item.uri().to_string()).collect();
+            if let Loadable::Loaded(queue) = &mut app.queue {
+                queue.queue = queued.into_iter().chain([song(3, 200_000)]).collect();
+            }
+            for view in [crate::ui::queue::page, crate::ui::queue::side_panel] {
+                assert_eq!(totals(&mut app, view), [shown]);
+            }
+        }
+        // More songs are queued than the list reaches.
+        app.manual_queue.push("spotify:track:unlisted".into());
+        if let Loadable::Loaded(queue) = &mut app.queue {
+            queue.queue.truncate(2);
+        }
+        assert_eq!(totals(&mut app, crate::ui::queue::page), ["3 songs"]);
         app.backend.shutdown();
     }
 

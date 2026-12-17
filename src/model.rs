@@ -1229,6 +1229,20 @@ impl Toast {
             Self::LIFETIME
         }
     }
+
+    /// Whether the toast is still on show with a button that takes back what
+    /// was just done. Saving songs again after removing them is not that:
+    /// they come back at the top, not where they were.
+    pub fn offers_undo(&self) -> bool {
+        self.created.elapsed() < self.lifetime()
+            && matches!(
+                &self.action,
+                Some(ToastAction {
+                    action: Action::UndoPlaylistRemoval { .. },
+                    ..
+                })
+            )
+    }
 }
 
 #[derive(Clone, Debug)]

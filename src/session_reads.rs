@@ -606,14 +606,38 @@ pub async fn remove_playlist_rows(
     id: &str,
     rows: &[RemovedRow],
 ) -> anyhow::Result<Option<String>> {
-    const CHANGED: &str = "The playlist changed meanwhile. Check it and try again.";
     let (revision, uris) = playlist_uris(session, id).await?;
-    let indices = removal_indices(&uris, rows).ok_or_else(|| anyhow::anyhow!(CHANGED))?;
+    let indices = removal_indices(&uris, rows).ok_or_else(|| anyhow::anyhow!(LIST_CHANGED))?;
+    post_removal(session, id, &revision, &indices).await
+}
+
+const LIST_CHANGED: &str = "The playlist changed meanwhile. Check it and try again.";
+
+/// Removes every copy of `songs`, as the Web API's removal by URI does. The
+/// Web API refuses a local file there, since its URI holds no Spotify id, so
+/// a removal with one in it goes to the playlist service instead.
+pub async fn remove_playlist_songs(
+    session: &Session,
+    id: &str,
+    songs: &[String],
+) -> anyhow::Result<Option<String>> {
+    let (revision, uris) = playlist_uris(session, id).await?;
+    let indices = song_indices(&uris, songs);
+    anyhow::ensure!(!indices.is_empty(), LIST_CHANGED);
+    post_removal(session, id, &revision, &indices).await
+}
+
+async fn post_removal(
+    session: &Session,
+    id: &str,
+    revision: &[u8],
+    indices: &[(u32, String)],
+) -> anyhow::Result<Option<String>> {
     let changes = removal_changes(
-        &revision,
+        revision,
         &session.username(),
         jiff::Timestamp::now().as_millisecond(),
-        &indices,
+        indices,
     );
     // librespot sends a change once: it is not idempotent.
     let bytes = session
@@ -621,7 +645,7 @@ pub async fn remove_playlist_rows(
         .post_playlist_changes(&SpotifyId::from_base62(id)?, &changes)
         .await
         .map_err(|error| match error.kind {
-            ErrorKind::Aborted => anyhow::anyhow!(CHANGED),
+            ErrorKind::Aborted => anyhow::anyhow!(LIST_CHANGED),
             _ => anyhow::anyhow!("Spotify did not remove the song: {error}"),
         })?;
     Ok(SelectedListContent::parse_from_bytes(&bytes)
@@ -801,6 +825,17 @@ fn removal_indices(uris: &[String], rows: &[RemovedRow]) -> Option<Vec<(u32, Str
     indices.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
     indices.dedup_by_key(|(index, _)| *index);
     Some(indices)
+}
+
+/// Every row of `uris` that holds one of `songs`, highest index first.
+fn song_indices(uris: &[String], songs: &[String]) -> Vec<(u32, String)> {
+    let mut indices: Vec<(u32, String)> = (0u32..)
+        .zip(uris)
+        .filter(|(_, uri)| songs.contains(uri))
+        .map(|(index, uri)| (index, uri.clone()))
+        .collect();
+    indices.reverse();
+    indices
 }
 
 /// One change that removes each `(index, uri)` row on its own, highest
@@ -2435,6 +2470,17 @@ mod tests {
             removal_indices(&list, &[removed("b", 1, 0), removed("d", 5, 0)]),
             None
         );
+    }
+
+    #[test]
+    fn removing_songs_takes_every_copy_highest_first() {
+        let local = "spotify:local:A+B:Album:Song:180";
+        let list: Vec<String> = [local, "a", TRACK, local].map(String::from).to_vec();
+        assert_eq!(
+            song_indices(&list, &[TRACK.into(), local.into()]),
+            vec![(3, local.into()), (2, TRACK.into()), (0, local.into())]
+        );
+        assert!(song_indices(&list, &["gone".into()]).is_empty());
     }
 
     #[test]

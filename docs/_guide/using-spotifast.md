@@ -341,6 +341,7 @@ Winamp skins do not yet have equivalent accessibility coverage.
 | `Ctrl+↑` / `Ctrl+↓` | Volume |
 | `M` | Mute |
 | `B` | Like or unlike the playing song |
+| `J` | Go to the playing song in the playlist or album it plays from |
 | `S` / `R` | Shuffle / cycle repeat |
 | `Q` | Queue panel, or the queue column in full screen |
 | `F` | Enter or leave full screen lyrics |
@@ -356,6 +357,7 @@ Winamp skins do not yet have equivalent accessibility coverage.
 | `Ctrl+A` | Select every song in a playlist, album or Liked Songs |
 | `Ctrl+C` / `Ctrl+V` | Copy the selected songs' links / add copied song links to your playlist |
 | `Ctrl+X` | Copy the selected songs' links and remove the songs from your playlist |
+| `Ctrl+Z` | Undo removing songs from a playlist, while the notice with **Undo** shows |
 | `Shift+Q` | Add the selected songs to the queue, or show the queue if none are selected |
 | `Shift+N` | Play the selected songs next, on this computer |
 | `Ctrl+M` | Mini player |
@@ -366,6 +368,11 @@ Winamp skins do not yet have equivalent accessibility coverage.
 
 On macOS, `Cmd` replaces `Ctrl`. A focused text field keeps its usual keys
 for its own text.
+
+In the built-in player, **Previous** restarts the current song when there
+is no earlier song in the play order. This works with Shuffle on too. On
+a restored, paused playlist, **Previous** at the first song returns it to
+0:00 and leaves it paused.
 
 Repeat cycles through off, the whole list, and one song. As in Spotify's own
 apps, choosing another song while one song repeats (Next, Previous, or playing

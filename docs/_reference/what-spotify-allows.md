@@ -89,6 +89,8 @@ clients. Spotifast uses its session for:
   service Spotify's own clients edit, so the other copies keep their place
   and dates. Without local playback it refuses that removal instead of taking
   every copy.
+- **Removing a local song.** The Web API answers `Invalid base62 id` to a local
+  song's URI, so a removal with one in it is made by the playlist service too.
 - **Lyrics** when Spotify has them.
 - **Artist popular tracks.** The account's market-specific ranking and batched
   track details, with the Web API as fallback when the session cannot

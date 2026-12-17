@@ -1852,14 +1852,6 @@ impl App {
         if let Some(tray) = &mut self.tray {
             tray.attach();
         }
-        // eframe restores the full screen fullscreen lyrics left behind when
-        // the app closed in them, without the lyrics. The mode they came
-        // from is known. Otherwise, away from macOS's full-screen button, it
-        // was an ordinary window: on Windows only fullscreen lyrics make the
-        // frameless window full screen, and on Linux a compositor's would
-        // come back with no title bar and nothing in the app to leave it
-        // (#1127).
-        let lyrics_left = self.session_lyrics_fullscreen_from.take();
         if self.settings.winamp_window {
             // The mini player sizes itself; the big window's geometry
             // waits here for its return. eframe may have restored the big
@@ -1872,6 +1864,19 @@ impl App {
             if self.settings.winamp_on_top && self.window_level_supported {
                 self.winamp_level_reassert = 3;
             }
+        }
+    }
+
+    pub fn leave_restored_full_screen(&mut self, ctx: &egui::Context) {
+        // eframe restores the full screen fullscreen lyrics left behind when
+        // the app closed in them, without the lyrics. The mode they came
+        // from is known. Otherwise, away from macOS's full-screen button, it
+        // was an ordinary window: on Windows only fullscreen lyrics make the
+        // frameless window full screen, and on Linux a compositor's would
+        // come back with no title bar and nothing in the app to leave it
+        // (#1127).
+        let lyrics_left = self.session_lyrics_fullscreen_from.take();
+        if self.settings.winamp_window {
             return;
         }
         let restored_full_screen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
@@ -3912,12 +3917,7 @@ impl App {
                 self.transfer_remote(id, play);
             } else if resume {
                 self.transfer_remote(id, true);
-            } else if !self.local.is_active()
-                && self.selected_device.is_none()
-                && self
-                    .remote_fresh()
-                    .is_none_or(|remote| !remote.state.is_playing)
-            {
+            } else if !self.local.is_active() && self.selected_device.is_none() && !elsewhere {
                 self.selected_device = Some(id);
             }
             self.poll_remote_soon();
@@ -4776,7 +4776,8 @@ impl App {
             let target = match (forward, index) {
                 (true, i) if i == last => 0,
                 (true, i) => i + 1,
-                (false, 0) => last,
+                // The first song has none before it, so it starts again.
+                (false, 0) => 0,
                 (false, i) => i - 1,
             };
             uris[target].clone()
@@ -8320,7 +8321,7 @@ impl App {
 
     /// The songs the user queued here. Before resume, the saved manual
     /// queue, which splits the restored rows.
-    fn queued_by_hand(&self) -> &[String] {
+    pub(crate) fn queued_by_hand(&self) -> &[String] {
         if self.manual_queue.is_empty() && self.resume_only() {
             &self.resume_queue
         } else {
@@ -14761,9 +14762,48 @@ impl App {
                 .is_some_and(|(_, uris)| uris.contains_key(&local_file_key(item.uri())))
     }
 
+    /// Why a local song cannot play here; `None` for one that can, and for
+    /// a Spotify song. Looks through every song of the folder for a near
+    /// match, so ask only when someone wants to know.
+    pub(crate) fn local_song_problem(&self, item: &PlayableItem) -> Option<LocalSongProblem> {
+        use crate::text_match::fold_fields;
+        if !item.uri().starts_with(LOCAL_URI_PREFIX) || self.row_playable(item) {
+            return None;
+        }
+        if self.settings.local_files_folder().is_none() {
+            return Some(LocalSongProblem::NoFolder);
+        }
+        if self.local_files.is_none() {
+            return Some(LocalSongProblem::Reading);
+        }
+        let names = |item: &PlayableItem| {
+            let PlayableItem::Track(track) = item else {
+                return None;
+            };
+            let title = fold_fields([track.name.as_str()]);
+            (!title.is_empty()).then(|| (title, fold_fields([track.artist_names().as_str()])))
+        };
+        let wanted = names(item);
+        // The length in the URI, in whole seconds, is what a file must match.
+        let length = crate::mixed_playback::item_from_uri(item.uri()).duration_ms();
+        let near = wanted.and_then(|wanted| {
+            self.local_file_rows
+                .iter()
+                .map(|(file, _, _)| file)
+                .filter(|file| names(file).is_some_and(|names| names == wanted))
+                .map(PlayableItem::duration_ms)
+                .min_by_key(|file| file.abs_diff(length))
+        });
+        Some(match near {
+            Some(file) if file != length => LocalSongProblem::OtherLength { file, song: length },
+            _ => LocalSongProblem::NoFile,
+        })
+    }
+
     /// The picked rows to remove one by one, when the removal includes a
     /// song the loaded rows hold more than once: by URI, Spotify would
-    /// remove every copy (#937). Only rows whose positions are exact count:
+    /// remove every copy (#937). A local file takes the same way, since the
+    /// Web API refuses its URI. Only rows whose positions are exact count:
     /// the rows load from the start and each position holds its song.
     fn repeated_rows_to_remove(
         &self,
@@ -14778,10 +14818,11 @@ impl App {
         let holds = |row: &crate::api::models::PlaylistItem, uri: &str| {
             row.playable().is_some_and(|item| item.uri() == uri)
         };
-        let repeated = uris
-            .iter()
-            .any(|uri| items.items.iter().filter(|row| holds(row, uri)).count() > 1);
-        if !repeated {
+        let by_row = uris.iter().any(|uri| {
+            uri.starts_with(LOCAL_URI_PREFIX)
+                || items.items.iter().filter(|row| holds(row, uri)).count() > 1
+        });
+        if !by_row {
             return None;
         }
         uris.iter()
@@ -14810,12 +14851,21 @@ impl App {
         rows.sort_by_key(|row| std::cmp::Reverse(row.position));
         rows.dedup_by_key(|row| row.position);
         self.prepare_playlist_mutation(&playlist_id);
+        let mut gone = Vec::new();
         if let Some(page) = self.playlist_pages.get_mut(&playlist_id) {
             for row in &rows {
                 if (row.position as usize) < page.items.items.len() {
                     page.items.items.remove(row.position as usize);
                 }
             }
+            // The song's last known copy leaves the playlist's check too.
+            gone.extend(rows.iter().map(|row| row.uri.clone()).filter(|uri| {
+                !page
+                    .items
+                    .items
+                    .iter()
+                    .any(|row| row.playable().is_some_and(|item| item.uri() == uri))
+            }));
             page.items.revision = page.items.revision.wrapping_add(1);
             let removed = rows.len() as u32;
             let items = &page.items.items;
@@ -14834,6 +14884,9 @@ impl App {
             {
                 count.total = count.total.saturating_sub(removed);
             }
+        }
+        for uri in gone {
+            self.note_membership(&playlist_id, &uri, false);
         }
         self.playlist_busy = true;
         self.backend
@@ -15926,6 +15979,11 @@ impl App {
                 }
                 self.playlist_busy = true;
                 self.remember_removal_undo(&playlist_id, undo);
+                if uris.iter().any(|uri| uri.starts_with(LOCAL_URI_PREFIX)) {
+                    self.backend
+                        .send(Command::RemovePlaylistSongs { playlist_id, uris });
+                    return;
+                }
                 self.backend.api(ApiRequest::RemoveFromPlaylist {
                     playlist_id,
                     uris,
@@ -18429,6 +18487,20 @@ fn engine_queues(uri: &str) -> bool {
     ["spotify:track:", "spotify:episode:", LOCAL_URI_PREFIX]
         .iter()
         .any(|prefix| uri.starts_with(prefix))
+}
+
+/// Why a local song shows grey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalSongProblem {
+    /// No local files folder is chosen.
+    NoFolder,
+    /// The folder is still being read.
+    Reading,
+    /// The folder's closest file with this title and artist does not last
+    /// as long as the song. Both in milliseconds.
+    OtherLength { file: u32, song: u32 },
+    /// The folder holds nothing like the song.
+    NoFile,
 }
 
 /// A `spotify:local:` URI as the player keys it, parsed and written back as
@@ -23603,15 +23675,29 @@ mod tests {
             app.session_lyrics_fullscreen_from = left;
 
             let ctx = egui::Context::default();
-            let mut raw_input = egui::RawInput::default();
-            raw_input
-                .viewports
-                .entry(egui::ViewportId::ROOT)
-                .or_default()
-                .fullscreen = Some(true);
-            let mut output = ctx.run_ui(raw_input, |_ui| app.attach(&ctx));
-            output.textures_delta.clear();
-            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            let input = |fullscreen| {
+                let mut raw_input = egui::RawInput::default();
+                raw_input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .fullscreen = Some(fullscreen);
+                raw_input
+            };
+            // On Windows eframe turns the restored full screen on after the
+            // app is created, so only the first frame sees it.
+            let mut commands = Vec::new();
+            for mut output in [
+                ctx.run_ui(input(false), |_ui| app.attach(&ctx)),
+                ctx.run_ui(input(true), |_ui| app.leave_restored_full_screen(&ctx)),
+            ] {
+                output.textures_delta.clear();
+                commands.extend(
+                    output.viewport_output[&egui::ViewportId::ROOT]
+                        .commands
+                        .clone(),
+                );
+            }
             let modes: Vec<_> = commands
                 .iter()
                 .filter(|command| matches!(command, Fullscreen(_) | Maximized(_)))
@@ -23988,11 +24074,22 @@ mod tests {
         assert_eq!(app.resume_track.as_deref(), Some("spotify:track:two"));
         assert_eq!(app.resume_position_ms, 0, "it restarts the song");
 
-        // The ends of the list wrap rather than dead-ending.
+        // The first song stays: Previous restarts it, as Spotify does.
         app.apply(Action::Previous, &ctx);
         assert_eq!(app.resume_track.as_deref(), Some("spotify:track:one"));
+        app.resume_position_ms = 2_000;
         app.apply(Action::Previous, &ctx);
+        assert_eq!(app.resume_track.as_deref(), Some("spotify:track:one"));
+        assert_eq!(app.resume_position_ms, 0, "it restarts the first song");
+
+        // Next past the last song still wraps to the first.
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::Next, &ctx);
         assert_eq!(app.resume_track.as_deref(), Some("spotify:track:three"));
+        app.apply(Action::Next, &ctx);
+        assert_eq!(app.resume_track.as_deref(), Some("spotify:track:one"));
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::Next, &ctx);
 
         // Play starts the selected track in its playlist.
         app.apply(Action::TogglePlay, &ctx);
@@ -28906,6 +29003,80 @@ mod tests {
             }
             app.backend.shutdown();
         }
+    }
+
+    #[test]
+    fn a_stale_report_of_soloist_playing_still_selects_it() {
+        use crate::soloist::{Status, Update};
+        let mut app = test_app("soloist-stale-playing");
+        app.backend.set_offline(true);
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        app.settings.soloist_enabled = true;
+        app.soloist_onboarding = crate::settings::SoloistOnboarding::Complete;
+        app.local_ready = true;
+        let own = Device {
+            id: Some("own".into()),
+            name: "owned".into(),
+            ..Default::default()
+        };
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(own.clone()),
+                is_playing: true,
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.on_soloist(Update::Status(Status::Ready {
+            name: "owned".into(),
+            version: "test".into(),
+            expires: u64::MAX,
+        }));
+        app.devices = vec![own];
+        app.bind_soloist_device();
+        assert_eq!(app.selected_device.as_deref(), Some("own"));
+        app.remote = None;
+        assert_eq!(app.target(), Target::Remote(Some("own".into())));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn playing_on_another_device_does_not_select_soloist() {
+        use crate::soloist::{Status, Update};
+        let mut app = test_app("soloist-playing-elsewhere");
+        app.backend.set_offline(true);
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        app.settings.soloist_enabled = true;
+        app.soloist_onboarding = crate::settings::SoloistOnboarding::Complete;
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(Device {
+                    id: Some("phone".into()),
+                    name: "Phone".into(),
+                    ..Default::default()
+                }),
+                is_playing: true,
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.on_soloist(Update::Status(Status::Ready {
+            name: "owned".into(),
+            version: "test".into(),
+            expires: u64::MAX,
+        }));
+        app.devices = vec![Device {
+            id: Some("own".into()),
+            name: "owned".into(),
+            ..Default::default()
+        }];
+        app.bind_soloist_device();
+        assert!(app.selected_device.is_none());
+        app.backend.shutdown();
     }
 
     /// Once nothing will restart the player, a held song is let go rather
@@ -38595,6 +38766,86 @@ mod tests {
             assert_eq!(row_uris(&app), left);
             assert!(app.backend.take_playlist_row_removals().is_empty());
         }
+    }
+
+    /// The Web API refuses a local file's URI (#1535), so a picked local
+    /// song, alone or among Spotify songs, is removed by its row through the
+    /// session, and Undo puts everything back.
+    #[test]
+    fn removing_local_songs_goes_through_the_session_and_offers_undo() {
+        let (a, local, b) = (
+            "spotify:track:a",
+            "spotify:local:Artist:Album:Song:180",
+            "spotify:track:b",
+        );
+        for (uris, positions, left) in [
+            (vec![local], vec![1], vec![a, b]),
+            (vec![a, local], vec![0, 1], vec![b]),
+        ] {
+            let mut app = headless_app();
+            app.backend.set_offline(true);
+            playlist_with_rows(&mut app, &[a, local, b]);
+            app.playlist_membership.insert(
+                "edit".into(),
+                PlaylistMembership {
+                    snapshot: None,
+                    uris: [a, local, b].map(String::from).into_iter().collect(),
+                    edits: Vec::new(),
+                },
+            );
+            let ctx = egui::Context::default();
+            app.apply(
+                Action::RemoveFromPlaylist {
+                    playlist_id: "edit".into(),
+                    uris: uris.iter().map(|uri| uri.to_string()).collect(),
+                    positions: positions.clone(),
+                },
+                &ctx,
+            );
+            assert_eq!(row_uris(&app), left);
+            assert_eq!(app.playlist_holds("edit", local), Some(false));
+            assert_eq!(app.playlist_holds("edit", b), Some(true));
+            let sent = app.backend.take_playlist_row_removals();
+            let [(_, rows)] = sent.as_slice() else {
+                panic!("one removal, got {sent:?}");
+            };
+            assert_eq!(rows.len(), positions.len());
+            assert!(rows.iter().any(|row| row.uri == local && row.position == 1));
+            let undo = confirm_removal(&mut app).expect("the removal offers Undo");
+            app.apply(Action::ToastAction(undo), &ctx);
+            assert_eq!(row_uris(&app), [a, local, b]);
+        }
+    }
+
+    /// Save in knows no rows: unticking a playlist takes every copy of a
+    /// local song through the session, whether or not its page is loaded.
+    #[test]
+    fn save_in_removes_a_local_song_through_the_session() {
+        let (a, local) = ("spotify:track:a", "spotify:local:Artist:Album:Song:180");
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        playlist_with_rows(&mut app, &[local, a, local]);
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::UpdatePlaylists {
+                item: Box::new(local_track(local)),
+                add: Vec::new(),
+                remove: vec!["edit".into(), "unopened".into()],
+            },
+            &ctx,
+        );
+        assert_eq!(row_uris(&app), [a]);
+        assert_eq!(
+            app.backend.take_playlist_song_removals(),
+            [
+                ("edit".to_string(), vec![local.to_string()]),
+                ("unopened".to_string(), vec![local.to_string()]),
+            ]
+        );
+        assert!(app.backend.take_playlist_row_removals().is_empty());
+        let undo = confirm_removal(&mut app).expect("the removal offers Undo");
+        app.apply(Action::ToastAction(undo), &ctx);
+        assert_eq!(row_uris(&app), [local, a, local]);
     }
 
     /// The Undo button of the newest toast, once Spotify has made the

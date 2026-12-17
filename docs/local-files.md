@@ -12,7 +12,9 @@ reads the folder and its subfolders and lists the songs under **Local files** in
 Your Library. MP3 and FLAC files work. Titles, artists and covers come from the
 tags inside the files.
 
-Press **Refresh** on the Local files page after you add or rename files.
+Press **Refresh** on the Local files page after you add or rename files. With
+Soloist, the new files play from the next local song on, even in a playlist that
+is already playing.
 **Remove** in Settings takes the folder out of the app and leaves your files
 alone.
 
@@ -26,13 +28,18 @@ audio stays on your PC. Another computer or phone shows the song, but can only
 play it from its own copy of the file. Spotify explains how to set that up on a
 phone in its [local files help page](https://support.spotify.com/article/local-files/).
 
+Remove a local song from a playlist like any other song, with **Undo** if you
+change your mind. This needs the app to be connected for playback on this PC.
+
 ## Play a mixed playlist
 
 Press Play as usual. With Soloist, Spotify songs play through Soloist and local
 songs through a small player inside the app, from one queue. Shuffle, repeat,
 Previous and the queue cover both.
 
-Local songs whose file is missing are skipped.
+Local songs whose file is missing are grey and are skipped. Rest the pointer on
+one to see why: no folder is chosen, no file matches the song, or the file with
+its title and artist has a different length.
 
 ## Limits
 
