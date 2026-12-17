@@ -8723,6 +8723,7 @@ impl App {
             return;
         }
         let queued_len = self.queued_rows_len();
+        let saved = self.manual_queue.is_empty();
         let Loadable::Loaded(queue) = &self.queue else {
             return;
         };
@@ -8745,6 +8746,13 @@ impl App {
             let Loadable::Loaded(queue) = &mut self.queue else {
                 return;
             };
+            if saved {
+                // Saved songs that have yet to reach the player wait here.
+                queue.queue.remove(index);
+                self.resume_queue.remove(index);
+                self.session_dirty = true;
+                continue;
+            }
             let uri = queue.queue[index].uri().to_string();
             // Copies of one song are interchangeable: the shown row's
             // occurrence among the queued rows is the same occurrence in
@@ -25821,6 +25829,25 @@ mod tests {
             .collect();
         assert_eq!(queued, [x, local, y]);
         assert!(queued_songs(&app).is_empty(), "and not a second time");
+    }
+
+    /// While the saved song still loaded, its queue could not be changed:
+    /// the row stayed, and the song played after all.
+    #[test]
+    fn a_saved_song_removed_while_the_first_play_loads_stays_away() {
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let mut app = reopened_with(&[x, y], &[x, y, c]);
+        app.resume_load = Some(("spotify:track:d".into(), 0));
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:first".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        assert!(app.can_remove_from_queue(0));
+        app.remove_from_queue(vec![(0, x.into())]);
+        assert_eq!(app.resume_queue, [y]);
+        assert_eq!(queue_uris(&app).1, [y, c]);
+        assert!(app.backend.take_player_commands().is_empty());
     }
 
     /// A playlist that no longer holds the saved song starts at its first
