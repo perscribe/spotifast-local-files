@@ -1248,15 +1248,26 @@ impl ApiClient {
     // ---- catalog -----------------------------------------------------------
 
     pub async fn search(&self, query: &str, types: &[&str]) -> Result<SearchResults> {
-        self.get(
-            "/search",
-            &[
-                ("q", query.to_string()),
-                ("type", types.join(",")),
-                ("limit", self.search_limit.to_string()),
-            ],
-        )
-        .await
+        self.search_page(query, types, 0).await
+    }
+
+    /// One page of search results. A personal app gets at most ten of each
+    /// type per request; later ones come from `offset`.
+    pub async fn search_page(
+        &self,
+        query: &str,
+        types: &[&str],
+        offset: u32,
+    ) -> Result<SearchResults> {
+        let mut params = vec![
+            ("q", query.to_string()),
+            ("type", types.join(",")),
+            ("limit", self.search_limit.to_string()),
+        ];
+        if offset > 0 {
+            params.push(("offset", offset.to_string()));
+        }
+        self.get("/search", &params).await
     }
 
     pub async fn artist(&self, id: &str) -> Result<Artist> {
@@ -1373,7 +1384,7 @@ mod tests {
             delayed.await.unwrap();
         });
         let mut client = ApiClient::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             Arc::new(NetActivity::default()),
             20,
             50,
@@ -1426,7 +1437,7 @@ mod tests {
                     socket.write_all(reply.as_bytes()).await.unwrap();
                 }
             });
-            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let http = crate::http::plain_builder().no_proxy().build().unwrap();
             let activity = Arc::new(NetActivity::default());
             let mut client = ApiClient::new(http.clone(), activity.clone(), 20, 50, source);
             client.base_url = Some(format!("http://{address}"));
@@ -1470,7 +1481,7 @@ mod tests {
             socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
         });
         let mut client = ApiClient::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             Arc::new(NetActivity::default()),
             20,
             50,
@@ -1522,7 +1533,7 @@ mod tests {
             delayed.await.unwrap();
         });
         let mut client = ApiClient::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             Arc::new(NetActivity::default()),
             20,
             50,
@@ -1585,7 +1596,7 @@ mod tests {
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").await.unwrap();
         });
         let mut client = ApiClient::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             Arc::new(NetActivity::default()),
             20,
             50,
@@ -1617,14 +1628,14 @@ mod tests {
     #[tokio::test]
     async fn shared_background_work_cannot_starve_personal_or_foreground_work() {
         let shared = ApiClient::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             Arc::new(NetActivity::default()),
             20,
             50,
             ApiSource::Shared,
         );
         let personal = ApiClient::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             Arc::new(NetActivity::default()),
             10,
             10,
@@ -1658,7 +1669,7 @@ mod tests {
         });
         let slot = crate::credentials::Slot::Shared;
         let tokens = WebTokens::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             crate::auth::StoredToken {
                 client_id: "dummy-shared-client".into(),
                 access_token: "dummy-access".into(),
@@ -1762,7 +1773,7 @@ mod tests {
     }
 
     fn client_with_token(base_url: Option<String>, access_token: &str) -> ApiClient {
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = crate::http::plain_builder().no_proxy().build().unwrap();
         let mut client = ApiClient::new(
             http.clone(),
             Arc::new(NetActivity::default()),
@@ -1900,7 +1911,7 @@ mod tests {
                 }
                 paths
             });
-            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let http = crate::http::plain_builder().no_proxy().build().unwrap();
             let mut client = ApiClient::new(
                 http.clone(),
                 Arc::new(NetActivity::default()),
@@ -2007,7 +2018,7 @@ mod tests {
                 .unwrap();
                 received
             });
-            let http = reqwest::Client::new();
+            let http = crate::http::plain_client();
             let mut client = ApiClient::new(
                 http.clone(),
                 Arc::new(NetActivity::default()),
@@ -2050,7 +2061,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_cover_is_rejected_before_authentication_or_network() {
         let client = ApiClient::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             Arc::new(NetActivity::default()),
             20,
             50,
@@ -2134,14 +2145,14 @@ mod tests {
     async fn cooldown_state_is_owned_by_one_session() {
         let activity = Arc::new(NetActivity::default());
         let shared = ApiClient::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             activity.clone(),
             20,
             50,
             ApiSource::Shared,
         );
         let personal = ApiClient::new(
-            reqwest::Client::new(),
+            crate::http::plain_client(),
             activity,
             10,
             10,
