@@ -8815,6 +8815,7 @@ impl App {
         self.queue_seq += 1;
         self.backend.api(ApiRequest::RemoveFromQueue {
             rows,
+            by_hand: queued_len,
             device_id: self.soloist_device_id.clone(),
         });
     }
@@ -8939,6 +8940,7 @@ impl App {
                 .enumerate()
                 .map(|(at, (uri, _))| (at, uri.clone()))
                 .collect(),
+            by_hand: songs.len(),
             device_id: self.soloist_device_id.clone(),
         });
     }
@@ -26749,7 +26751,7 @@ mod tests {
         assert!(app.manual_queue.is_empty());
         assert!(matches!(
             app.backend.take_queue_requests().as_slice(),
-            [ApiRequest::RemoveFromQueue { rows, device_id: Some(id) }]
+            [ApiRequest::RemoveFromQueue { rows, by_hand: 1, device_id: Some(id) }]
                 if id == "soloist"
                     && rows == &[
                         (0, "spotify:track:mine".to_string()),

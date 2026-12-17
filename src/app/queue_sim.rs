@@ -1594,7 +1594,7 @@ impl<'a> Session<'a> {
                 let jumped = match &mut self.player.mixed {
                     Some(mixed) => {
                         let rows: Vec<Song> = mixed.line.upcoming().map(|row| row.song).collect();
-                        let named = [(index, song.to_owned())];
+                        let named = [(index, song)];
                         let at = crate::mixed_queue::moved_up(&named, &rows)
                             .first()
                             .copied()
@@ -1647,11 +1647,12 @@ impl<'a> Session<'a> {
                     result: Ok(()),
                 }
             }
-            ApiRequest::RemoveFromQueue { rows, .. } => {
+            ApiRequest::RemoveFromQueue { rows, by_hand, .. } => {
                 let mut held: Vec<usize> = Vec::new();
                 if let Some(mixed) = &mut self.player.mixed {
                     let line: Vec<Song> = mixed.line.upcoming().map(|row| row.song).collect();
-                    held = crate::mixed_queue::moved_up(&rows, &line);
+                    let queued = mixed.line.end_of_hand_queued();
+                    held = crate::mixed_queue::rows_to_remove(&rows, by_hand, &line, queued);
                     held.sort_unstable();
                     held.dedup();
                     for index in held.iter().rev() {

@@ -202,9 +202,11 @@ pub enum ApiRequest {
         device_id: Option<String>,
     },
     /// Take these upcoming rows, each named by its index and song, out of
-    /// a queue Spotifast owns. Only the mixed queue answers it.
+    /// a queue Spotifast owns. The first `by_hand` rows on show were queued
+    /// by hand. Only the mixed queue answers it.
     RemoveFromQueue {
         rows: Vec<(usize, String)>,
+        by_hand: usize,
         device_id: Option<String>,
     },
     /// Move the queued row at `from`, which holds `uri`, to before the
