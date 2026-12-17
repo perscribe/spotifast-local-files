@@ -321,7 +321,9 @@ song whose audio does not arrive is skipped as before.
   internet, and installs the next time Spotifast starts. That start checks the
   signature and the file again and uses no network. Turned off, for a new major
   version, or after going back to an older version, downloading and installing
-  both wait for your click.
+  both wait for your click. So does a version that was tried and did not stay:
+  it is written to `settings.json` before the update starts, so the old version
+  that is put back does not download or install it again by itself.
   Checks and downloads do not open the update popup. The green update pill opens
   it on request; closing the popup does not cancel a download.
   No Spotify credential is sent. Missing or invalid publisher signatures are

@@ -3,7 +3,7 @@
 //! program download it, install it and start as the new version, or don't.
 //!
 //! The copies stand in for Spotifast. They open no window, read no settings
-//! and reach nothing but the local feed, but they check, download, install
+//! but a file of their own and reach nothing but the local feed, but they check, download, install
 //! at the next start and confirm the start through `spotifast::updates` and
 //! fastframe-update as the app does, with its [`updates::CONFIG`] but for
 //! the version and the key. What a copy is, its version included, is
@@ -37,12 +37,15 @@ mod drill {
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
+    use spotifast::settings::Settings;
     use spotifast::updates::{self, Offer, Source, Updater, policy};
 
-    /// Where the copies write what they did, a line each.
+    /// Where the copies write what they did, a line each. Their settings are
+    /// beside it.
     const LOG: &str = "SPOTIFAST_UPDATE_DRILL_LOG";
     const OLD: &str = "1.0.0";
     const NEW: &str = "1.0.1";
+    const LATER: &str = "1.0.2";
     const STAGING: &str = ".spotifast-local-files-update-";
 
     /// What a copy is. Its JSON, that text's length and [`Copy::END`] follow
@@ -141,7 +144,8 @@ mod drill {
     }
 
     /// What Spotifast does about updates from its start to its end, with the
-    /// arguments `run FEED AUTOMATIC NEWEST_RUN`.
+    /// arguments `run FEED AUTOMATIC NEWEST_RUN`. AUTOMATIC is `on` or `off`,
+    /// or `click` for a person who clicks Download update.
     fn run_copy(copy: &Copy) {
         let config = copy.config();
         let launch = fastframe_update::intercept(&config);
@@ -169,8 +173,11 @@ mod drill {
         let [_, feed, automatic, newest_run] = &arguments[..] else {
             panic!("{arguments:?}");
         };
-        let automatic = automatic == "on";
-        let newest_run = policy::newest_run(version, Some(newest_run));
+        let click = automatic == "click";
+        let file = settings_file(Path::new(&std::env::var_os(LOG).unwrap()));
+        let mut settings = Settings::load(&file);
+        settings.update_automatically = automatic != "off";
+        settings.local_files_newest_run = Some(policy::newest_run(version, Some(newest_run)));
         if let Some(receipt) = launch.receipt {
             receipt.acknowledge().unwrap();
             say("started after the update");
@@ -186,7 +193,7 @@ mod drill {
         )
         .unwrap();
         let updater = Updater::new(config, transport).with_source(Source::local(feed).unwrap());
-        if updates::install_kept_with(&updater, automatic, Some(&newest_run), arguments.clone()) {
+        if updates::install_kept_with(&updater, &mut settings, &file, arguments.clone()) {
             return say("quit to update");
         }
         let Some(release) = updater.check().unwrap() else {
@@ -198,20 +205,18 @@ mod drill {
             assert!(updates::download(&updater, &release, |_, _| {}).is_err());
             return say(&format!("only announces {}", release.version));
         }
-        let offer = policy::offer(
-            version,
-            &release.version,
-            automatic,
-            Ok(()),
-            Some(&newest_run),
-        );
-        if offer != Offer::Automatic {
+        let offer = updates::offer(version, &release.version, &settings);
+        if offer != Offer::Automatic && !click {
             return say(&format!("asks about {}", release.version));
         }
         match updates::download(&updater, &release, |_, _| {}) {
             Ok(prepared) => say(&format!("downloaded {}", prepared.version())),
             Err(_) => say(&format!("refused {}", release.version)),
         }
+    }
+
+    fn settings_file(log: &Path) -> PathBuf {
+        log.with_extension("json")
     }
 
     /// The key every release here is signed with, and one that isn't it.
@@ -411,6 +416,11 @@ mod drill {
             said()
         }
 
+        fn forget(&self) {
+            let _ = std::fs::remove_file(&self.log);
+            let _ = std::fs::remove_file(settings_file(&self.log));
+        }
+
         fn folder(&self) -> &Path {
             self.program.parent().unwrap()
         }
@@ -437,8 +447,12 @@ mod drill {
             std::fs::read(&self.program).unwrap() == copy.program()
         }
 
+        fn tried(&self) -> Option<String> {
+            Settings::load(&settings_file(&self.log)).local_files_update_tried
+        }
+
         fn discard(self) {
-            let _ = std::fs::remove_file(&self.log);
+            self.forget();
             // The helper may still be closing.
             for _ in 0..100 {
                 if std::fs::remove_dir_all(self.folder().parent().unwrap()).is_ok() {
@@ -584,6 +598,35 @@ mod drill {
             [format!("{OLD} quit to update"), format!("{OLD} is back")]
         );
         assert!(copy.is(&old), "{:?}", copy.helper_log());
+        assert_eq!(copy.tried().as_deref(), Some(NEW));
+
+        step("the version that failed waits to be asked for");
+        server.package_was_asked_for();
+        for _ in 0..3 {
+            assert_eq!(copy.run(&server, "on", OLD), [asks.as_str()]);
+        }
+        assert!(!server.package_was_asked_for());
+        // A click still gets it, and it still doesn't install by itself.
+        assert_eq!(copy.run(&server, "click", OLD), [downloaded.as_str()]);
+        assert_eq!(copy.run(&server, "on", OLD), [asks.as_str()]);
+        assert!(copy.is(&old));
+
+        step("a later version installs by itself again");
+        let later = Copy::portable(LATER);
+        let server = Feed::new(LATER, "zip", archive(&later));
+        assert_eq!(
+            copy.run(&server, "on", OLD),
+            [format!("{OLD} downloaded {LATER}")]
+        );
+        assert_eq!(
+            copy.run(&server, "on", OLD),
+            [
+                format!("{OLD} quit to update"),
+                format!("{LATER} started after the update"),
+                format!("{LATER} is the newest"),
+            ]
+        );
+        assert!(copy.is(&later));
         copy.discard();
 
         step("a copy of any other kind is only told");
@@ -625,6 +668,13 @@ mod drill {
             other => panic!("{other}"),
         };
         assert_eq!(said, wanted, "{:?}", copy.helper_log());
-        let _ = std::fs::remove_file(&copy.log);
+        assert_eq!(copy.tried().as_deref(), Some(NEW));
+        if expected == "restored" {
+            for _ in 0..2 {
+                let asks = [format!("{OLD} asks about {NEW}")];
+                assert_eq!(copy.run(&server, "on", OLD), asks);
+            }
+        }
+        copy.forget();
     }
 }

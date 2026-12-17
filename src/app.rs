@@ -3516,8 +3516,9 @@ impl App {
                 Event::SharedGrant(signed_in) => self.shared_grant = signed_in,
                 Event::UpdateSupport(result) => {
                     // A release that installs on its own downloads in the
-                    // background; a new major version, the setting off or a
-                    // person who went back waits for the update window.
+                    // background; a new major version, the setting off, a
+                    // person who went back or a version that was tried and did
+                    // not stay waits for the update window.
                     if result.is_ok()
                         && self.update_offer() == Some(crate::updates::Offer::Automatic)
                         && matches!(self.update_download, crate::updates::DownloadState::Idle)
@@ -16600,6 +16601,9 @@ impl App {
                     &mut self.update_download,
                     crate::updates::DownloadState::Installing,
                 ) {
+                    // If it doesn't stay, the copy that is put back reads this.
+                    self.settings.local_files_update_tried = Some(prepared.version().to_owned());
+                    self.save_settings();
                     self.backend.send(Command::InstallUpdate {
                         prepared,
                         arguments: self.update_restart_arguments.clone(),
@@ -17381,6 +17385,17 @@ impl App {
                 self.locale,
                 "The update is installed. Restart your computer to finish it.",
             ));
+        } else if let Some(version) = self
+            .settings
+            .local_files_update_tried
+            .as_ref()
+            .filter(|_| error == fastframe_update::Launch::RESTORED)
+        {
+            // The helper's own words promise another try at the next restart.
+            self.toast_error(format!(
+                "Version {version} couldn't be installed, so nothing changed. \
+                 You can try it again from the update window."
+            ));
         } else {
             self.toast_error(error);
         }
@@ -17756,11 +17771,7 @@ impl App {
     /// install it: on its own, or when the person asks.
     pub fn update_offer(&self) -> Option<crate::updates::Offer> {
         self.update.as_ref().map(|release| {
-            crate::updates::offer(
-                &release.version,
-                self.settings.update_automatically,
-                self.settings.local_files_newest_run.as_deref(),
-            )
+            crate::updates::offer(crate::updates::VERSION, &release.version, &self.settings)
         })
     }
 
@@ -33729,6 +33740,7 @@ mod tests {
         let major: u64 = VERSION.split('.').next().unwrap().parse().unwrap();
         let next = format!("{major}.999.0");
         let left = format!("{major}.998.0");
+        let tried = format!("{major}.997.0");
         let cases = [
             ("same major", next.clone(), true, None, true),
             ("new major", format!("{}.0.0", major + 1), true, None, false),
@@ -33737,9 +33749,12 @@ mod tests {
             ("went back", left.clone(), true, Some(left.clone()), false),
             // A release newer than the one they left is automatic again.
             ("past it", next.clone(), true, Some(left.clone()), true),
+            // So does one that was tried and put back, and no other.
+            ("tried", tried.clone(), true, None, false),
         ];
         for (why, version, automatic, newest_run, downloads) in cases {
             let mut app = headless_app();
+            app.settings.local_files_update_tried = Some(tried.clone());
             app.settings.update_automatically = automatic;
             app.settings.local_files_newest_run = newest_run;
             // Upstream's record in the shared settings says nothing here.
@@ -33764,7 +33779,25 @@ mod tests {
                 downloads,
                 "{why}"
             );
+            // Whatever waits is still one click away.
+            app.actions.push(Action::DownloadUpdate);
+            app.apply_actions(&egui::Context::default());
+            assert!(
+                matches!(app.update_download, DownloadState::Downloading { .. }),
+                "{why}"
+            );
         }
+        // Restart to update records what it tries, before anything is tried.
+        let mut app = headless_app();
+        let copy = Installation {
+            executable: "/test/spotifast".into(),
+            kind: Kind::Portable,
+        };
+        app.update_download =
+            DownloadState::Ready(Box::new(crate::updates::Prepared::sample(copy, &next)));
+        app.actions.push(Action::InstallUpdate);
+        app.apply_actions(&egui::Context::default());
+        assert_eq!(app.settings.local_files_update_tried, Some(next));
         // The newest version that ran only moves forward.
         let mut app = headless_app();
         app.settings.local_files_newest_run = Some(format!("{major}.998.0"));
@@ -35851,6 +35884,18 @@ mod tests {
         app.report_update_failure(fastframe_update::Launch::RESTORED.into());
         let toast = app.toasts.last().unwrap();
         assert_eq!(toast.message, fastframe_update::Launch::RESTORED);
+        assert_eq!(toast.kind, ToastKind::Error);
+
+        // The version is known once it was recorded, and isn't tried again
+        // by itself.
+        app.settings.local_files_update_tried = Some("1.0.1".into());
+        app.report_update_failure(fastframe_update::Launch::RESTORED.into());
+        let toast = app.toasts.last().unwrap();
+        assert_eq!(
+            toast.message,
+            "Version 1.0.1 couldn't be installed, so nothing changed. \
+             You can try it again from the update window."
+        );
         assert_eq!(toast.kind, ToastKind::Error);
     }
 

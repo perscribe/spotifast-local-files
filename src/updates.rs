@@ -24,7 +24,8 @@
 //! downloads in the background (not on a metered connection or without
 //! internet) and installs at the next start, before the window opens,
 //! unless the person turned **Update automatically** off or went back to an
-//! older version on purpose. Restart to update still installs it at once.
+//! older version on purpose, or that very version was tried before and did
+//! not stay. Restart to update still installs it at once.
 
 pub use fastframe_update::policy::{self, Offer};
 pub use fastframe_update::{
@@ -34,6 +35,8 @@ pub use fastframe_update::{
 use fastframe_update::{MacConfig, ManagedUpdate, ReqwestTransport, UpdateConfig};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use crate::settings::Settings;
 
 /// The version this build is.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -231,29 +234,38 @@ fn current_user_text(key: &str, name: &str) -> Option<String> {
     (read == 0 && end > 0).then(|| String::from_utf16_lossy(&text[..end]))
 }
 
-/// How `release` reaches a copy that can install it: on its own
-/// ([`Offer::Automatic`]) or when the person asks. `newest_run` is the
-/// newest version of the mod that ran here
-/// ([`Settings::local_files_newest_run`](crate::settings::Settings::local_files_newest_run)).
-pub fn offer(release: &str, automatic: bool, newest_run: Option<&str>) -> Offer {
-    policy::offer(VERSION, release, automatic, Ok(()), newest_run)
+/// How `release` reaches a copy of version `current` that can install it: on
+/// its own ([`Offer::Automatic`]) or when the person asks. Reads
+/// [`Settings::update_automatically`], [`Settings::local_files_newest_run`]
+/// and [`Settings::local_files_update_tried`]. A release that was tried and
+/// did not stay always asks, or it would be downloaded and tried again at
+/// every start.
+pub fn offer(current: &str, release: &str, settings: &Settings) -> Offer {
+    let tried = settings.local_files_update_tried.as_deref() == Some(release);
+    policy::offer(
+        current,
+        release,
+        settings.update_automatically && !tried,
+        Ok(()),
+        settings.local_files_newest_run.as_deref(),
+    )
 }
 
 /// At a start, before anything opens: hands the update an earlier run
 /// downloaded to the helper when it installs on its own. `true` when the
 /// helper took it and this process must quit now; it relaunches Spotifast
-/// with `arguments` once the new version is in place.
-pub fn install_kept(automatic: bool, newest_run: Option<&str>, arguments: Vec<String>) -> bool {
-    let updater = Updater::new(CONFIG, NoNetwork);
-    install_kept_with(&updater, automatic, newest_run, arguments)
+/// with `arguments` once the new version is in place. `file` is where
+/// `settings` came from, and where the try is recorded first.
+pub fn install_kept(settings: &mut Settings, file: &Path, arguments: Vec<String>) -> bool {
+    install_kept_with(&Updater::new(CONFIG, NoNetwork), settings, file, arguments)
 }
 
 /// [`install_kept`] with a given updater, which `tests/update_drill.rs`
 /// needs to install releases it signed itself.
 pub fn install_kept_with(
     updater: &Updater,
-    automatic: bool,
-    newest_run: Option<&str>,
+    settings: &mut Settings,
+    file: &Path,
     arguments: Vec<String>,
 ) -> bool {
     if !updater
@@ -271,9 +283,13 @@ pub fn install_kept_with(
         }
     };
     let version = prepared.version().to_owned();
-    let current = updater.config().current_version;
-    if !policy::installs_at_start(current, &version, automatic, newest_run, true) {
+    if offer(updater.config().current_version, &version, settings) != Offer::Automatic {
         log::info!("keeping the downloaded update {version} for when it is asked for");
+        return false;
+    }
+    // Before the helper starts: nothing after it is sure to run.
+    if let Err(error) = settings.remember_update_tried(file, &version) {
+        log::warn!("not installing the update {version}, which can't be recorded: {error:#}");
         return false;
     }
     log::info!("installing the update {version} downloaded earlier");
@@ -932,38 +948,97 @@ mod tests {
     /// A start with nothing downloaded starts as usual.
     #[test]
     fn a_start_with_nothing_downloaded_installs_nothing() {
-        assert!(!install_kept(true, Some(VERSION), Vec::new()));
+        let file = Path::new("no settings are written");
+        let mut settings = Settings::default();
+        assert!(!install_kept(&mut settings, file, Vec::new()));
+        assert_eq!(settings.local_files_update_tried, None);
+        assert!(!file.exists());
     }
 
     /// A release on the same major version installs on its own until the
-    /// person turns it off or goes back.
+    /// person turns it off or goes back, or it was tried and did not stay.
     #[test]
-    fn a_newer_release_installs_on_its_own_unless_the_person_went_back() {
-        let major: u64 = VERSION.split('.').next().unwrap().parse().unwrap();
-        let next = format!("{major}.999.0");
-        assert_eq!(offer(&next, true, Some(VERSION)), Offer::Automatic);
-        assert_eq!(offer(&next, true, None), Offer::Automatic);
-        // A new major version always asks.
-        let major = format!("{}.0.0", major + 1);
-        assert_ne!(offer(&major, true, Some(VERSION)), Offer::Automatic);
-        assert_ne!(offer(&next, false, Some(VERSION)), Offer::Automatic);
-        // Went back from `next`: offered, never installed on its own, and
-        // its download is not installed at the next start either.
-        assert_ne!(offer(&next, true, Some(&next)), Offer::Automatic);
-        assert!(!policy::installs_at_start(
-            VERSION,
-            &next,
-            true,
-            Some(&next),
-            true
-        ));
-        assert!(policy::installs_at_start(
-            VERSION,
-            &next,
-            true,
-            Some(VERSION),
-            true
-        ));
+    fn a_newer_release_installs_on_its_own_unless_there_is_a_reason_to_ask() {
+        let with = |automatic, newest_run: Option<&str>, tried: Option<&str>| Settings {
+            update_automatically: automatic,
+            local_files_newest_run: newest_run.map(str::to_owned),
+            local_files_update_tried: tried.map(str::to_owned),
+            ..Settings::default()
+        };
+        for (why, release, settings, automatic) in [
+            ("newer", "1.0.2", with(true, Some("1.0.0"), None), true),
+            ("first start", "1.0.2", with(true, None, None), true),
+            ("new major", "2.0.0", with(true, Some("1.0.0"), None), false),
+            ("off", "1.0.2", with(false, Some("1.0.0"), None), false),
+            ("back", "1.0.2", with(true, Some("1.0.2"), None), false),
+            // Exactly the version that failed asks, before and after another.
+            ("tried", "1.0.2", with(true, None, Some("1.0.2")), false),
+            ("past it", "1.0.3", with(true, None, Some("1.0.2")), true),
+            (
+                "off past it",
+                "1.0.3",
+                with(false, None, Some("1.0.2")),
+                false,
+            ),
+            // It opened far enough to count as run, and was put back.
+            (
+                "ran",
+                "1.0.2",
+                with(true, Some("1.0.2"), Some("1.0.2")),
+                false,
+            ),
+            (
+                "past",
+                "1.0.3",
+                with(true, Some("1.0.2"), Some("1.0.2")),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                offer("1.0.0", release, &settings) == Offer::Automatic,
+                automatic,
+                "{why}"
+            );
+        }
+    }
+
+    /// The record changes nothing else in the shared settings, also where
+    /// the app could not write the file yet, and older files have none.
+    #[test]
+    fn a_tried_update_is_recorded_beside_everything_else_in_the_file() {
+        let file =
+            std::env::temp_dir().join(format!("spotifast-tried-{:016x}", rand::random::<u64>()));
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+        };
+        let before = r#"{"proxy_password": "old", "upstreams_own": [1], "bitrate": 160}"#;
+        std::fs::write(&file, format!("\u{feff}{before}")).unwrap();
+        let mut settings = Settings::load(&file);
+        assert_eq!(settings.local_files_update_tried, None);
+        let unset: serde_json::Value = serde_json::from_str(&settings.encode().unwrap()).unwrap();
+        assert!(unset.get("local_files_update_tried").is_none());
+        settings.remember_update_tried(&file, "1.0.1").unwrap();
+        settings.remember_update_tried(&file, "1.0.2").unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(before).unwrap();
+        expected["local_files_update_tried"] = "1.0.2".into();
+        assert_eq!(read(), expected);
+        for settings in [settings, Settings::load(&file)] {
+            assert_eq!(settings.local_files_update_tried.as_deref(), Some("1.0.2"));
+        }
+        // A file it can't read is left as it is, and nothing is recorded.
+        std::fs::write(&file, "not json").unwrap();
+        let mut settings = Settings::default();
+        assert!(settings.remember_update_tried(&file, "1.0.1").is_err());
+        assert_eq!(settings.local_files_update_tried, None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not json");
+        std::fs::remove_file(&file).unwrap();
+        // No file yet.
+        settings.remember_update_tried(&file, "1.0.1").unwrap();
+        assert_eq!(
+            Settings::load(&file).local_files_update_tried.as_deref(),
+            Some("1.0.1")
+        );
+        std::fs::remove_file(&file).unwrap();
     }
 
     fn managed(manager: Manager, command: &str) -> Option<Managed> {

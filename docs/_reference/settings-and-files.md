@@ -445,6 +445,7 @@ main fields are:
 | `update_automatically` | `true` | Download a newer release on the same major version in the background and install it the next time Spotifast starts. Upstream's Spotifast shares this file and the choice; each of the two installs only its own releases |
 | `newest_run` | none | Upstream's record of the newest version of its own that ran on this computer. The local-files mod keeps it as it is and never writes it |
 | `local_files_newest_run` | none | The newest version of the local-files mod that ran on this computer, so a person who went back to an older one is not updated past it on its own. Kept by the app, not a preference |
+| `local_files_update_tried` | none | The version of the local-files mod this computer last tried to update to. If it could not be installed or did not start, it is only offered from then on, and a newer one is automatic. Kept by the app, not a preference |
 | `web_client_id` | none | The Client ID you got by registering Spotifast, which it signs in with |
 | `personal_app_nudge_at` | none | Legacy daily-reminder timestamp, retained for older releases |
 | `personal_app_intro_seen` | `false` | Whether the Premium personal-app introduction was dismissed or followed (available since 0.8.0) |

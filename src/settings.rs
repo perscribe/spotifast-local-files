@@ -387,6 +387,12 @@ pub struct Settings {
     /// its own. Upstream ignores it, and drops it when it saves this file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_files_newest_run: Option<String>,
+    /// The version of the local-files mod this computer last tried to update
+    /// to, written before the update starts. A copy that still isn't that
+    /// version was put back, so it asks before trying the same one again.
+    /// Upstream treats it as it does `local_files_newest_run`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_files_update_tried: Option<String>,
     /// Context URIs and the local Liked Songs key, in pin order.
     pub pinned_contexts: Vec<String>,
     /// Older settings keep Liked Songs first until it is moved or unpinned.
@@ -559,6 +565,7 @@ impl Default for Settings {
             update_automatically: true,
             newest_run: None,
             local_files_newest_run: None,
+            local_files_update_tried: None,
             pinned_contexts: Vec::new(),
             liked_songs_pinned: true,
             sidebar_order: Vec::new(),
@@ -733,6 +740,24 @@ impl Settings {
         if let Err(error) = fastframe_file::write(path, text) {
             log::warn!("unable to save settings to {}: {error}", path.display());
         }
+    }
+
+    /// Records here and in the file at `path` that the update to `version` is
+    /// about to be tried, and waits for the disk. Only this field of the file
+    /// changes: so early in a start it may still hold what only the whole app
+    /// can move, such as an old proxy password.
+    pub fn remember_update_tried(&mut self, path: &Path, version: &str) -> anyhow::Result<()> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut saved: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))?;
+        saved.insert("local_files_update_tried".into(), version.into());
+        fastframe_file::write(path, serde_json::to_string_pretty(&saved)?)?;
+        self.local_files_update_tried = Some(version.to_owned());
+        Ok(())
     }
 
     pub fn remember_search(&mut self, query: &str) {

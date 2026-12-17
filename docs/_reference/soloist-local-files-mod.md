@@ -52,7 +52,8 @@ window opens. **Restart to update** in the update window installs it at once.
 With **Update automatically** off, for a new major version, and after going
 back to an older version, the update window asks first. If the new version
 can't be installed or doesn't open its window, the old one is put back and
-started again.
+started again. That version is then never downloaded or installed by itself
+again, only from the update window. A release newer than it is automatic.
 
 Only a release whose `checksums.txt` is signed with the mod's own Ed25519 key
 installs (`checksums.txt.sig`, the raw 64-byte signature). The public half is
@@ -87,7 +88,8 @@ takes the other's version for one the person went back from, and
 `artist_sorts` in `session.json`, because a sort by artist among the others
 would make upstream drop the whole session. Once upstream has saved
 `settings.json`, the mod no longer knows that you went back to an older
-version of it, and updates it again.
+version of it, or that an update failed (`local_files_update_tried`), and tries
+that update once more.
 
 Playback reuses complete, current playlist rows already in the interface.
 For a partially loaded playlist, the same-account Spotify access session can

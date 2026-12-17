@@ -490,17 +490,9 @@ pub(crate) fn run() -> eframe::Result<()> {
     // version with this launch's link and options; it shows the window,
     // as every restart after an update does, to confirm it started.
     if guarded {
-        let newest_run = spotifast::updates::policy::newest_run(
-            spotifast::updates::VERSION,
-            settings.local_files_newest_run.as_deref(),
-        );
         let relaunch =
             relaunch_arguments(cli.link.as_deref(), cli.device_name.as_deref(), cli.verbose);
-        if spotifast::updates::install_kept(
-            settings.update_automatically,
-            Some(&newest_run),
-            relaunch,
-        ) {
+        if spotifast::updates::install_kept(&mut settings, &dirs.settings_file(), relaunch) {
             drop(instance);
             return Ok(());
         }
