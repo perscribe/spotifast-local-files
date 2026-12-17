@@ -37074,8 +37074,16 @@ mod tests {
     }
 
     fn headless_app() -> App {
-        let root =
-            std::env::temp_dir().join(format!("spotifast-volume-test-{}", std::process::id()));
+        // Each has folders of its own: sharing them, an app could open with
+        // the last song another test had just saved.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        let opened = OPENED.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "spotifast-volume-test-{}-{opened}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
         let dirs = AppDirs {
             config: root.join("config"),
             state: root.join("state"),
@@ -37094,6 +37102,21 @@ mod tests {
         );
         app.local_ready = true;
         app
+    }
+
+    /// They shared one folder, so a test failed now and then on the last
+    /// song of another one running beside it.
+    #[test]
+    fn a_headless_app_does_not_open_with_the_session_of_another() {
+        let mut first = headless_app();
+        first.resume_track = Some("spotify:track:a".into());
+        first.resume_context = Some("spotify:playlist:list".into());
+        first.save_session();
+        first.flush_files();
+        let mut second = headless_app();
+        assert_eq!(second.resume_track, None);
+        first.backend.shutdown();
+        second.backend.shutdown();
     }
 
     /// Settings takes Spotifast out of the Dock only while its menu-bar
