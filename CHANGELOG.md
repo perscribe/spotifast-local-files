@@ -13,6 +13,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 - Files added while a local song plays can be played after **Refresh**, without restarting playback.
 - Hovering a grey local song says why it cannot play.
 - **J** goes to the playing song in its playlist.
+- **Ctrl+Z** undoes removing songs from a playlist while the notice with **Undo** shows.
 
 ## 1.0.0
 

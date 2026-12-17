@@ -200,6 +200,22 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     {
         actions.push(Action::ToggleSaved(now.uri));
     }
+    // The newest Undo on show. A text field has its own undo, and with no
+    // Undo on show the keys are left alone.
+    if !editing_text
+        && let Some(id) = app
+            .toasts
+            .iter()
+            .rev()
+            .find(|toast| toast.offers_undo())
+            .map(|toast| toast.id)
+        // consume_key would take Ctrl+Shift+Z, which is redo, as well.
+        && ctx.input_mut(|input| {
+            !input.modifiers.shift && input.consume_key(Modifiers::COMMAND, Key::Z)
+        })
+    {
+        actions.push(Action::ToastAction(id));
+    }
     // To the playing song in the playlist, album or radio it plays from.
     if !editing_text
         && app.dialog.is_none()
@@ -380,6 +396,10 @@ pub fn shortcuts(locale: Locale) -> Vec<(Cow<'static, str>, Cow<'static, str>)> 
             gettext(locale, "Song list: play the selected songs next"),
         ),
         (keys("Delete"), gettext(locale, "Remove from this playlist")),
+        (
+            keys(platform_shortcut("Ctrl+Z", "Cmd+Z")),
+            gettext(locale, "Undo the removal, while its notice shows"),
+        ),
         (
             // Translators: Translate "Triple-click". It is a mouse gesture, not a key.
             gettext(locale, "Triple-click"),
@@ -875,6 +895,88 @@ mod tests {
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);
         assert!(text.ends_with('j'));
+    }
+
+    /// Ctrl+Z presses the newest Undo on show: not a button that does
+    /// something else, not one whose notice is gone, and never while a text
+    /// field, which has its own undo, is focused.
+    #[test]
+    fn ctrl_z_presses_the_newest_undo_on_show() {
+        let root =
+            std::env::temp_dir().join(format!("spotifast-undo-keys-test-{}", std::process::id()));
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            dirs,
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        crate::demo::populate(&mut app);
+        app.toasts.clear();
+        let undo = |serial| Action::UndoPlaylistRemoval {
+            playlist_id: "edit".into(),
+            serial,
+        };
+        let command = if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        let ctx = egui::Context::default();
+        let field = egui::Id::unique("undo-test-field");
+        let mut text = String::from("typed");
+        let mut press = |app: &mut App, modifiers: Modifiers| {
+            app.actions.clear();
+            let input = egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key: Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                handle(app, ui.ctx());
+                ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            });
+            output.textures_delta.clear();
+            format!("{:?}", app.actions)
+        };
+        assert_eq!(press(&mut app, command), "[]", "nothing to undo");
+        app.toast_with_action("Removed", "Undo", undo(1));
+        app.toast_with_action("Removed", "Undo", undo(2));
+        let newest = app.toasts[1].id;
+        app.toast_with_action(
+            "Removed",
+            "Save again",
+            Action::SetSavedMany {
+                uris: vec!["spotify:track:a".into()],
+                saved: true,
+            },
+        );
+        let presses = |id| format!("{:?}", [Action::ToastAction(id)]);
+        assert_eq!(press(&mut app, command), presses(newest));
+        assert_eq!(press(&mut app, command | Modifiers::SHIFT), "[]", "redo");
+        app.toasts[1].created -= crate::model::Toast::ACTION_LIFETIME;
+        let older = app.toasts[0].id;
+        assert_eq!(press(&mut app, command), presses(older), "one is gone");
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        press(&mut app, Modifiers::NONE);
+        assert_eq!(press(&mut app, command), "[]", "the field's own undo");
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// egui ignores an extra Shift when it matches a shortcut, so the
