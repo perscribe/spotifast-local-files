@@ -237,6 +237,13 @@ struct TrackIntent {
     confirmation: TrackConfirmation,
 }
 
+/// When a song the app itself puts back in line counts as added: the listener
+/// asking for it now is not the second half of a double click.
+fn before_a_double_click() -> Instant {
+    let now = Instant::now();
+    now.checked_sub(QUEUE_ADD_DEBOUNCE).unwrap_or(now)
+}
+
 /// Whether this command makes another song play.
 fn changes_song(action: RemoteAction) -> bool {
     matches!(
@@ -5088,6 +5095,9 @@ impl App {
                         continue;
                     }
                     self.show_queued_song(&uri, "");
+                    if let Some(addition) = self.pending_queue_adds.last_mut() {
+                        addition.at = before_a_double_click();
+                    }
                     // Spotify's queue refuses local files; the engine
                     // queues them itself.
                     if local_file && now.local {
@@ -11647,7 +11657,9 @@ impl App {
                 for addition in &mut self.pending_queue_adds {
                     if addition.write.is_some_and(|(write, _)| write == request) {
                         addition.write = None;
-                        addition.at = Instant::now();
+                        // It waits for an answer from here on, but the click
+                        // was made when it was made.
+                        addition.at = addition.at.max(before_a_double_click());
                     }
                 }
                 if let Err(error) = result {
@@ -14989,7 +15001,7 @@ impl App {
         let item = self.optimistic_queue_item(&self.manual_queue[row], "");
         self.pending_queue_adds.push(PendingQueueAdd {
             item,
-            at: Instant::now(),
+            at: before_a_double_click(),
             manual_index: row,
             write: None,
         });
@@ -25310,6 +25322,23 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// Play puts the saved songs back in line. Asking for one of them again
+    /// right then was taken for a double click.
+    #[test]
+    fn a_restored_song_can_be_queued_again_at_once() {
+        let x = "spotify:track:x";
+        let mut app = reopened_with(&[x], &[x]);
+        heard(&mut app, "spotify:track:d");
+        app.apply(
+            Action::AddToQueue {
+                uri: x.into(),
+                label: "x".into(),
+            },
+            &egui::Context::default(),
+        );
+        assert_eq!(app.manual_queue, [x, x]);
+    }
+
     /// Next moves the queue head to the playing row immediately.
     #[test]
     fn next_pops_the_queue_head_into_now_playing() {
@@ -26895,7 +26924,7 @@ mod tests {
         assert!(
             app.pending_queue_adds
                 .iter()
-                .all(|addition| addition.at.elapsed() < Duration::from_secs(1))
+                .all(|addition| addition.at.elapsed() < Duration::from_secs(2))
         );
         app.backend.shutdown();
     }
