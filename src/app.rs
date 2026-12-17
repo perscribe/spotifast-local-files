@@ -13854,7 +13854,9 @@ impl App {
         let playing = self.now_playing().map(|now| now.playing);
         match self.target() {
             Target::Local => {
-                if self.local.is_active() {
+                // The first song may still load: it pauses as well.
+                let loading = self.local.loading && playing == Some(true);
+                if self.local.is_active() || loading {
                     self.backend.player(PlayerCommand::Toggle);
                 } else if let Some(remote) = self.remote_fresh() {
                     // Nothing is playing locally: resume on this computer.
@@ -26152,6 +26154,31 @@ mod tests {
             result: Ok(()),
         });
         assert_eq!(app.selected_device.as_deref(), Some("own"));
+        app.backend.shutdown();
+    }
+
+    /// Pause, pressed while the first song still loaded, started it again
+    /// from the place last saved, or even another song.
+    #[test]
+    fn pause_reaches_the_player_while_the_first_song_loads() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.resume_track = Some("spotify:track:before".into());
+        let PlayableItem::Track(song) = queued_song("spotify:track:a") else {
+            unreachable!("a song");
+        };
+        app.track_cache.insert("a".into(), song);
+        let play = PlayRequest::context("spotify:playlist:list");
+        app.start_play(play.starting_at_uri("spotify:track:a"), false);
+        assert_eq!(app.target(), Target::Local);
+        app.local.loading = true;
+        app.local.loading_uri = Some("spotify:track:a".into());
+        let shown = app.now_playing().map(|now| now.playing);
+        assert_eq!(shown, Some(true));
+        app.backend.take_player_commands();
+        app.apply(Action::TogglePlay, &ctx);
+        let sent = app.backend.take_player_commands();
+        assert!(matches!(sent[..], [PlayerCommand::Toggle]), "{sent:?}");
         app.backend.shutdown();
     }
 
