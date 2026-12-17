@@ -82,8 +82,9 @@ is on `main` and CI passes, it is released like any new version.
 
 Upstream's workflows sign with upstream's accounts and publish to upstream's
 website, package repositories and issue tracker, so none of them is kept here.
-This fork has its own three, under names upstream does not use:
-`local-files-ci.yml`, `local-files-release.yml` and `local-files-upstream.yml`.
+This fork has its own four, under names upstream does not use:
+`local-files-ci.yml`, `local-files-release.yml`, `local-files-upstream.yml` and
+`local-files-repo-page.yml`.
 `renovate.json` is gone too. A merge never takes anything in `.github` from
 upstream.
 

@@ -71,8 +71,9 @@ Delete the variable, or set it to `true`, to go back. Any other value counts as
 
    If `main` gets a branch rule, let deploy keys bypass it.
 2. **The signing key**, below, in the secret `UPDATE_SIGNING_KEY`.
-3. **Merge button**: Settings, General, Pull Requests: turn off **Allow squash
-   merging** and **Allow rebase merging**.
+3. **The repository page token**, in the secret `REPO_ADMIN_TOKEN`. See
+   [The repository page](#the-repository-page). It also turns off squash and
+   rebase merging, which an update must never use.
 4. Only for `AUTO_PUBLISH=false`: Settings, Actions, General, tick **Allow GitHub
    Actions to create and approve pull requests**. Without it you get an issue
    with a link that opens the pull request. Leave the default token read-only.
@@ -101,6 +102,8 @@ repository, and sends an email first. Turn it on again under Actions, Upstream.
    a local file, and a playlist with both.
 6. Make the repository public, then publish the draft. While it is private,
    neither `install.ps1` nor the download links work for anyone else.
+   Publishing it also runs **Repository page**, which turns on private
+   vulnerability reporting now that the repository is public.
 7. Check that both links in `README.md` download, and that this installs it:
 
    ```powershell
@@ -189,6 +192,42 @@ together:
 | `README.md`, `packaging/release-notes/`, `packaging/winget/`, this file | links and text |
 | `CHANGELOG.md`, `CONTRIBUTING.md`, `docs/install.md`, `docs/local-files.md`, `.github/SECURITY.md`, the issue and pull request templates | links and text |
 | `.github/assets/logo.svg`, `SOCIAL` in `contrib/perscribe/readme/capture.py` | display name in the pictures |
+| `.github/repo-page.json`, `REPOSITORY` in `contrib/perscribe/sync-repo-page.py` | repository, the About box |
+
+## The repository page
+
+The About box (description, website, topics) and some settings on GitHub come
+from `.github/repo-page.json`. Do not change them on GitHub: the next run puts
+the file's values back. To change the page, edit the file and push it to `main`.
+The **Repository page** workflow then applies it. It also runs when you publish
+a release yourself, such as a draft, and by hand (Actions, Repository page, Run
+workflow). Releases that the workflows publish by themselves do not start it:
+GitHub starts no workflow for what another workflow's token does.
+
+Keep the description free of version numbers, so it never goes stale. Topics are
+lowercase, at most 20.
+
+The workflow's own token cannot change repository settings, so it needs a
+token of yours. Without it, the workflow does nothing and says so.
+
+- Make a fine-grained token (GitHub, Settings, Developer settings, Personal
+  access tokens, Fine-grained tokens) for this repository only, with
+  **Administration: Read and write**.
+- Save it as the repository secret `REPO_ADMIN_TOKEN`.
+- Make a new one before it expires.
+
+To see what would change, without changing anything:
+
+```sh
+python contrib/perscribe/sync-repo-page.py --dry-run
+```
+
+Leave out `--dry-run` to apply it with your own `gh` login.
+
+Private vulnerability reporting exists only for public repositories, so it is
+turned on by the first run after the repository goes public. The social preview
+picture cannot be set this way: upload it by hand under Settings, General,
+Social preview.
 
 ## Winget
 
