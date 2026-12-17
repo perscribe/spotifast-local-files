@@ -187,13 +187,11 @@ impl<T> Queue<T> {
         let Some(previous) = previous else {
             return false;
         };
-        if self.cursor > 0
-            && self.order.get(self.cursor) == Some(&self.current)
-            && self.order[self.cursor - 1] == previous
-        {
-            // A step back within the context moves its cursor back, so the
-            // interrupted song plays next from the context itself. Holding it
-            // in front instead left it twice in line after a shuffle change.
+        if self.cursor > 0 && self.order.get(self.cursor) == Some(&self.current) {
+            // Leaving a context song moves the cursor back, so it plays next
+            // from the context itself. Holding it in front instead left it
+            // twice in line after a shuffle change, and a song queued then
+            // waited behind it.
             self.cursor -= 1;
         } else {
             // Otherwise put the interrupted occurrence back at the front.
@@ -556,6 +554,23 @@ mod tests {
         assert_eq!(queue.upcoming().copied().collect::<Vec<_>>(), ["c", "d"]);
         // The skipped manual slot was released.
         assert_eq!(queue.items.iter().filter(|item| item.is_some()).count(), 4);
+    }
+
+    /// A song queued after Previous waited behind the playlist's song that
+    /// Previous had left.
+    #[test]
+    fn a_song_queued_after_previous_plays_before_the_context() {
+        let mut queue = Queue::new(vec!["a", "b", "c", "d"], 0).unwrap();
+        assert!(queue.jump(1));
+        assert_eq!(queue.current(), &"c");
+        assert!(queue.previous());
+        assert_eq!(queue.current(), &"a");
+        assert_eq!(queue.manual_len(), 0);
+        queue.add("q");
+        assert_eq!(
+            queue.upcoming().copied().collect::<Vec<_>>(),
+            ["q", "c", "d"]
+        );
     }
 
     #[test]
