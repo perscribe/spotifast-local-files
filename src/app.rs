@@ -5171,6 +5171,12 @@ impl App {
         if !queue_already_updated && !repeating && !restored && !on_its_way {
             self.consume_manual_queue_head(&now.uri);
         }
+        // Then the playlist's row leaves, and the queued one stays.
+        let row = if on_its_way {
+            self.queued_rows_len()
+        } else {
+            0
+        };
         if !queue_already_updated
             && !repeating
             && !restored
@@ -5184,10 +5190,10 @@ impl App {
             if !accounted
                 && queue
                     .queue
-                    .first()
+                    .get(row)
                     .is_some_and(|item| item.uri() == now.uri)
             {
-                let item = queue.queue.remove(0);
+                let item = queue.queue.remove(row);
                 queue.currently_playing = Some(item);
                 self.note_started_rows(std::slice::from_ref(&now.uri));
             }
@@ -26097,6 +26103,26 @@ mod tests {
             assert!(app.manual_queue.is_empty());
             app.backend.shutdown();
         }
+    }
+
+    /// The playlist's next song was queued as well, just as it started. The
+    /// queued row left in its place and came back with the next answer.
+    #[test]
+    fn the_playlists_copy_leaves_while_the_queued_one_is_on_its_way() {
+        let (_ctx, mut app) = listening_on_soloist("copy-on-its-way");
+        let (a, x, y) = ("spotify:track:a", "spotify:track:x", "spotify:track:y");
+        app.last_now_playing_uri = Some(a.into());
+        app.queue = loaded_queue(a, &[x]);
+        app.queue_one(x.into(), "x".into(), false);
+        app.queue_one(y.into(), "y".into(), false);
+        assert_eq!(rows_shown(&app), [x, y, x]);
+        let mut remote = soloist_snapshot(Some(x), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.on_now_playing_changed();
+        assert_eq!(app.manual_queue, [x, y]);
+        assert_eq!(rows_shown(&app), [x, y]);
+        app.backend.shutdown();
     }
 
     /// Next moves the queue head to the playing row immediately.
