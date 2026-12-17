@@ -19121,7 +19121,10 @@ impl App {
                 last_page: Some(self.page().encode()),
                 recent_contexts: self.recent_contexts.clone(),
                 last_context: self.resume_context.clone(),
-                last_mixed_context: self.mixed_context.clone(),
+                last_mixed_context: self.mixed_context.clone().or_else(|| {
+                    // Just started: no report has named its playlist yet.
+                    self.resume_context.clone().filter(|_| self.mixed_playback)
+                }),
                 last_track: self.resume_track.clone(),
                 last_position_ms: self.resume_position_ms,
                 collapsed_folders: self.collapsed_folders.clone(),
@@ -31338,6 +31341,32 @@ mod tests {
             result: Err(crate::api::ApiError::Network("no folder".into())),
         });
         assert!(app.queue_start_pending.is_none());
+        app.backend.shutdown();
+    }
+
+    /// Closing just after a mixed playlist started: nothing had named it yet,
+    /// so the app opened for a plain one and dropped the queued local file.
+    #[test]
+    fn a_local_file_queued_as_a_mixed_playlist_starts_survives_closing() {
+        let (_ctx, mut app) = listening_on_soloist("mixed-just-started");
+        let file = "spotify:local:Band:Album:Song:215";
+        let mixed = "spotify:playlist:mixed";
+        app.resume_context = Some(mixed.into());
+        app.resume_track = Some("spotify:track:song".into());
+        app.mixed_context = None;
+        app.on_mixed_playback(true);
+        app.manual_queue = vec![file.into()];
+        app.assumed_context = Some(AssumedContext {
+            uri: mixed.into(),
+            shuffle: None,
+            at: Instant::now(),
+        });
+        app.save_session();
+        app.flush_files();
+        let saved = SessionState::load(&app.dirs.session_file());
+        assert_eq!(saved.last_added_queue, [file]);
+        assert_eq!(saved.last_mixed_context.as_deref(), Some(mixed));
+        assert_eq!(saved.last_context.as_deref(), Some(mixed));
         app.backend.shutdown();
     }
 
