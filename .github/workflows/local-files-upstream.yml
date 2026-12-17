@@ -1,0 +1,196 @@
+# Follows upstream's stable releases. A release that merges cleanly and passes
+# every check is published by itself; anything else publishes nothing and opens
+# one issue. The repository variable AUTO_PUBLISH=false makes it open a pull
+# request instead. RELEASING.md describes the whole way.
+#
+# Upstream's code runs only in jobs with a read-only token and no secret.
+name: Upstream
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# One at a time, start to finish.
+concurrency:
+  group: upstream
+  cancel-in-progress: false
+
+jobs:
+  # Cheap, on Linux, and usually the end of it: looks for a release, merges it
+  # and writes the version and notes. It runs our scripts only.
+  prepare:
+    name: Find and merge
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      action: ${{ steps.look.outputs.action }}
+      tag: ${{ steps.look.outputs.tag }}
+      held: ${{ steps.look.outputs.held }}
+      main: ${{ steps.look.outputs.main }}
+      upstream: ${{ steps.look.outputs.upstream }}
+      auto: ${{ steps.look.outputs.auto }}
+      key: ${{ steps.key.outputs.key }}
+      merge: ${{ steps.merge.outputs.result }}
+      files: ${{ steps.merge.outputs.files }}
+      version: ${{ steps.bump.outputs.version }}
+      head: ${{ steps.bump.outputs.head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Copies, so nothing a merge puts in the tree is ever run here. No step
+      # sees the key itself, only whether there is one.
+      - name: Set up
+        id: key
+        env:
+          KEY: ${{ secrets.UPSTREAM_PUSH_KEY != '' && 'yes' || 'no' }}
+        run: |
+          mkdir "$RUNNER_TEMP/fork"
+          cp contrib/perscribe/*.py "$RUNNER_TEMP/fork/"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+      - name: Look for a new upstream release
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.key.outputs.key }}
+          SWITCH: ${{ vars.AUTO_PUBLISH }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }}
+        run: python3 "$RUNNER_TEMP/fork/upstream.py" look --repository "$GITHUB_REPOSITORY" --key "$KEY" "--switch=$SWITCH" ${MANUAL:+"$MANUAL"}
+      - name: Merge it
+        id: merge
+        if: steps.look.outputs.action == 'merge'
+        env:
+          TAG: ${{ steps.look.outputs.tag }}
+          COMMIT: ${{ steps.look.outputs.upstream }}
+        run: |
+          git switch --quiet -c "update/$TAG"
+          python3 "$RUNNER_TEMP/fork/upstream.py" merge --for-workflow --tag "$TAG" --commit "$COMMIT"
+      - name: Write the version and notes
+        id: bump
+        if: steps.merge.outputs.result == 'clean'
+        env:
+          TAG: ${{ steps.look.outputs.tag }}
+          HELD: ${{ steps.look.outputs.held }}
+          MAIN: ${{ steps.look.outputs.main }}
+          COMMIT: ${{ steps.look.outputs.upstream }}
+        run: |
+          python3 "$RUNNER_TEMP/fork/upstream.py" bump --for-workflow --repository "$GITHUB_REPOSITORY" --held "$HELD"
+          version=$(sed -nE 's/^version = "([0-9.]+)"$/\1/p' Cargo.toml | head -n 1)
+          python3 "$RUNNER_TEMP/fork/upstream.py" summary --tag "$TAG" --held "$HELD" --upstream "$COMMIT" --version "$version" >> "$GITHUB_STEP_SUMMARY"
+          git bundle create "$RUNNER_TEMP/update.bundle" "$MAIN..refs/heads/update/$TAG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.merge.outputs.result == 'clean'
+        with:
+          name: upstream-update
+          path: ${{ runner.temp }}/update.bundle
+          if-no-files-found: error
+          retention-days: 7
+
+  # The normal way: the same gates and the same publishing as any release.
+  release:
+    name: Release
+    needs: prepare
+    if: needs.prepare.outputs.head != '' && needs.prepare.outputs.key == 'yes' && needs.prepare.outputs.auto == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/local-files-release.yml
+    with:
+      update: ${{ needs.prepare.outputs.tag }}
+      head: ${{ needs.prepare.outputs.head }}
+    secrets:
+      UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+      UPSTREAM_PUSH_KEY: ${{ secrets.UPSTREAM_PUSH_KEY }}
+
+  # With AUTO_PUBLISH=false: the checks, then a pull request to approve.
+  checks:
+    name: Checks
+    needs: prepare
+    if: needs.prepare.outputs.head != '' && needs.prepare.outputs.key == 'yes' && needs.prepare.outputs.auto == 'false'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/local-files-ci.yml
+    with:
+      update: ${{ needs.prepare.outputs.tag }}
+      head: ${{ needs.prepare.outputs.head }}
+
+  propose:
+    name: Open the pull request
+    needs: [prepare, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      # The key pushes: GitHub lets no workflow token push upstream's history,
+      # because it holds changes to upstream's workflows.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.UPSTREAM_PUSH_KEY }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: upstream-update
+          path: ${{ runner.temp }}/upstream-update
+      - name: Push the branch and open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          HELD: ${{ needs.prepare.outputs.held }}
+          MAIN: ${{ needs.prepare.outputs.main }}
+          COMMIT: ${{ needs.prepare.outputs.upstream }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          HEAD: ${{ needs.prepare.outputs.head }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git fetch --no-tags --quiet https://github.com/crmne/spotifast '+refs/tags/v*:refs/upstream-tags/v*'
+          python3 contrib/perscribe/upstream.py propose --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" --held "$HELD" --main "$MAIN" --upstream "$COMMIT" --version "$VERSION" --head "$HEAD" \
+            --run "$RUN" --bundle "$RUNNER_TEMP/upstream-update/update.bundle"
+
+  # One issue for anything that stopped, and its end once a release is out.
+  report:
+    name: Report
+    needs: [prepare, release, checks, propose]
+    if: always() && needs.prepare.outputs.action == 'merge' && needs.propose.result != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ needs.release.result == 'success' && 'published' || 'stopped' }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          HELD: ${{ needs.prepare.outputs.held }}
+          MAIN: ${{ needs.prepare.outputs.main }}
+          COMMIT: ${{ needs.prepare.outputs.upstream }}
+          KEY: ${{ needs.prepare.outputs.key }}
+          MERGE: ${{ needs.prepare.outputs.merge }}
+          FILES: ${{ needs.prepare.outputs.files }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          HEAD: ${{ needs.prepare.outputs.head }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 contrib/perscribe/upstream.py report --repository "$GITHUB_REPOSITORY" --outcome "$OUTCOME" \
+            --tag "$TAG" --held "$HELD" --main "$MAIN" --upstream "$COMMIT" --key "$KEY" "--merge=$MERGE" \
+            "--files=$FILES" "--version=$VERSION" "--head=$HEAD" --run "$RUN" --run-id "$GITHUB_RUN_ID"
