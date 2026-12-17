@@ -26,6 +26,9 @@ audio stays on your PC. Another computer or phone shows the song, but can only
 play it from its own copy of the file. Spotify explains how to set that up on a
 phone in its [local files help page](https://support.spotify.com/article/local-files/).
 
+Remove a local song from a playlist like any other song, with **Undo** if you
+change your mind. This needs the app to be connected for playback on this PC.
+
 ## Play a mixed playlist
 
 Press Play as usual. With Soloist, Spotify songs play through Soloist and local

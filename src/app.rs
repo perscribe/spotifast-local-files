@@ -14574,7 +14574,8 @@ impl App {
 
     /// The picked rows to remove one by one, when the removal includes a
     /// song the loaded rows hold more than once: by URI, Spotify would
-    /// remove every copy (#937). Only rows whose positions are exact count:
+    /// remove every copy (#937). A local file takes the same way, since the
+    /// Web API refuses its URI. Only rows whose positions are exact count:
     /// the rows load from the start and each position holds its song.
     fn repeated_rows_to_remove(
         &self,
@@ -14589,10 +14590,11 @@ impl App {
         let holds = |row: &crate::api::models::PlaylistItem, uri: &str| {
             row.playable().is_some_and(|item| item.uri() == uri)
         };
-        let repeated = uris
-            .iter()
-            .any(|uri| items.items.iter().filter(|row| holds(row, uri)).count() > 1);
-        if !repeated {
+        let by_row = uris.iter().any(|uri| {
+            uri.starts_with(LOCAL_URI_PREFIX)
+                || items.items.iter().filter(|row| holds(row, uri)).count() > 1
+        });
+        if !by_row {
             return None;
         }
         uris.iter()
@@ -14621,12 +14623,21 @@ impl App {
         rows.sort_by_key(|row| std::cmp::Reverse(row.position));
         rows.dedup_by_key(|row| row.position);
         self.prepare_playlist_mutation(&playlist_id);
+        let mut gone = Vec::new();
         if let Some(page) = self.playlist_pages.get_mut(&playlist_id) {
             for row in &rows {
                 if (row.position as usize) < page.items.items.len() {
                     page.items.items.remove(row.position as usize);
                 }
             }
+            // The song's last known copy leaves the playlist's check too.
+            gone.extend(rows.iter().map(|row| row.uri.clone()).filter(|uri| {
+                !page
+                    .items
+                    .items
+                    .iter()
+                    .any(|row| row.playable().is_some_and(|item| item.uri() == uri))
+            }));
             page.items.revision = page.items.revision.wrapping_add(1);
             let removed = rows.len() as u32;
             let items = &page.items.items;
@@ -14645,6 +14656,9 @@ impl App {
             {
                 count.total = count.total.saturating_sub(removed);
             }
+        }
+        for uri in gone {
+            self.note_membership(&playlist_id, &uri, false);
         }
         self.playlist_busy = true;
         self.backend
@@ -15728,6 +15742,11 @@ impl App {
                 }
                 self.playlist_busy = true;
                 self.remember_removal_undo(&playlist_id, undo);
+                if uris.iter().any(|uri| uri.starts_with(LOCAL_URI_PREFIX)) {
+                    self.backend
+                        .send(Command::RemovePlaylistSongs { playlist_id, uris });
+                    return;
+                }
                 self.backend.api(ApiRequest::RemoveFromPlaylist {
                     playlist_id,
                     uris,
@@ -38183,6 +38202,86 @@ mod tests {
             assert_eq!(row_uris(&app), left);
             assert!(app.backend.take_playlist_row_removals().is_empty());
         }
+    }
+
+    /// The Web API refuses a local file's URI (#1535), so a picked local
+    /// song, alone or among Spotify songs, is removed by its row through the
+    /// session, and Undo puts everything back.
+    #[test]
+    fn removing_local_songs_goes_through_the_session_and_offers_undo() {
+        let (a, local, b) = (
+            "spotify:track:a",
+            "spotify:local:Artist:Album:Song:180",
+            "spotify:track:b",
+        );
+        for (uris, positions, left) in [
+            (vec![local], vec![1], vec![a, b]),
+            (vec![a, local], vec![0, 1], vec![b]),
+        ] {
+            let mut app = headless_app();
+            app.backend.set_offline(true);
+            playlist_with_rows(&mut app, &[a, local, b]);
+            app.playlist_membership.insert(
+                "edit".into(),
+                PlaylistMembership {
+                    snapshot: None,
+                    uris: [a, local, b].map(String::from).into_iter().collect(),
+                    edits: Vec::new(),
+                },
+            );
+            let ctx = egui::Context::default();
+            app.apply(
+                Action::RemoveFromPlaylist {
+                    playlist_id: "edit".into(),
+                    uris: uris.iter().map(|uri| uri.to_string()).collect(),
+                    positions: positions.clone(),
+                },
+                &ctx,
+            );
+            assert_eq!(row_uris(&app), left);
+            assert_eq!(app.playlist_holds("edit", local), Some(false));
+            assert_eq!(app.playlist_holds("edit", b), Some(true));
+            let sent = app.backend.take_playlist_row_removals();
+            let [(_, rows)] = sent.as_slice() else {
+                panic!("one removal, got {sent:?}");
+            };
+            assert_eq!(rows.len(), positions.len());
+            assert!(rows.iter().any(|row| row.uri == local && row.position == 1));
+            let undo = confirm_removal(&mut app).expect("the removal offers Undo");
+            app.apply(Action::ToastAction(undo), &ctx);
+            assert_eq!(row_uris(&app), [a, local, b]);
+        }
+    }
+
+    /// Save in knows no rows: unticking a playlist takes every copy of a
+    /// local song through the session, whether or not its page is loaded.
+    #[test]
+    fn save_in_removes_a_local_song_through_the_session() {
+        let (a, local) = ("spotify:track:a", "spotify:local:Artist:Album:Song:180");
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        playlist_with_rows(&mut app, &[local, a, local]);
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::UpdatePlaylists {
+                item: Box::new(local_track(local)),
+                add: Vec::new(),
+                remove: vec!["edit".into(), "unopened".into()],
+            },
+            &ctx,
+        );
+        assert_eq!(row_uris(&app), [a]);
+        assert_eq!(
+            app.backend.take_playlist_song_removals(),
+            [
+                ("edit".to_string(), vec![local.to_string()]),
+                ("unopened".to_string(), vec![local.to_string()]),
+            ]
+        );
+        assert!(app.backend.take_playlist_row_removals().is_empty());
+        let undo = confirm_removal(&mut app).expect("the removal offers Undo");
+        app.apply(Action::ToastAction(undo), &ctx);
+        assert_eq!(row_uris(&app), [local, a, local]);
     }
 
     /// The Undo button of the newest toast, once Spotify has made the

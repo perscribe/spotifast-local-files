@@ -1046,6 +1046,13 @@ pub enum Command {
         playlist_id: String,
         rows: Vec<session_reads::RemovedRow>,
     },
+    /// Remove every copy of these songs through the streaming session, for
+    /// a removal with local files in it, which the Web API refuses. Answers
+    /// as `ApiResponse::PlaylistItemsChanged`.
+    RemovePlaylistSongs {
+        playlist_id: String,
+        uris: Vec<String>,
+    },
     PrereleaseSaved {
         session_generation: u64,
         uri: String,
@@ -1351,6 +1358,8 @@ pub struct Backend {
     #[cfg(test)]
     playlist_row_removals: std::sync::Mutex<Vec<(String, Vec<session_reads::RemovedRow>)>>,
     #[cfg(test)]
+    playlist_song_removals: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    #[cfg(test)]
     playlist_cache_loads: std::sync::Mutex<Vec<(String, u64)>>,
     #[cfg(test)]
     home_cache_stores:
@@ -1456,6 +1465,8 @@ impl Backend {
             #[cfg(test)]
             playlist_row_removals: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
+            playlist_song_removals: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
             playlist_cache_loads: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             home_cache_stores: std::sync::Mutex::new(Vec::new()),
@@ -1483,6 +1494,13 @@ impl Backend {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(cache.clone());
+        }
+        #[cfg(test)]
+        if let Command::RemovePlaylistSongs { playlist_id, uris } = &command {
+            self.playlist_song_removals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((playlist_id.clone(), uris.clone()));
         }
         #[cfg(test)]
         if let Command::RemovePlaylistRows { playlist_id, rows } = &command {
@@ -1656,6 +1674,16 @@ impl Backend {
                 .push((*period, *offset, *full, *generation));
         }
         self.send(Command::Api(request));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_playlist_song_removals(&self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(
+            &mut *self
+                .playlist_song_removals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     #[cfg(test)]
@@ -3075,7 +3103,10 @@ impl Worker {
                     generation,
                 } => self.set_prerelease_saved(uri, saved, generation),
                 Command::RemovePlaylistRows { playlist_id, rows } => {
-                    self.remove_playlist_rows(playlist_id, rows)
+                    self.remove_from_playlist(playlist_id, SessionRemoval::Rows(rows))
+                }
+                Command::RemovePlaylistSongs { playlist_id, uris } => {
+                    self.remove_from_playlist(playlist_id, SessionRemoval::Songs(uris))
                 }
                 Command::PrereleaseSaved {
                     session_generation,
@@ -4852,7 +4883,7 @@ impl Worker {
         }
     }
 
-    fn remove_playlist_rows(&self, playlist_id: String, rows: Vec<session_reads::RemovedRow>) {
+    fn remove_from_playlist(&self, playlist_id: String, removal: SessionRemoval) {
         let answer = |id: String, result: Result<Option<String>, String>| {
             Event::Api(Box::new(ApiResponse::PlaylistItemsChanged {
                 id,
@@ -4860,15 +4891,13 @@ impl Worker {
                 result: result.map_err(|message| ApiError::Status { status: 0, message }),
             }))
         };
-        // The Web API would remove every copy, so without the session the
-        // change is refused rather than made bigger than asked.
+        // The Web API would remove every copy and refuses local files, so
+        // without the session the change is refused rather than made bigger
+        // than asked or sent to fail.
         let Some(engine) = self.engine.clone().filter(|_| self.signed_in) else {
             self.emit(answer(
                 playlist_id,
-                Err(
-                    "Removing one copy of a repeated song needs local playback. Try again when connected."
-                        .into(),
-                ),
+                Err(removal.needs_session().to_string()),
             ));
             return;
         };
@@ -4881,7 +4910,7 @@ impl Worker {
                 _ = cancelled.changed() => return,
                 result = tokio::time::timeout(
                     RADIO_TIMEOUT,
-                    session_reads::remove_playlist_rows(engine.session(), &playlist_id, &rows),
+                    removal.run(engine.session(), &playlist_id),
                 ) => match result {
                     Ok(result) => result.map_err(|error| format!("{error:#}")),
                     Err(_) => Err("Spotify took too long to answer. Check the playlist and try again.".into()),
@@ -5848,6 +5877,45 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         | ApiRequest::HomeEpisodes { .. }
         | ApiRequest::Track { .. }
         | ApiRequest::Episode { .. } => Operation::Catalog,
+    }
+}
+
+/// A playlist removal only the streaming session can make.
+enum SessionRemoval {
+    /// These rows, leaving the songs' other copies.
+    Rows(Vec<session_reads::RemovedRow>),
+    /// Every copy of these songs.
+    Songs(Vec<String>),
+}
+
+impl SessionRemoval {
+    /// Why the removal cannot be made while the session is away.
+    fn needs_session(&self) -> &'static str {
+        let local = |uri: &str| uri.starts_with("spotify:local:");
+        let holds_local = match self {
+            Self::Rows(rows) => rows.iter().any(|row| local(&row.uri)),
+            Self::Songs(uris) => uris.iter().any(|uri| local(uri)),
+        };
+        if holds_local {
+            "Removing a local song needs local playback. Try again when connected."
+        } else {
+            "Removing one copy of a repeated song needs local playback. Try again when connected."
+        }
+    }
+
+    async fn run(
+        &self,
+        session: &librespot_core::session::Session,
+        playlist_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        match self {
+            Self::Rows(rows) => {
+                session_reads::remove_playlist_rows(session, playlist_id, rows).await
+            }
+            Self::Songs(uris) => {
+                session_reads::remove_playlist_songs(session, playlist_id, uris).await
+            }
+        }
     }
 }
 
