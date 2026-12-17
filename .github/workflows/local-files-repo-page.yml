@@ -1,0 +1,43 @@
+# Keeps the repository's GitHub page (About box, topics, settings) as
+# .github/repo-page.json says (RELEASING.md, "The repository page"). The
+# workflow's own token cannot change repository settings, so this uses the
+# secret REPO_ADMIN_TOKEN, and does nothing without it.
+name: Repository page
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/repo-page.json
+      - contrib/perscribe/sync-repo-page.py
+      - .github/workflows/local-files-repo-page.yml
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: repo-page
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync the repository page
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Apply .github/repo-page.json
+        env:
+          GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::notice::The secret REPO_ADMIN_TOKEN is not set, so the repository page was left as it is. RELEASING.md says how to set it.'
+            exit 0
+          fi
+          python3 contrib/perscribe/sync-repo-page.py --repo "$GITHUB_REPOSITORY"
