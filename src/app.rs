@@ -15194,6 +15194,7 @@ impl App {
         let resumes_here = matches!(self.target(), Target::Local | Target::Remote(None))
             || self.targets_own_soloist();
         resumes_here
+            && self.manual_queue.is_empty()
             && (!self.resume_queue.is_empty() || (self.queue_remembered && self.resume_only()))
     }
 
@@ -26011,6 +26012,20 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// Listens to `a` on our Soloist, with these songs queued and `c` next.
+    fn queued_on_soloist(name: &str, queued: &[&str]) -> (egui::Context, App) {
+        let (ctx, mut app) = listening_on_soloist(name);
+        app.selected_device = Some("own".into());
+        let mut remote = soloist_snapshot(Some("spotify:track:a"), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.last_now_playing_uri = Some("spotify:track:a".into());
+        app.manual_queue = queued.iter().map(|uri| uri.to_string()).collect();
+        let rows = [queued, &["spotify:track:c"]].concat();
+        app.queue = loaded_queue("spotify:track:a", &rows);
+        (ctx, app)
+    }
+
     /// Opening the app while a phone was paused on some song, perhaps since
     /// days, dropped the saved queue and saved the loss.
     #[test]
@@ -26033,6 +26048,23 @@ mod tests {
         app.remote.as_mut().unwrap().state.is_playing = true;
         app.on_now_playing_changed();
         assert!(app.resume_queue.is_empty(), "something else plays now");
+    }
+
+    /// The new song took the top row, and the queued ones showed as songs of
+    /// the playlist.
+    #[test]
+    fn a_song_queued_before_the_first_play_goes_behind_those_the_player_has() {
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let (_ctx, mut app) = queued_on_soloist("queued-while-idle", &[x]);
+        app.queue_remembered = true;
+        app.resume_track = Some("spotify:track:a".into());
+        app.remote = None;
+        assert!(app.resume_only());
+        app.queue_one(y.into(), "y".into(), false);
+        assert!(app.resume_queue.is_empty());
+        assert_eq!(app.manual_queue, [x, y]);
+        assert_eq!(rows_shown(&app), [x, y, c]);
+        app.backend.shutdown();
     }
 
     /// Every answer during a held back addition asked for the playback state
