@@ -491,7 +491,7 @@ def propose(args):
 
 
 BY_HAND = """\
-ask Claude to merge it: "Merge Spotifast {tag} into the local files fork with `contrib/perscribe/update-upstream.ps1`, and follow `contrib/perscribe/README.md`". The result must reach `main` as a real merge, not a squash."""
+merge it by hand with `contrib/perscribe/update-upstream.ps1`, as `contrib/perscribe/README.md` describes. The result must reach `main` as a real merge, not a squash."""
 SETTINGS = "`RELEASING.md`, \"One-time GitHub settings\""
 AGAIN = "run the **Upstream** workflow again (Actions, Upstream, Run workflow)"
 
@@ -539,7 +539,7 @@ def explain(args):
         return "publish", "\n".join([
             f"It passed every check and is on `main` as version {args.version}, but publishing the release"
             f" failed. See {log}.", "", *steps]), (
-            "open the log and press **Re-run failed jobs**. If it fails again, ask Claude to look into it.")
+            "open the log and press **Re-run failed jobs**. If it fails again, the log names the step to fix.")
     if branch_at(args.repository, f"update/{args.tag}") == args.head:
         link = f"https://github.com/{args.repository}/compare/main...update/{args.tag}?expand=1"
         return "ready", (
