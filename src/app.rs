@@ -8325,6 +8325,18 @@ impl App {
             if uris.is_empty() {
                 return;
             }
+            // The chosen song's row leaves with those above it, and the rest
+            // wait as rows of this list: none is queued a second time.
+            self.resume_queue.clear();
+            if matches!(self.target(), Target::Local) && !self.manual_queue.is_empty() {
+                // A stopped player still holds them.
+                self.manual_queue.clear();
+                self.pending_queue_adds.clear();
+                self.backend.player(PlayerCommand::ClearQueue);
+            }
+            if let Loadable::Loaded(queue) = &mut self.queue {
+                queue.queue.drain(..=above);
+            }
             let (uris, index) = cap_uris(&uris, index as u32);
             self.play_request(PlayRequest::tracks(uris).starting_at_index(index), false);
             return;
@@ -24923,6 +24935,30 @@ mod tests {
         app.queue_one(y.into(), "y".into(), false);
         heard(&mut app, "spotify:track:other");
         assert_eq!(app.manual_queue, [y]);
+    }
+
+    /// The clicked song stayed under Playing next, and the saved queue could
+    /// be queued a second time behind its own rows.
+    #[test]
+    fn a_saved_queued_row_clicked_before_playing_leaves_the_list() {
+        let ctx = egui::Context::default();
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let mut app = headless_app();
+        app.resume_track = Some("spotify:track:d".into());
+        app.resume_queue = vec![x.into(), y.into()];
+        app.queue = loaded_queue("spotify:track:d", &[x, y, c]);
+        app.queue_remembered = true;
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Queue,
+                uri: x.into(),
+                index: 0,
+            },
+            &ctx,
+        );
+        assert_eq!(app.current_track_uri().as_deref(), Some(x));
+        assert_eq!(queue_uris(&app).1, [y, c]);
+        assert!(app.resume_queue.is_empty());
     }
 
     /// Next moves the queue head to the playing row immediately.
