@@ -5126,16 +5126,18 @@ impl App {
                     if let Some(addition) = self.pending_queue_adds.last_mut() {
                         addition.at = before_a_double_click();
                     }
-                    // Spotify's queue refuses local files; the engine
-                    // queues them itself.
-                    if local_file && now.local {
-                        self.backend.player(PlayerCommand::AddToQueue(uri));
+                    if now.local {
+                        // In the order of everything else the engine is told:
+                        // through Spotify they arrived behind newer songs.
+                        if engine_queues(&uri) {
+                            self.backend.player(PlayerCommand::AddToQueue(uri));
+                        }
                         continue;
                     }
                     self.backend.api(ApiRequest::AddToQueue {
                         item: self.known_queue_item(&uri).map(Box::new),
                         uri,
-                        device_id: soloist.clone().or_else(|| self.local_device_id.clone()),
+                        device_id: soloist.clone(),
                         label: String::new(),
                     });
                 }
@@ -20732,7 +20734,10 @@ mod tests {
         // #and the saved queue follows the song once it starts
         app.handle_local(local("spotify:track:recommended"));
         assert_eq!(app.manual_queue, ["spotify:track:queued"]);
-        assert!(app.backend.take_player_commands().is_empty());
+        assert!(matches!(
+            &app.backend.take_player_commands()[..],
+            [PlayerCommand::AddToQueue(uri)] if uri == "spotify:track:queued"
+        ));
     }
 
     /// Next, pressed while a resume loads, is not a detour to undo.
@@ -24927,10 +24932,11 @@ mod tests {
         app.backend.take_player_commands();
         app.on_now_playing_changed();
         assert_eq!(app.manual_queue, ["spotify:track:q1", local]);
-        assert_eq!(app.backend.take_queued_tracks(), [local]);
-        let requests = app.backend.take_queue_requests();
-        assert_eq!(requests.len(), 1);
-        assert!(!format!("{requests:?}").contains("spotify:local:"));
+        assert_eq!(
+            app.backend.take_queued_tracks(),
+            ["spotify:track:q1", local]
+        );
+        assert!(app.backend.take_queue_requests().is_empty());
     }
 
     /// A selected list row loads without shuffle, then enables shuffle.
@@ -25455,6 +25461,31 @@ mod tests {
         assert_eq!(app.manual_queue, [y]);
         assert_eq!(app.current_track_uri().as_deref(), Some(x));
         app.backend.shutdown();
+    }
+
+    /// Saved songs went back through Spotify and local files straight to the
+    /// engine, so they changed places, and a song removed meanwhile returned.
+    #[test]
+    fn the_engine_gets_the_saved_queue_back_in_order() {
+        let (x, local, y) = (
+            "spotify:track:x",
+            "spotify:local:Band:Album:Song:215",
+            "spotify:track:y",
+        );
+        let mut app = reopened_with(&[x, local], &[x, local]);
+        heard(&mut app, "spotify:track:d");
+        app.queue_one(y.into(), "y".into(), false);
+        let queued: Vec<String> = app
+            .backend
+            .take_player_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                PlayerCommand::AddToQueue(uri) => Some(uri),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(queued, [x, local, y]);
+        assert!(queued_songs(&app).is_empty(), "and not a second time");
     }
 
     /// Next moves the queue head to the playing row immediately.
