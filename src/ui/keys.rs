@@ -937,14 +937,16 @@ mod tests {
         let mut press = |app: &mut App, modifiers: Modifiers| {
             app.actions.clear();
             let input = egui::RawInput {
-                modifiers,
-                events: vec![egui::Event::Key {
-                    key: Key::Z,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                }],
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key: Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
