@@ -11,7 +11,8 @@ Every version is on the
 
 ## Installer
 
-Run the `.msi` from the latest release. It installs for your Windows account and
+Run the [`.msi`](https://github.com/perscribe/spotifast-local-files/releases/latest/download/spotifast-local-files-windows-x64.msi)
+from the latest release. It installs for your Windows account and
 needs no administrator rights.
 
 The file is not code signed, so Windows may say the publisher is unknown. To
@@ -19,12 +20,13 @@ check that the download is intact, compare its hash with the line for that file
 in `checksums.txt` from the same release:
 
 ```powershell
-Get-FileHash .\spotifast-local-files-v1.0.0-x86_64-pc-windows-msvc.msi
+Get-FileHash .\spotifast-local-files-windows-x64.msi
 ```
 
 ## Portable ZIP
 
-Unpack it anywhere and run `spotifast.exe`. Settings and other data stay in the
+Unpack the [`.zip`](https://github.com/perscribe/spotifast-local-files/releases/latest/download/spotifast-local-files-windows-x64.zip)
+anywhere and run `spotifast.exe`. Settings and other data stay in the
 `spotifast-data` folder beside it.
 
 ## PowerShell
@@ -43,6 +45,13 @@ To install a chosen version:
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/perscribe/spotifast-local-files/main/install.ps1))) -Version 1.0.0
 ```
+
+## Updates
+
+Both the installed app and the portable copy update themselves to new releases.
+They take only releases signed with this project's key, and keep your settings.
+To decide yourself, turn off **Update automatically** in Settings. Running a
+newer installer, or the PowerShell command again, updates the installed app too.
 
 ## Remove it
 

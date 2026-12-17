@@ -9,6 +9,9 @@ release that the current branch does not contain yet, creates the
 branch update/<tag> from the current branch and merges the tag into it with a
 real merge commit, so the mod's history stays intact.
 
+The files that are always the fork's own (README, workflows, signing key and so
+on: OURS in upstream.py) and its version are kept without asking.
+
 On a conflict it stops, lists the conflicted files and leaves update/<tag>
 checked out with the merge in progress for a person to resolve.
 On a clean merge it runs cargo fmt, clippy and the test suite and reports each
@@ -16,7 +19,7 @@ result. It never pushes, and never moves or rewrites the branch it started
 from: that branch stays where it was, and `git switch <branch>` returns to it.
 
 -DryRun changes nothing: it reports the newest release and whether merging it
-would conflict, using `git merge-tree --write-tree`.
+would conflict, with a trial merge in a temporary worktree.
 
 Exit codes: 0 up to date, dry run done, or merged with every check passing;
 1 refused (dirty tree, detached HEAD, branch exists, missing tool);
@@ -104,6 +107,14 @@ if ($detached) {
     }
 }
 
+# upstream.py merges, so that a merge by hand and the workflow's follow the same
+# rules for what stays the fork's own.
+$python = (Get-Command python, python3, py -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $python) {
+    Stop-Script 1 'Python 3.11 or later is not on PATH.'
+}
+$merger = Join-Path $top 'contrib\perscribe\upstream.py'
+
 git remote get-url $Remote | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Stop-Script 1 "no remote named '$Remote'. Add it with: git remote add $Remote https://github.com/crmne/spotifast.git"
@@ -152,26 +163,10 @@ $tagRef = "$TagSpace/$tag"
 Write-Host "Newest upstream release: $tag."
 
 if ($DryRun) {
-    # --write-tree touches neither the index nor the working tree; exit 1
-    # means conflicts, listed after the tree id until the first blank line.
-    $output = @(git merge-tree --write-tree --name-only --no-messages HEAD $tagRef)
-    $code = $LASTEXITCODE
-    if ($code -eq 0) {
-        Stop-Script 0 "Dry run: merging $tag into $branch is clean."
-    }
-    if ($code -ne 1) {
-        Stop-Script 1 "git merge-tree failed with exit code $code."
-    }
-    Write-Host "Dry run: merging $tag into $branch conflicts in:"
-    $files = @()
-    foreach ($line in ($output | Select-Object -Skip 1)) {
-        if ($line -eq '') {
-            break
-        }
-        $files += $line
-    }
-    foreach ($file in ($files | Select-Object -Unique)) {
-        Write-Host "  $file"
+    # In a throwaway worktree: neither the index nor the files here change.
+    & $python $merger merge --dry-run --tag $tag
+    if ($LASTEXITCODE -eq 1) {
+        Stop-Script 1 'the trial merge failed.'
     }
     exit 0
 }
@@ -194,21 +189,17 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Step "Merging $tag"
-git merge --no-ff --no-edit -m "Merge Spotifast $tag into $branch" $tagRef
-if ($LASTEXITCODE -ne 0) {
-    $conflicts = @(git diff --name-only --diff-filter=U)
-    if ($conflicts.Count -eq 0) {
-        Stop-Script 1 "git merge failed without conflicts. Inspect $target; 'git merge --abort' undoes it."
-    }
+& $python $merger merge --tag $tag
+$merged = $LASTEXITCODE
+if ($merged -eq 1) {
+    Stop-Script 1 "the merge failed. Inspect $target; 'git merge --abort' undoes it."
+}
+if ($merged -ne 0) {
     Write-Host ''
-    Write-Host "Merging $tag conflicts in:" -ForegroundColor Yellow
-    foreach ($file in $conflicts) {
-        Write-Host "  $file"
-    }
-    Write-Host ''
-    Write-Host "Branch $target is left checked out with the merge in progress. Resolve the"
-    Write-Host "files above, keeping both upstream's change and the mod's behaviour, then"
-    Write-Host "'git add' them, 'git commit', and run this script's checks by hand. To give up:"
+    Write-Host "Branch $target is left checked out with the merge in progress. The fork's own"
+    Write-Host "files are settled already. Resolve the files above, keeping both upstream's"
+    Write-Host "change and the mod's behaviour, then 'git add' them, 'git commit', and run this"
+    Write-Host "script's checks by hand. To give up:"
     Write-Host "  git merge --abort; git switch $branch; git branch -D $target"
     exit 2
 }
@@ -258,5 +249,7 @@ if ($failed) {
     Write-Host "Fix the failures on $target and commit them before using it."
     exit 3
 }
-Write-Host "All checks passed. Review $target, then merge it into $branch when ready."
+Write-Host "All checks passed. For the next version, its notes and changelog, run:"
+Write-Host "  python contrib\perscribe\upstream.py bump --held $currentName --repository perscribe/spotifast-local-files"
+Write-Host "Then review $target and merge it into $branch, never squashed."
 exit 0

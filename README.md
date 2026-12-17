@@ -8,7 +8,7 @@ A Spotify app for Windows that also plays the music on your PC.
 
 [![Latest release](https://img.shields.io/github/v/release/perscribe/spotifast-local-files?label=release&color=c9402b)](https://github.com/perscribe/spotifast-local-files/releases/latest) [![Windows 10 and 11, x64](https://img.shields.io/badge/Windows_10_%26_11-x64-57606a)](#install) [![MIT license](https://img.shields.io/badge/license-MIT-57606a)](LICENSE)
 
-**[Download for Windows](https://github.com/perscribe/spotifast-local-files/releases/download/v1.0.0/spotifast-local-files-v1.0.0-x86_64-pc-windows-msvc.msi)** &nbsp;·&nbsp; [First start](#first-start) &nbsp;·&nbsp; [Local files guide](docs/local-files.md) &nbsp;·&nbsp; [Changelog](CHANGELOG.md)
+**[Download for Windows](https://github.com/perscribe/spotifast-local-files/releases/latest/download/spotifast-local-files-windows-x64.msi)** &nbsp;·&nbsp; [First start](#first-start) &nbsp;·&nbsp; [Local files guide](docs/local-files.md) &nbsp;·&nbsp; [Changelog](CHANGELOG.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/app-dark.webp">
@@ -21,13 +21,15 @@ A Spotify app for Windows that also plays the music on your PC.
 
 ## Install
 
-Download the [installer](https://github.com/perscribe/spotifast-local-files/releases/download/v1.0.0/spotifast-local-files-v1.0.0-x86_64-pc-windows-msvc.msi), or the [portable ZIP](https://github.com/perscribe/spotifast-local-files/releases/download/v1.0.0/spotifast-local-files-v1.0.0-x86_64-pc-windows-msvc.zip) if you would rather not install anything.
+Download the [installer](https://github.com/perscribe/spotifast-local-files/releases/latest/download/spotifast-local-files-windows-x64.msi), or the [portable ZIP](https://github.com/perscribe/spotifast-local-files/releases/latest/download/spotifast-local-files-windows-x64.zip) if you would rather not install anything.
 
-From PowerShell, this installs the newest version or updates to it:
+From PowerShell, this installs the newest version:
 
 ```powershell
 irm https://raw.githubusercontent.com/perscribe/spotifast-local-files/main/install.ps1 | iex
 ```
+
+Both the installed app and the portable copy update themselves. To decide yourself, turn off **Update automatically** in Settings.
 
 It runs on 64-bit Windows 10 and later. Playing music needs Spotify Premium.
 

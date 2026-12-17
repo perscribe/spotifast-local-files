@@ -6,22 +6,36 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: &no-build
-      - '**/*.md'
-      - 'docs/**'
-      - 'packaging/winget/**'
-      - 'LICENSE'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/workflows/local-files-release.yml'
+    # Release notes count: a release that waits for them starts with this run.
+    paths: &builds
+      - '**'
+      - '!**/*.md'
+      - '!docs/**'
+      - '!packaging/winget/**'
+      - '!LICENSE'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - 'packaging/release-notes/**'
   pull_request:
-    paths-ignore: *no-build
+    paths: *builds
   workflow_dispatch:
+  # The same checks for a release and for an upstream update that is not on
+  # main yet. They run that code, so they get no secret.
+  workflow_call:
+    inputs:
+      update:
+        description: The upstream release, for an update from the calling run
+        type: string
+        default: ''
+      head:
+        description: The commit of that update
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -38,21 +52,35 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/update-tree
+        if: inputs.head != ''
+        with:
+          tag: ${{ inputs.update }}
+          head: ${{ inputs.head }}
+      - name: Upstream's history is intact
+        run: python3 contrib/perscribe/upstream.py verify
+      - name: Release automation
+        run: python3 contrib/perscribe/test_automation.py
       # With no name, rustup installs what rust-toolchain.toml pins.
       - name: Pinned Rust toolchain
         run: rustup toolchain install
       - name: Formatting
         run: cargo fmt --all --check
+      # Seconds here instead of a failed Windows build.
+      - name: Cargo.lock matches Cargo.toml
+        if: inputs.head != ''
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Dependency sources
         run: python3 .github/scripts/check-dependency-sources.py
       - name: No review evidence in the tree
         run: python3 .github/scripts/check-review-evidence.py
       - name: New settings need approval
-        if: github.event_name == 'pull_request'
+        # Upstream approved the settings that an update brings.
+        if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'update/')
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$BASE"
           python3 .github/scripts/check-new-settings.py --base "$BASE"
 
   windows:
@@ -70,6 +98,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
+      - uses: ./.github/actions/update-tree
+        if: inputs.head != ''
+        with:
+          tag: ${{ inputs.update }}
+          head: ${{ inputs.head }}
       # First, while nothing has been built: it takes seconds.
       - name: install.ps1 against a stand-in server
         run: python packaging/test-install-ps1.py -v
@@ -78,12 +112,13 @@ jobs:
       - name: GLEW for libprojectM
         run: vcpkg install glew:x64-windows-static
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-      # Only main saves, so branches do not evict its entry. projectM's cached
+      # Only CI of main saves, so branches do not evict its entry and an update
+      # that is not on main yet never reaches it. projectM's cached
       # CMake build remembers the compiler's full path, so the key follows it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows-checks-msvc-${{ env.VCToolsVersion }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.workflow == 'CI' && github.ref == 'refs/heads/main' }}
       - name: Clippy (default features)
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Clippy (all features)

@@ -3,15 +3,87 @@
 These steps are for `perscribe/spotifast-local-files`. The release sections in
 `AGENTS.md` and `PACKAGING.md` describe upstream Spotifast and do not apply.
 
-Releases are Windows x64 only, tagged `vX.Y.Z`. The version is this fork's own;
-the release notes say which Spotifast it is based on. A suffix
-(`v1.1.0-rc1`) makes a pre-release, which `install.ps1` never picks by itself.
+Releases are Windows x64 only. The version is this fork's own; the release notes
+say which Spotifast it is based on. A suffix (`1.1.0-rc1`) makes a pre-release,
+which neither `install.ps1` nor the README's links pick.
 
-## Before the first release
+**A published release reaches everyone**: installed copies update themselves
+from it. Every workflow below stops and publishes nothing when a check fails.
 
-Once, by the owner:
+## What happens by itself
 
-1. Complete the local history. A shallow clone (`git rev-parse
+**A new upstream release.** Every day the **Upstream** workflow looks for a newer
+stable release of Spotifast that has been out for at least 2 days, so that a bad
+one can be withdrawn first. If several have, it takes the newest. If it merges without conflicts, the workflow raises
+our patch version, writes the notes and changelog, and then, in this order:
+
+1. runs all checks of **CI** on the merged code, on Windows;
+2. builds the program, the MSI and the ZIP, and tests the package;
+3. signs `checksums.txt` and verifies the signature against
+   `assets/update-public-key.hex`;
+4. checks that the version is newer than every release and tag;
+5. puts the merge on `main` and publishes the release.
+
+If anything fails, people keep the last release, and one issue says what failed
+and what to do. The issue closes by itself once a version is out. To skip an
+upstream version, close its issue. To try again, run **Upstream** by hand
+(Actions, Upstream, Run workflow). Reopen a closed issue first.
+
+To wait longer or shorter, set the repository variable `UPSTREAM_WAIT_DAYS` to a
+whole number of days; `0` does not wait, and anything else counts as 2. To take
+one release at once, run **Upstream** by hand and tick **Take the newest release
+without waiting**.
+
+**A new version of our own.** Push a commit to `main` with a new version. When
+**CI** passes, **Release** does steps 2 to 4 and publishes it. Pushes that do not
+change the version release nothing.
+
+## The off switch
+
+Set the repository variable `AUTO_PUBLISH` to `false` (Settings, Secrets and
+variables, Actions, Variables). Then nothing is published without you:
+
+- an upstream release that passes the checks becomes a pull request. Press
+  **Merge pull request** with **Create a merge commit**, never squash or rebase:
+  those lose upstream's history, and the next update would fail;
+- a new version on `main` becomes a draft under Releases. Try it, then press
+  **Publish release**. Until then nobody else sees it.
+
+Delete the variable, or set it to `true`, to go back. Any other value counts as
+`false`. To be sure about a run that is already under way, cancel it too.
+
+## One-time GitHub settings
+
+1. **A deploy key**, so that an update can reach `main`. GitHub does not let a
+   workflow's own token push upstream's history, because that history changes
+   workflow files. The key works for this repository only. Without it, the
+   workflow still opens the issue.
+
+   ```sh
+   ssh-keygen -t ed25519 -N "" -C upstream-updates -f ~/upstream-push-key
+   ```
+
+   - Settings, Deploy keys, Add deploy key: paste `upstream-push-key.pub` and
+     tick **Allow write access**.
+   - Settings, Secrets and variables, Actions, New repository secret: name
+     `UPSTREAM_PUSH_KEY`, with the whole of `upstream-push-key`.
+   - Delete both files.
+
+   If `main` gets a branch rule, let deploy keys bypass it.
+2. **The signing key**, below, in the secret `UPDATE_SIGNING_KEY`.
+3. **Merge button**: Settings, General, Pull Requests: turn off **Allow squash
+   merging** and **Allow rebase merging**.
+4. Only for `AUTO_PUBLISH=false`: Settings, Actions, General, tick **Allow GitHub
+   Actions to create and approve pull requests**. Without it you get an issue
+   with a link that opens the pull request. Leave the default token read-only.
+
+GitHub turns a schedule off after 60 days without activity in a public
+repository, and sends an email first. Turn it on again under Actions, Upstream.
+
+## The first release
+
+1. Set `AUTO_PUBLISH` to `false`, so that 1.0.0 stays a draft until you tried it.
+2. Complete the local history. A shallow clone (`git rev-parse
    --is-shallow-repository` says `true`) cannot be pushed to a repository that
    lacks the missing commits. Keep upstream's tags out of it:
 
@@ -20,54 +92,62 @@ Once, by the owner:
    git fetch --unshallow --no-tags upstream
    ```
 
-2. Put the full source on `main`. It shares no history with the patch-only
+3. Put the full source on `main`. It shares no history with the patch-only
    `main` that was there, so this replaces that branch. Keep the old one under
    another name first.
-3. Add the signing key (below), if the app should update itself.
-4. Do the release steps below up to the dry run while the repository is still
-   private. Windows minutes count double there.
-5. Make the repository public before publishing the release. Until it is,
+4. Wait for **CI** and then **Release**. Windows minutes count double while the
+   repository is private.
+5. Download the MSI from the draft and try it on a real PC: play a Spotify song,
+   a local file, and a playlist with both.
+6. Make the repository public, then publish the draft. While it is private,
    neither `install.ps1` nor the download links work for anyone else.
-
-## Each release
-
-1. On `main`, in one commit:
-   - set the version in `Cargo.toml` and run `cargo check`, so `Cargo.lock` follows;
-   - write `packaging/release-notes/vX.Y.Z.md`. Name the Spotifast version it is
-     based on, and check that it is in: `git log --oneline --grep "Merge upstream"`.
-2. Push `main` and wait for **CI** to pass.
-3. Run **Release** by hand on `main` (Actions, Release, Run workflow). This is a
-   dry run. It stops if the notes are missing, runs the tests, builds and installs the package, and creates no release. Download its
-   artifact and try the MSI on a real PC: play a Spotify song, a local file,
-   and a playlist with both.
-4. Tag that commit and push that one tag. If the first command says the tag
-   exists, stop: it may be upstream's.
-
-   ```sh
-   git tag -a vX.Y.Z -m "Spotifast Local Files X.Y.Z"
-   git push origin vX.Y.Z
-   ```
-
-   **Never use `git push --tags`.** Your clone may hold upstream's tags, and a
-   pushed upstream tag runs upstream's own release workflow in this repository.
-5. The tag builds everything again and leaves a **draft** release. Open it under
-   Releases, check the notes and the files, then choose **Publish release**.
-   Until then nobody else sees it and `install.ps1` does not find it.
-6. Point the two download links in `README.md` at the new version and push. Not
-   earlier: they would lead nowhere while the release is a draft.
-7. Check that both links download, and that this installs the new version:
+7. Check that both links in `README.md` download, and that this installs it:
 
    ```powershell
    irm https://raw.githubusercontent.com/perscribe/spotifast-local-files/main/install.ps1 | iex
    ```
 
-Each release holds the MSI, the portable ZIP and `checksums.txt`, plus
-`checksums.txt.sig` when the signing key is set.
+8. Delete `AUTO_PUBLISH` to let releases go out by themselves.
 
-If the workflow fails after the tag was pushed, and nothing was published,
-delete any draft and the tag (`git push origin :refs/tags/vX.Y.Z`,
-`git tag -d vX.Y.Z`), fix `main`, and tag again. Never move or reuse a published
-tag: make a new version instead.
+## A version of our own
+
+In one commit on `main`:
+
+- set the version in `Cargo.toml` and run `cargo check`, so `Cargo.lock` follows;
+- write `packaging/release-notes/vX.Y.Z.md`, naming the Spotifast version in
+  `contrib/perscribe/upstream-version`;
+- add it to `CHANGELOG.md`.
+
+To try it first, run **Release** by hand on `main` (Actions, Release, Run
+workflow) before you raise the version, or set the off switch. Run by hand it is
+a dry run: every check and file, as the artifact `release-files`, and no release.
+
+A tag pushed by hand works too, and runs the checks itself. It must be on `main`
+and match `Cargo.toml`:
+
+```sh
+git tag -a vX.Y.Z -m "Spotifast Local Files X.Y.Z"
+git push origin vX.Y.Z
+```
+
+**Never use `git push --tags`.** Your clone may hold upstream's tags, and a
+pushed upstream tag runs upstream's own release workflow in this repository.
+
+Each release holds the MSI and the portable ZIP, `checksums.txt` and
+`checksums.txt.sig`. The MSI and ZIP are there twice: under the versioned names
+that the app and `install.ps1` use, and as `spotifast-local-files-windows-x64`,
+which the README links to. GitHub always sends that link to the latest release,
+so it never needs changing.
+
+## When something goes wrong
+
+- **A release failed half way.** Open the run and press **Re-run failed jobs**.
+  It never leaves a half-filled draft.
+- **A bad release is out.** Fix it in a higher version: installed copies do not
+  go back to a lower one. Until it is ready, delete the bad release on GitHub so
+  no more copies take it, but keep its tag. Never move or reuse a published tag.
+- **"The history lost Spotifast"** in CI: an update was squashed or rebased. The
+  message names the command that repairs it.
 
 ## Signing key
 
@@ -84,9 +164,8 @@ The private key stays outside the repository. Commit the public key. Paste the w
 named `UPDATE_SIGNING_KEY`, keep a copy offline, and never commit it. Installed
 copies trust only that key, so losing it ends their updates.
 
-While the public key file is empty, releases are made unsigned and the app only
-announces them. Once it holds a key, the workflow stops if the secret is missing
-or does not match. The dry run does not sign, so try the pair before tagging (in
+No release is made when the public key file is empty, or when the secret is
+missing or does not match it. The dry run does not sign, so try the pair first (in
 Git Bash, put `/usr/bin` first on `PATH`; its other openssl cannot do this):
 
 ```sh
@@ -102,6 +181,7 @@ together:
 | Where | What |
 | --- | --- |
 | `.github/workflows/local-files-release.yml`, `env` at the top | display name, file names, install folder |
+| `contrib/perscribe/common.py`, `PACKAGE` and `TARGET` | file names |
 | `install.ps1`, the first lines inside the block | display name, repository, file names, install folder |
 | `packaging/test-install-ps1.py`, the constants at the top and the replaced lines | repository, file names |
 | `packaging/windows/` | installed name, folder, links |
