@@ -994,6 +994,9 @@ pub struct App {
     /// A new play was sent to our Soloist, so its own queue starts empty.
     /// Resuming, or a row of the queue, leaves in it what it holds.
     requeue_due: bool,
+    /// Writes of queued songs sent after that play. They reach its queue by
+    /// themselves.
+    adds_after_play: Vec<u64>,
     /// The playlist the last mixed queue played. Spotify never holds it, so
     /// playback that leaves for another device comes back with one song.
     mixed_context: Option<String>,
@@ -1755,6 +1758,7 @@ impl App {
                 && session.last_mixed_context == session.last_context,
             mixed_left: Vec::new(),
             requeue_due: false,
+            adds_after_play: Vec::new(),
             mixed_context: session.last_mixed_context.clone(),
             shuffle_wanted: session.shuffle_on,
             repeat_wanted: RepeatMode::from_api(&session.repeat),
@@ -3878,7 +3882,19 @@ impl App {
         let was = std::mem::replace(&mut self.mixed_playback, active);
         if !active {
             if was {
-                self.mixed_left = self.manual_queue.clone();
+                let pending = self.pending_queue_adds.iter();
+                let sent: Vec<usize> = pending
+                    .filter(|addition| {
+                        let write = addition.write.map(|(write, _)| write);
+                        write.is_some_and(|write| self.adds_after_play.contains(&write))
+                    })
+                    .map(|addition| addition.manual_index)
+                    .collect();
+                let rows = self.manual_queue.iter().enumerate();
+                self.mixed_left = rows
+                    .filter(|(row, _)| !sent.contains(row))
+                    .map(|(_, uri)| uri.clone())
+                    .collect();
                 // The plain player's answers miss them until they are added.
                 for row in 0..self.manual_queue.len() {
                     self.await_queued_song(row);
@@ -12823,6 +12839,7 @@ impl App {
         });
         self.note_queue_start(self.intent_track.as_ref().map(|intent| intent.uri.clone()));
         self.requeue_due = self.targets_own_soloist();
+        self.adds_after_play.clear();
         // Held for Soloist, never handed to the built-in player meanwhile.
         if self.soloist_waiting() {
             self.queued_play = Some(request);
@@ -14677,6 +14694,9 @@ impl App {
             .enumerate()
         {
             addition.write = Some((request, index));
+        }
+        if self.requeue_due {
+            self.adds_after_play.push(request);
         }
         self.pending_queue_batches.insert(request, target);
         self.backend.api(ApiRequest::AddManyToQueue {
@@ -25337,6 +25357,38 @@ mod tests {
             &egui::Context::default(),
         );
         assert_eq!(app.manual_queue, [x, x]);
+    }
+
+    /// A song queued just after an album was started from a mixed queue went
+    /// to the album's queue by itself, and then once more with the old ones.
+    #[test]
+    fn a_song_queued_as_the_mixed_queue_ends_is_sent_once() {
+        let (ctx, mut app) = mixed_session_reopened("mixed-end-add");
+        app.queue_remembered = false;
+        app.mixed_resume = false;
+        app.resume_queue.clear();
+        app.on_mixed_playback(true);
+        let (x, y) = ("spotify:track:x", "spotify:track:y");
+        app.manual_queue = vec![x.into()];
+        app.start_play(
+            PlayRequest::context("spotify:album:other".to_string()),
+            false,
+        );
+        app.apply(
+            Action::AddToQueue {
+                uri: y.into(),
+                label: "y".into(),
+            },
+            &ctx,
+        );
+        app.on_mixed_playback(false);
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Ok(()),
+        });
+        assert_eq!(queued_songs(&app), [y, x]);
+        assert_eq!(app.manual_queue, [y, x]);
+        app.backend.shutdown();
     }
 
     /// Next moves the queue head to the playing row immediately.
