@@ -3910,6 +3910,18 @@ impl App {
     /// Puts the songs queued by hand back in line on our Soloist. Spotify's
     /// own queue refuses local files; the mixed one takes them.
     fn requeue_on_soloist(&mut self) {
+        let queued = self.queued_rows_len();
+        if !self.mixed_playback
+            && let Loadable::Loaded(queue) = &mut self.queue
+        {
+            // Local files are not queued again. Their rows would part the
+            // songs below from the queue they belong to.
+            let mut row = 0;
+            queue.queue.retain(|item| {
+                row += 1;
+                row > queued || !item.uri().starts_with(LOCAL_URI_PREFIX)
+            });
+        }
         let mut songs = Vec::new();
         for uri in std::mem::take(&mut self.mixed_left) {
             // Only a copy still in line: it may have started or been removed.
@@ -25388,6 +25400,33 @@ mod tests {
         });
         assert_eq!(queued_songs(&app), [y, x]);
         assert_eq!(app.manual_queue, [y, x]);
+        app.backend.shutdown();
+    }
+
+    /// A local file cannot follow into an album's queue. Its row stayed and
+    /// moved the songs queued behind it out of Playing next for a moment.
+    #[test]
+    fn a_local_file_left_behind_takes_its_row_along() {
+        let (_ctx, mut app) = mixed_session_reopened("mixed-end-local");
+        app.queue_remembered = false;
+        app.mixed_resume = false;
+        app.resume_queue.clear();
+        app.on_mixed_playback(true);
+        let local = "spotify:local:Band:Album:Song:215";
+        let (x, c) = ("spotify:track:x", "spotify:track:c");
+        app.manual_queue = vec![x.into(), local.into(), x.into()];
+        app.queue = loaded_queue("spotify:track:a", &[x, local, x, c]);
+        app.start_play(
+            PlayRequest::context("spotify:album:other".to_string()),
+            false,
+        );
+        app.on_mixed_playback(false);
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Ok(()),
+        });
+        assert_eq!(rows_shown(&app), [x, x, c]);
+        assert_eq!(app.queued_rows_len(), 2);
         app.backend.shutdown();
     }
 
