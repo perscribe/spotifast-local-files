@@ -8764,6 +8764,7 @@ impl App {
             return;
         }
         let mut removed = std::collections::HashSet::new();
+        let mut unsent = Vec::new();
         for (index, uri) in rows.iter().rev() {
             let Loadable::Loaded(queue) = &mut self.queue else {
                 return;
@@ -8782,6 +8783,9 @@ impl App {
                     .nth(occurrence)
                     .map(|(manual, _)| manual)
                 {
+                    if self.cancel_waiting_add(manual) {
+                        unsent.push(*index);
+                    }
                     self.remove_manual_queue_row(manual);
                 }
             }
@@ -8790,6 +8794,10 @@ impl App {
             };
             queue.queue.remove(*index);
             removed.insert(uri.clone());
+        }
+        rows.retain(|(index, _)| !unsent.contains(index));
+        if rows.is_empty() {
+            return;
         }
         if let Some((earlier, at)) = self.queue_removed.take()
             && at.elapsed() < PLAYBACK_HOLD
@@ -8897,9 +8905,18 @@ impl App {
             self.session_dirty = true;
             return;
         }
+        // The last ones may have yet to be sent.
+        let mut sent = self.manual_queue.len();
+        while sent > 0 && self.cancel_waiting_add(sent - 1) {
+            sent -= 1;
+        }
+        let songs = &songs[..sent.min(songs.len())];
         self.manual_queue.clear();
         self.pending_queue_adds.clear();
         self.session_dirty = true;
+        if songs.is_empty() {
+            return;
+        }
         let mut removed: std::collections::HashSet<String> =
             songs.iter().map(|(uri, _)| uri.clone()).collect();
         if let Some((earlier, at)) = self.queue_removed.take()
@@ -12407,6 +12424,44 @@ impl App {
             self.pending_queue_batches.insert(*request, self.target());
         }
         self.backend.api(request);
+    }
+
+    /// Takes the queued song at `row` out of the additions still waiting
+    /// behind a skip. No player has it yet. Says whether it was there.
+    fn cancel_waiting_add(&mut self, row: usize) -> bool {
+        let mut pending = self.pending_queue_adds.iter();
+        let write = pending
+            .find(|addition| addition.manual_index == row)
+            .and_then(|addition| addition.write);
+        let Some((write, at)) = write else {
+            return false;
+        };
+        let mut found = false;
+        self.skips_after_adds.retain_mut(|waiting| match waiting {
+            ApiRequest::AddManyToQueue {
+                request,
+                uris,
+                items,
+                ..
+            } if *request == write && at < uris.len() => {
+                found = true;
+                uris.remove(at);
+                items.remove(at);
+                !uris.is_empty()
+            }
+            _ => true,
+        });
+        if found {
+            for addition in &mut self.pending_queue_adds {
+                if let Some((request, index)) = &mut addition.write
+                    && *request == write
+                    && *index > at
+                {
+                    *index -= 1;
+                }
+            }
+        }
+        found
     }
 
     fn send_skips_after_adds(&mut self) {
@@ -25999,6 +26054,49 @@ mod tests {
         answer_mixed_queue(&mut app, a, &[c], 0);
         assert_eq!(app.manual_queue, [x], "over already");
         app.backend.shutdown();
+    }
+
+    /// Queued behind a skip still on its way, then cleared or taken out: the
+    /// song was sent all the same and came back.
+    #[test]
+    fn a_song_taken_out_before_it_was_sent_is_not_sent() {
+        for clear in [true, false] {
+            let (ctx, mut app) = mixed_session_reopened("cancel-add");
+            app.queue_remembered = false;
+            app.resume_queue.clear();
+            app.mixed_resume = false;
+            app.on_mixed_playback(true);
+            let (a, x, y) = ("spotify:track:a", "spotify:track:x", "spotify:track:y");
+            let mut remote = soloist_snapshot(Some(a), false);
+            remote.state.is_playing = true;
+            app.remote = Some(remote);
+            app.queue = loaded_queue(a, &[]);
+            app.queue_one(x.into(), "x".into(), false);
+            app.apply(Action::Next, &ctx);
+            app.backend.take_sent_requests();
+            app.queue_one(y.into(), "y".into(), false);
+            if clear {
+                app.apply(Action::ClearQueue, &ctx);
+            } else {
+                app.remove_from_queue(vec![(0, y.into())]);
+            }
+            let request = app.pending_queue_batches.keys().next().copied();
+            app.handle_api(ApiResponse::QueueBatchAdded {
+                request: request.expect("x is on its way"),
+                added: 1,
+                result: Ok(()),
+            });
+            let sent = app.backend.take_sent_requests().into_iter();
+            let changes = sent.filter(|request| {
+                matches!(
+                    request,
+                    ApiRequest::AddManyToQueue { .. } | ApiRequest::RemoveFromQueue { .. }
+                )
+            });
+            assert_eq!(changes.count(), 0, "clear: {clear}");
+            assert!(app.manual_queue.is_empty());
+            app.backend.shutdown();
+        }
     }
 
     /// Next moves the queue head to the playing row immediately.
