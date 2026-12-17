@@ -5058,7 +5058,10 @@ impl App {
         {
             let mut request = PlayRequest::tracks(vec![uri]);
             request.position_ms = position_ms;
+            // Still the same Play: the saved queue waits for its song.
+            let resumed = self.resumed;
             self.play_request(request, false);
+            self.resumed = resumed;
             return;
         }
         let same_uri = self.last_now_playing_uri.as_deref() == Some(now.uri.as_str());
@@ -25486,6 +25489,23 @@ mod tests {
             .collect();
         assert_eq!(queued, [x, local, y]);
         assert!(queued_songs(&app).is_empty(), "and not a second time");
+    }
+
+    /// A playlist that no longer holds the saved song starts at its first
+    /// one, and the song itself replaces that. The saved queue got lost there.
+    #[test]
+    fn a_song_its_playlist_lost_still_brings_back_the_saved_queue() {
+        let (x, d) = ("spotify:track:x", "spotify:track:d");
+        let mut app = reopened_with(&[x], &[x]);
+        app.resume_context = Some("spotify:playlist:p".into());
+        app.apply(Action::TogglePlay, &egui::Context::default());
+        assert!(app.resumed);
+        app.resume_load = Some((d.into(), 0));
+        heard(&mut app, "spotify:track:first");
+        assert_eq!(app.resume_queue, [x], "not yet");
+        app.resume_track = Some("spotify:track:first".into());
+        heard(&mut app, d);
+        assert_eq!(app.manual_queue, [x]);
     }
 
     /// Next moves the queue head to the playing row immediately.
