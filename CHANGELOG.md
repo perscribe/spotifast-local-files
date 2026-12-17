@@ -3,19 +3,6 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
-## Unreleased
-
-- Closing in full screen lyrics no longer leaves the next start stuck in full screen (Spotifast #1536).
-- A sorted or filtered playlist playing on Soloist keeps its playing song marked (Spotifast #1517).
-- Starting again soon after quitting while Soloist played uses Soloist rather than the built-in player (Spotifast #1572).
-- **Previous** on the first song starts it again instead of stopping or jumping to the last one (Spotifast #1590).
-- Local songs can be removed from a playlist, alone, with Spotify songs or through **Save in** (Spotifast #1535).
-- Files added while a local song plays can be played after **Refresh**, without restarting playback.
-- Hovering a grey local song says why it cannot play.
-- **J** goes to the playing song in its playlist.
-- **Ctrl+Z** undoes removing songs from a playlist while the notice with **Undo** shows.
-- **Playing next** shows how many songs it holds and how long they last.
-
 ## 1.0.0
 
 First public release, based on Spotifast 0.18.0.
@@ -27,5 +14,18 @@ First public release, based on Spotifast 0.18.0.
 - Song filters ignore accents, punctuation and word order.
 - Undo for songs removed from a playlist.
 - A sleep timer in the player bar.
+- New versions download and install by themselves the next time the app starts. You can turn this off.
+- The queue no longer doubles, loses or brings back songs, and comes back whole after a restart.
+- **Clear queue** works in playlists with local files, with **Undo**.
+- Closing in full screen lyrics no longer leaves the next start stuck in full screen (Spotifast #1536).
+- A sorted or filtered playlist playing on Soloist keeps its playing song marked (Spotifast #1517).
+- Starting again soon after quitting while Soloist played uses Soloist rather than the built-in player (Spotifast #1572).
+- **Previous** on the first song starts it again instead of stopping or jumping to the last one (Spotifast #1590).
+- Local songs can be removed from a playlist, alone, with Spotify songs or through **Save in** (Spotifast #1535).
+- Files added while a local song plays can be played after **Refresh**, without restarting playback.
+- Hovering a grey local song says why it cannot play.
+- **J** goes to the playing song in its playlist.
+- **Ctrl+Z** undoes removing songs from a playlist while the notice with **Undo** shows.
+- **Playing next** shows how many songs it holds and how long they last.
 
 More in the [release notes](packaging/release-notes/v1.0.0.md).
