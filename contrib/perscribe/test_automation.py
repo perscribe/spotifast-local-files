@@ -8,7 +8,9 @@ played by FakeGitHub. It needs git and openssl, and no network.
 import base64
 import contextlib
 import hashlib
+import importlib.util
 import io
+import json
 import os
 import re
 import subprocess
@@ -24,6 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import release  # noqa: E402
 import upstream  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("sync_repo_page", Path(__file__).resolve().parent / "sync-repo-page.py")
+sync_repo_page = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(sync_repo_page)
 
 FORK = "perscribe/spotifast-local-files"
 WXS = (
@@ -732,6 +738,57 @@ class Release(Case):
         self.publish("1.0.1", "update", found["head"])
         self.report(found, "published")
         self.assertEqual((self.github.issues[0]["state"], self.published()), ("closed", ["v1.0.0", "v1.0.1"]))
+
+
+class RepoPage(unittest.TestCase):
+    """sync-repo-page.py: the file in the repository and what it would change."""
+
+    def write(self, page):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name, "repo-page.json")
+        path.write_text(json.dumps(page), encoding="utf-8")
+        return path
+
+    def test_the_real_file_is_valid(self):
+        page = sync_repo_page.load(sync_repo_page.CONFIG)
+        self.assertNotRegex(page["description"], r"\d+\.\d+", "a version in the description goes stale")
+
+    def test_bad_files_are_refused(self):
+        for page, reason in [
+            ({"topics": ["Rust"]}, "Rust"),
+            ({"topics": [f"t{n}" for n in range(21)]}, "21 topics"),
+            ({"topics": ["rust", "rust"]}, "twice"),
+            ({"settings": {"private": False}}, "'private'"),
+            ({"settings": {"has_wiki": "no"}}, "true or false"),
+            ({"homepage": "http://example.com"}, "https://"),
+            ({"description": "x" * 351}, "350"),
+            ({"funding": "x"}, "unknown key"),
+        ]:
+            with self.subTest(reason), self.assertRaisesRegex(sync_repo_page.Failure, re.escape(reason)):
+                sync_repo_page.load(self.write(page))
+
+    def test_only_differences_are_planned(self):
+        wanted = {
+            "description": "New",
+            "homepage": "",
+            "topics": ["rust", "egui"],
+            "settings": {"has_wiki": False, "allow_squash_merge": False},
+            "private_vulnerability_reporting": True,
+        }
+        live = {"description": "Old", "homepage": None, "topics": ["egui", "rust"], "has_wiki": True,
+                "allow_squash_merge": False, "private": False}
+        patch, topics, switch, lines = sync_repo_page.plan(wanted, live, False)
+        self.assertEqual((patch, topics, switch), ({"description": "New", "has_wiki": False}, None, True))
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(sync_repo_page.plan(wanted, {**live, **patch}, True)[:3], ({}, None, None))
+
+    def test_topics_and_a_private_repository(self):
+        wanted = {"topics": ["rust"], "private_vulnerability_reporting": True}
+        _, topics, switch, lines = sync_repo_page.plan(wanted, {"topics": ["old"], "private": True}, None)
+        self.assertEqual((topics, switch), (["rust"], None))
+        self.assertEqual(lines[0], "topics: +rust, -old")
+        self.assertIn("only for public", lines[1])
 
 
 if __name__ == "__main__":

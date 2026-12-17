@@ -1,0 +1,27 @@
+{
+  "description": "A Spotify app for Windows that also plays the music files on your PC, alone or mixed into your Spotify playlists. An unofficial mod of crmne/spotifast.",
+  "homepage": "https://github.com/perscribe/spotifast-local-files/releases/latest",
+  "topics": [
+    "spotify",
+    "spotify-client",
+    "music-player",
+    "local-files",
+    "windows",
+    "desktop-app",
+    "rust",
+    "egui",
+    "librespot",
+    "mp3",
+    "flac"
+  ],
+  "settings": {
+    "has_issues": true,
+    "has_wiki": false,
+    "has_projects": false,
+    "allow_squash_merge": false,
+    "allow_rebase_merge": false,
+    "allow_merge_commit": true,
+    "delete_branch_on_merge": true
+  },
+  "private_vulnerability_reporting": true
+}
