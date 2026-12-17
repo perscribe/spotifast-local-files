@@ -727,11 +727,9 @@ pub struct App {
     /// When to retry after a stale queue response.
     queue_recheck_at: Option<Instant>,
     queue_stale_retries: u8,
-    /// Queued songs that started on the mixed queue, oldest first, and how
-    /// many Previous may have put back in line since the last answer.
-    mixed_played: (Vec<String>, usize),
-    /// The player refused a move: the next answer has another order.
-    move_refused: bool,
+    /// How many rows of the mixed queue's answer being handled were queued by
+    /// hand. Spotify's own answers do not tell.
+    mixed_by_hand: Option<usize>,
     /// Rows that left the top since the last accepted answer. One that still
     /// leads with them was read before they started.
     queue_started: Option<(Vec<String>, Instant)>,
@@ -1614,8 +1612,7 @@ impl App {
             queue_recheck_at: None,
             queue_stale_retries: 0,
             queue_started: None,
-            mixed_played: (Vec::new(), 0),
-            move_refused: false,
+            mixed_by_hand: None,
             queue_cleared: None,
             queue_shuffle_pending: None,
             queue_reorder_pending: None,
@@ -8484,7 +8481,6 @@ impl App {
         let Loadable::Loaded(queue) = &mut self.queue else {
             return;
         };
-        let shown = queue.queue.clone();
         let mut items: Vec<_> = queue.queue.drain(..=position).collect();
         let chosen = items.pop().expect("the chosen row was just drained");
         let skipped: Vec<String> = items.iter().map(|item| item.uri().to_string()).collect();
@@ -8492,9 +8488,6 @@ impl App {
         consumed.push(chosen.uri().to_string());
         queue.currently_playing = Some(chosen);
         self.note_started_rows(&consumed);
-        if position < Self::end_of_queued_rows(&shown, &self.manual_queue) {
-            self.note_queued_song_started(&uri);
-        }
         for gone in &consumed {
             if let Some(at) = self.manual_queue.iter().position(|queued| queued == gone) {
                 self.remove_manual_queue_row(at);
@@ -9075,52 +9068,42 @@ impl App {
         self.queue_started = Some((rows, Instant::now()));
     }
 
-    fn note_queued_song_started(&mut self, uri: &str) {
-        if self.mixed_playback {
-            self.mixed_played.0.push(uri.to_string());
-        }
-    }
-
-    /// The mixed queue puts a queued song that Previous leaves back at the
-    /// front of the line. Once its answer leads with it, it waits here again.
-    fn take_back_mixed_songs(&mut self) {
-        let (mut played, back) = std::mem::take(&mut self.mixed_played);
-        let Loadable::Loaded(queue) = &self.queue else {
+    /// Takes over an answer of the mixed queue, which tells how many of its
+    /// rows were queued by hand. Only songs still to be sent are not in it.
+    fn take_mixed_queue(&mut self, by_hand: usize) {
+        let Loadable::Loaded(queue) = &mut self.queue else {
             return;
         };
-        if !self.mixed_playback {
-            return;
+        let listed = by_hand.min(queue.queue.len());
+        let rows = queue.queue[..listed].iter();
+        let mut manual: Vec<String> = rows.map(|item| item.uri().to_string()).collect();
+        // A long queue is only partly listed.
+        let unsent = |addition: &PendingQueueAdd| addition.write.is_some();
+        let pending = self.pending_queue_adds.iter();
+        let waiting = pending.filter(|addition| unsent(addition)).count();
+        let held = self.manual_queue.len().saturating_sub(waiting);
+        let beyond = held.min(by_hand) - held.min(listed);
+        manual.extend(self.manual_queue[held - beyond..held].iter().cloned());
+        self.pending_queue_adds.retain(unsent);
+        for (at, addition) in self.pending_queue_adds.iter_mut().enumerate() {
+            addition.manual_index = manual.len();
+            manual.push(addition.item.uri().to_string());
+            if beyond == 0 {
+                queue.queue.insert(listed + at, addition.item.clone());
+            }
         }
-        let led_by = |songs: &[String]| {
-            let mut rows = queue.queue.iter().map(PlayableItem::uri);
-            if !songs.iter().all(|song| rows.next() == Some(song)) {
-                return false;
-            }
-            // A move made meanwhile was refused, so any order will do.
-            let mut waiting: Vec<&str> = self.manual_queue.iter().map(String::as_str).collect();
-            rows.take(waiting.len()).all(|row| {
-                let at = waiting.iter().position(|song| *song == row);
-                at.is_some_and(|at| waiting.remove(at) == row)
-            })
-        };
-        let returned = (1..=back.min(played.len()))
-            .rev()
-            .find(|count| led_by(&played[played.len() - count..]));
-        if let Some(count) = returned {
-            let songs = played.split_off(played.len() - count);
-            for addition in &mut self.pending_queue_adds {
-                addition.manual_index += songs.len();
-            }
-            self.manual_queue.splice(0..0, songs);
+        if self.manual_queue != manual {
+            self.manual_queue = manual;
             self.session_dirty = true;
         }
-        self.mixed_played = (played, 0);
+        if self.manual_queue.is_empty() {
+            self.keep_saved_rows();
+        }
     }
 
     /// Consume one queued occurrence, retaining any later copy of this song.
     fn consume_manual_queue_head(&mut self, uri: &str) {
         if self.manual_queue.first().map(String::as_str) == Some(uri) {
-            self.note_queued_song_started(uri);
             self.remove_manual_queue_row(0);
         } else if self.manual_queue.is_empty()
             && self.resume_queue.first().map(String::as_str) == Some(uri)
@@ -9976,6 +9959,21 @@ impl App {
                     Err(error) => log::debug!("playback state unavailable: {error}"),
                 }
             }
+            ApiResponse::MixedQueue {
+                seq,
+                by_hand,
+                queue,
+            } => {
+                if !self.mixed_playback {
+                    // Not announced yet, or over already.
+                    self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+                    return;
+                }
+                self.mixed_by_hand = Some(by_hand);
+                let result = Ok(queue);
+                self.handle_api(ApiResponse::Queue { seq, result });
+                self.mixed_by_hand = None;
+            }
             ApiResponse::Queue { seq, mut result } => {
                 if seq != self.queue_seq {
                     // A newer request supersedes this response.
@@ -10028,8 +10026,11 @@ impl App {
                 }
                 let before = self.rows_before_pending_adds();
                 self.queue = Loadable::from_result(result);
-                self.take_back_mixed_songs();
-                self.reconcile_pending_queue(before.as_deref());
+                if let Some(by_hand) = self.mixed_by_hand {
+                    self.take_mixed_queue(by_hand);
+                } else {
+                    self.reconcile_pending_queue(before.as_deref());
+                }
                 if let Some(queue) = self.queue.get() {
                     let uris: Vec<String> = queue
                         .queue
@@ -11753,7 +11754,6 @@ impl App {
             }
             ApiResponse::QueueMoved { result } => {
                 if let Err(error) = result {
-                    self.move_refused = true;
                     self.toast_error(
                         // Translators: {error} is an error message.
                         gettext(self.locale, "Couldn't move in queue: {error}")
@@ -15249,11 +15249,6 @@ impl App {
         // Songs land and leave in order: the answer leads with a run of them,
         // after those that started and before those still on their way.
         let playing = queue.currently_playing.as_ref().map(PlayableItem::uri);
-        // Every copy still leads a list whose song is known here already:
-        // none started, a move made meanwhile was refused.
-        let reordered = std::mem::take(&mut self.move_refused)
-            && playing == self.last_now_playing_uri.as_deref()
-            && Self::end_of_queued_rows(&queue.queue, manual) == manual.len();
         let mut added = vec![0; manual.len()];
         for (order, addition) in self.pending_queue_adds.iter().enumerate() {
             added[addition.manual_index] = order + 1;
@@ -15285,10 +15280,7 @@ impl App {
                 landed[at] = !waits;
             }
             lead = landed.iter().filter(|landed| **landed).count();
-        } else if let Some((from, to)) = (0..manual.len())
-            .take(if reordered { 1 } else { manual.len() })
-            .find_map(run)
-        {
+        } else if let Some((from, to)) = (0..manual.len()).find_map(run) {
             // Those ahead of it have started, even ones no answer named.
             waiting[..from].fill(false);
             landed[from..to].fill(true);
@@ -16423,8 +16415,6 @@ impl App {
                 // Move the queue head to the playing row immediately. Do not
                 // pop when there is no active playback target.
                 let target = self.target();
-                // It leaves again whatever song Previous went back to.
-                self.mixed_played.1 = self.mixed_played.1.saturating_sub(1);
                 let waits = self.queue_add_on_its_way(1);
                 if !matches!(target, Target::Remote(None)) || self.remote_fresh().is_some() {
                     self.pop_queue_head();
@@ -16481,7 +16471,6 @@ impl App {
                         }
                     }
                     Target::Remote(device_id) => {
-                        self.mixed_played.1 += 1;
                         self.remote(RemoteAction::Previous, device_id);
                     }
                 }
@@ -25212,6 +25201,17 @@ mod tests {
         });
     }
 
+    fn answer_mixed_queue(app: &mut App, current: &str, next: &[&str], by_hand: usize) {
+        let Loadable::Loaded(queue) = loaded_queue(current, next) else {
+            unreachable!();
+        };
+        app.handle_api(ApiResponse::MixedQueue {
+            seq: app.queue_seq,
+            by_hand,
+            queue,
+        });
+    }
+
     /// The same song twice in a row: only the rows tell an answer from before
     /// Next from one after it.
     #[test]
@@ -25451,7 +25451,7 @@ mod tests {
         app.manual_queue = vec![x.into(), y.into()];
         app.apply(Action::Next, &ctx);
         app.remote = playing(x);
-        answer_queue(&mut app, x, &[y, c]);
+        answer_mixed_queue(&mut app, x, &[y, c], 1);
         assert_eq!(app.manual_queue, [y]);
         app.apply(Action::Previous, &ctx);
         app.remote = playing(a);
@@ -25459,7 +25459,7 @@ mod tests {
             let result = Ok(());
             app.handle_api(ApiResponse::Remote { action, result });
         }
-        answer_queue(&mut app, a, &[x, y, c]);
+        answer_mixed_queue(&mut app, a, &[x, y, c], 2);
         assert_eq!(app.manual_queue, [x, y]);
         assert_eq!(app.queued_rows_len(), 2);
         app.backend.shutdown();
@@ -25813,10 +25813,9 @@ mod tests {
         let mut remote = soloist_snapshot(Some(a), false);
         remote.state.is_playing = true;
         app.remote = Some(remote);
-        app.mixed_played = (vec![x.into()], 1);
         app.queue = loaded_queue(a, &[z, y, c]);
         app.manual_queue = vec![z.into(), y.into()];
-        answer_queue(&mut app, a, &[x, y, z, c]);
+        answer_mixed_queue(&mut app, a, &[x, y, z, c], 3);
         assert_eq!(rows_shown(&app), [x, y, z, c]);
         assert_eq!(app.queued_rows_len(), 3);
         app.backend.shutdown();
@@ -25831,9 +25830,9 @@ mod tests {
         app.last_now_playing_uri = Some(d.into());
         app.manual_queue = vec![y.into(), x.into()];
         app.queue = loaded_queue(d, &[x, y]);
-        app.move_refused = true;
-        app.reconcile_pending_queue(None);
-        assert_eq!(app.manual_queue.len(), 2);
+        app.mixed_playback = true;
+        answer_mixed_queue(&mut app, d, &[x, y], 2);
+        assert_eq!(app.manual_queue, [x, y]);
         assert_eq!(app.queued_rows_len(), 2);
         app.backend.shutdown();
     }
@@ -25973,6 +25972,32 @@ mod tests {
         app.on_mixed_playback(false);
         assert!(played(&mut app), "the album's queue gets it");
         assert_eq!(app.manual_queue, [x]);
+        app.backend.shutdown();
+    }
+
+    /// The playlist's next song is the one queued as well. Which of the two
+    /// had started was a guess, and a queued song could be lost or kept.
+    #[test]
+    fn the_mixed_queue_tells_which_rows_were_queued_by_hand() {
+        let (_ctx, mut app) = mixed_session_reopened("by-hand");
+        app.queue_remembered = false;
+        app.resume_queue.clear();
+        app.mixed_resume = false;
+        app.on_mixed_playback(true);
+        let (a, x, c) = ("spotify:track:a", "spotify:track:x", "spotify:track:c");
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[x, c]);
+        app.manual_queue = vec![x.into()];
+        answer_mixed_queue(&mut app, a, &[x, c], 0);
+        assert!(app.manual_queue.is_empty());
+        answer_mixed_queue(&mut app, a, &[x, x, c], 1);
+        assert_eq!(app.manual_queue, [x]);
+        assert_eq!(app.queued_rows_len(), 1);
+        app.on_mixed_playback(false);
+        answer_mixed_queue(&mut app, a, &[c], 0);
+        assert_eq!(app.manual_queue, [x], "over already");
         app.backend.shutdown();
     }
 

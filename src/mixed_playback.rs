@@ -445,9 +445,10 @@ impl Controller {
                 seq: *seq,
                 result: Ok(Some(session.snapshot())),
             }),
-            ApiRequest::Queue { seq } => Some(ApiResponse::Queue {
+            ApiRequest::Queue { seq } => Some(ApiResponse::MixedQueue {
                 seq: *seq,
-                result: Ok(Queue {
+                by_hand: session.queue.end_of_hand_queued(),
+                queue: Queue {
                     currently_playing: Some(session.queue.current().clone()),
                     // Enough for the panel; copying a whole long playlist on
                     // every refresh cost memory and time for rows never shown.
@@ -457,7 +458,7 @@ impl Controller {
                         .take(QUEUE_SHOWN)
                         .cloned()
                         .collect(),
-                }),
+                },
             }),
             // The top row started by itself before the click arrived. Another
             // copy further down is not the one chosen.
@@ -1648,9 +1649,8 @@ mod tests {
                 );
             }
         }
-        let Some(ApiResponse::Queue {
-            result: Ok(queue), ..
-        }) = controller.dispatch(&ApiRequest::Queue { seq: 7 }).await
+        let Some(ApiResponse::MixedQueue { queue, .. }) =
+            controller.dispatch(&ApiRequest::Queue { seq: 7 }).await
         else {
             panic!("missing mixed queue")
         };
@@ -1687,9 +1687,8 @@ mod tests {
             [episode.uri()],
             "only the chosen occurrence starts audio"
         );
-        let Some(ApiResponse::Queue {
-            result: Ok(queue), ..
-        }) = controller.dispatch(&ApiRequest::Queue { seq: 8 }).await
+        let Some(ApiResponse::MixedQueue { queue, .. }) =
+            controller.dispatch(&ApiRequest::Queue { seq: 8 }).await
         else {
             panic!("missing mixed queue after jump");
         };

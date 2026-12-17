@@ -82,7 +82,7 @@ impl<T> Queue<T> {
 
     /// Songs queued by hand come first. A playlist's song that Previous left
     /// may wait behind them.
-    fn end_of_hand_queued(&self) -> usize {
+    pub fn end_of_hand_queued(&self) -> usize {
         let mut manual = self.manual.iter();
         manual
             .position(|index| self.order.contains(index))

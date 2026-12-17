@@ -518,6 +518,13 @@ pub enum ApiResponse {
         seq: u64,
         result: ApiResult<Queue>,
     },
+    /// The mixed queue on our Soloist, whose first `by_hand` rows were queued
+    /// by hand. Spotify's own answer does not tell them apart.
+    MixedQueue {
+        seq: u64,
+        by_hand: usize,
+        queue: Queue,
+    },
     RecentlyPlayed {
         who: RecentsFor,
         generation: u64,
@@ -5457,12 +5464,20 @@ impl Worker {
                                 same_account(&engine.session().username(), api.account().as_ref())
                             });
                             let response = match (response, session) {
-                                (ApiResponse::Queue { seq, result: Ok(mut queue) }, Some(engine)) => {
-                                    let fill = session_reads::fill_details(engine.session(), &mut queue);
-                                    if tokio::time::timeout(SESSION_READ_TIMEOUT, fill).await.is_err() {
-                                        log::debug!("queue details timed out");
+                                (
+                                    mut response @ (ApiResponse::Queue { result: Ok(_), .. }
+                                    | ApiResponse::MixedQueue { .. }),
+                                    Some(engine),
+                                ) => {
+                                    if let ApiResponse::Queue { result: Ok(queue), .. }
+                                    | ApiResponse::MixedQueue { queue, .. } = &mut response
+                                    {
+                                        let fill = session_reads::fill_details(engine.session(), queue);
+                                        if tokio::time::timeout(SESSION_READ_TIMEOUT, fill).await.is_err() {
+                                            log::debug!("queue details timed out");
+                                        }
                                     }
-                                    ApiResponse::Queue { seq, result: Ok(queue) }
+                                    response
                                 }
                                 (response, _) => response,
                             };
