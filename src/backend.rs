@@ -5593,6 +5593,19 @@ where
     Ok(rows)
 }
 
+/// Where `uri` is in the playlist. A song it lacks, such as one queued by hand
+/// that was playing when the app closed, goes in front: it plays, and the
+/// playlist follows.
+fn mixed_start_row(rows: &mut Vec<Option<PlayableItem>>, uri: &str) -> usize {
+    let held = rows
+        .iter()
+        .position(|item| item.as_ref().is_some_and(|item| item.uri() == uri));
+    held.unwrap_or_else(|| {
+        rows.insert(0, Some(crate::mixed_playback::prepared_item(uri, None)));
+        0
+    })
+}
+
 async fn prepare_mixed(
     sources: MixedSources<'_>,
     play: &PlayRequest,
@@ -5622,7 +5635,7 @@ async fn prepare_mixed(
     if playlist.is_none() && !explicit_local {
         return Ok(None);
     }
-    let rows;
+    let mut rows;
     if playlist.is_some()
         && let Some(cached) = &play.local_playlist
     {
@@ -5714,16 +5727,11 @@ async fn prepare_mixed(
                 .map_err(|error| ApiError::Network(error.to_string()))?,
         ),
     };
-    let start = play
-        .offset_position
-        .map(|index| index as usize)
-        .or_else(|| {
-            play.offset_uri.as_ref().and_then(|uri| {
-                rows.iter()
-                    .position(|item| item.as_ref().is_some_and(|item| item.uri() == uri))
-            })
-        })
-        .unwrap_or(0);
+    let start = match (&play.offset_position, &play.offset_uri) {
+        (Some(index), _) => *index as usize,
+        (None, Some(uri)) => mixed_start_row(&mut rows, uri),
+        (None, None) => 0,
+    };
     let mut selected = None;
     let mut items = Vec::new();
     for (index, item) in rows.into_iter().enumerate() {
@@ -11375,6 +11383,19 @@ mod tests {
     }
 
     /// Limits fallback results to Spotify-owned lists with playable contexts.
+    /// Resuming on a queued song the playlist lacks started its first song,
+    /// at the queued one's place.
+    #[test]
+    fn a_song_the_playlist_lacks_starts_in_front_of_it() {
+        let item = |uri: &str| Some(crate::mixed_playback::item_from_uri(uri));
+        let mut rows = vec![item("spotify:track:a"), None, item("spotify:track:b")];
+        assert_eq!(super::mixed_start_row(&mut rows, "spotify:track:b"), 2);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(super::mixed_start_row(&mut rows, "spotify:track:queued"), 0);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].as_ref().unwrap().uri(), "spotify:track:queued");
+    }
+
     #[test]
     fn shared_suggestions_are_spotify_owned_and_exclude_dj() {
         let mut playlist = Playlist {
