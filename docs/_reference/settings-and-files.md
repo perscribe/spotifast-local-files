@@ -442,7 +442,7 @@ main fields are:
 | `mac_notch_widget` | `false` | Show interactive Now Playing widget when hovering over the MacBook notch (macOS only) |
 | `mac_show_in_dock` | `true` | macOS only: show Spotifast in the Dock and Cmd+Tab. `false` keeps it in the menu bar only; the menu-bar icon always stays |
 | `check_for_updates` | `true` | Ask GitHub once a day for a newer release |
-| `update_automatically` | `true` | Read by upstream's Spotifast, which shares this file: download a newer release in the background and install it at the next start. The local-files mod keeps the value and never installs a release by itself |
+| `update_automatically` | `true` | Download a newer release on the same major version in the background and install it the next time Spotifast starts. Upstream's Spotifast shares this file and the choice; each of the two installs only its own releases |
 | `newest_run` | none | Upstream's record of the newest version of its own that ran on this computer. The local-files mod keeps it as it is and never writes it |
 | `local_files_newest_run` | none | The newest version of the local-files mod that ran on this computer, so a person who went back to an older one is not updated past it on its own. Kept by the app, not a preference |
 | `web_client_id` | none | The Client ID you got by registering Spotifast, which it signs in with |

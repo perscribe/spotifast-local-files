@@ -374,7 +374,8 @@ pub struct Settings {
     /// background and installs at the next start (fastframe-update's
     /// `policy`). Replaces `download_updates_automatically`, which only
     /// downloaded and was off by default; that key is no longer read, so
-    /// every copy starts with this on.
+    /// every copy starts with this on. Upstream's Spotifast shares this file
+    /// and the choice: each of the two follows only its own releases.
     pub update_automatically: bool,
     /// Upstream's own `newest_run`, kept as it was read. The mod never writes
     /// its version here: upstream shares this file, and would take the mod's

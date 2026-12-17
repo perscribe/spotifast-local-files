@@ -4225,8 +4225,8 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// Without a signing key the update window only announces a release: it
-    /// links to the release page and has nothing to download or install.
+    /// For a copy that can't update itself the window only announces a
+    /// release: it links to its page and has nothing to download or install.
     #[test]
     fn the_update_window_links_to_a_release_it_cannot_install() {
         use crate::updates::{DownloadState, Notice, Unsupported, Updater};
@@ -4799,12 +4799,6 @@ mod tests {
             ("Rust", "About"),
             ("installs them the next time", "Update automatically"),
         ] {
-            // The local-files mod hides the switch (updates::INSTALLS_ON_ITS_OWN).
-            if row == "Update automatically" && !crate::updates::INSTALLS_ON_ITS_OWN {
-                let text = settings_text(&ctx, &mut app, query);
-                assert!(!text.iter().any(|text| text == row), "{query}: {text:?}");
-                continue;
-            }
             let query = if cfg!(target_os = "macos") && query == "Ctrl+0" {
                 "Cmd+0"
             } else {
@@ -10480,10 +10474,6 @@ mod tests {
                 "Automatic update checks",
                 "Update automatically",
             ] {
-                // The local-files mod hides it (updates::INSTALLS_ON_ITS_OWN).
-                if title == "Update automatically" && !crate::updates::INSTALLS_ON_ITS_OWN {
-                    continue;
-                }
                 let text = settings_text(&ctx, &mut app, title);
                 assert!(
                     text.iter().filter(|label| *label == title).count() > 1,

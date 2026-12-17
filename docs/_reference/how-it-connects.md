@@ -302,22 +302,26 @@ song whose audio does not arrive is skipped as before.
   system reports no internet connection.
 
   The local-files mod asks for the releases of its own repository, never
-  upstream's. A newer one is announced with a link to its page, where you
-  download it yourself. Nothing is downloaded or installed in the app, because
-  the mod has no release signing key yet. The rest of this section describes
-  what a build with a key in `assets/update-public-key.hex` does.
+  upstream's. Copies from its Windows package and its portable ZIP update
+  themselves; any other copy is only told about a release, with a link to its
+  page.
 
-  On Windows, macOS, and Linux, downloading an update fetches release metadata and
-  `checksums.txt` and `checksums.txt.sig` from the project's GitHub release. It
-  verifies the manifest's Ed25519 signature against its embedded publisher key
-  before downloading the matching binary archive, Windows installer, or universal
-  macOS DMG. Spotifast then checks the published SHA-256 digest and the portable
+  For a newer release Spotifast fetches its metadata, `checksums.txt` and
+  `checksums.txt.sig` from GitHub. It verifies the manifest's Ed25519 signature
+  against the publisher key built into the app
+  (`assets/update-public-key.hex`) before downloading the Windows package or
+  the portable ZIP. Spotifast then checks the published SHA-256 digest and the portable
   executable's reported version before offering a restart.
   Update checks, downloads and the restart handoff reuse their HTTP client and
   connections. Applying proxy settings replaces that client, even when the
   policy is unchanged, so System resolves the current proxy again;
   an invalid replacement blocks requests instead of using the previous route.
-  Nothing downloads by itself; downloading and installing both wait for your click.
+  With **Update automatically** on, the default, a release on the same major
+  version downloads by itself, but not on a metered connection or without
+  internet, and installs the next time Spotifast starts. That start checks the
+  signature and the file again and uses no network. Turned off, for a new major
+  version, or after going back to an older version, downloading and installing
+  both wait for your click.
   Checks and downloads do not open the update popup. The green update pill opens
   it on request; closing the popup does not cancel a download.
   No Spotify credential is sent. Missing or invalid publisher signatures are
@@ -331,7 +335,9 @@ song whose audio does not arrive is skipped as before.
   from a copy of the whole signed bundle in that directory, so replacing or
   restoring the installed app never moves the helper's own code.
   Directories named `.spotifast-update-*` are upstream's, or left by the mod
-  before 1.0.0. The app leaves them alone; uninstalling the Windows package
+  before 1.0.0. Nothing in them that the mod's key did not sign is ever
+  installed, and the mod's next download clears them from its own folder.
+  Uninstalling the Windows package
   removes them from a folder named `Spotifast-local-files`, which only the mod
   uses.
   Settings, caches and credential stores are not replaced. Mac updates verify the bundle

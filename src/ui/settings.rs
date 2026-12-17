@@ -2460,10 +2460,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 locale,
                 "Downloads new releases in the background and installs them the next time Spotifast starts.",
             ),
-        )
-        // The local-files mod never installs a release by itself,
-        // so the switch would do nothing here.
-        .when(crate::updates::INSTALLS_ON_ITS_OWN),
+        ),
     ];
     if section_matches(&needle, &updates, &update_rows) {
         any_visible = true;

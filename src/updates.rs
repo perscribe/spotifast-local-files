@@ -13,9 +13,11 @@
 //! with a Copy button ([`Notice`]); Spotifast never runs it.
 //!
 //! The local-files mod follows its own releases, from the repository in
-//! `Cargo.toml`, never upstream's. Until it has a signing key of its own
-//! ([`INSTALLS_IN_APP`]) it only announces a release and links to its page,
-//! without downloading or checking anything.
+//! `Cargo.toml`, never upstream's, and installs only what its own key
+//! signed ([`SIGNING_KEY`]). It updates two kinds of copy: the one its
+//! Windows package installed and the one from its portable ZIP. Any other
+//! copy, and any release that does not verify, only gets a link to the
+//! release page.
 //!
 //! A copy that can replace itself updates on its own, by fastframe-update's
 //! shared rules ([`policy`]): a newer release on the same major version
@@ -41,14 +43,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const NAME: &str = "Spotifast Local Files";
 
 /// The public half of the mod's release signing key, 64 hexadecimal digits.
-/// Empty until there is one. Filling in the file is the whole switch: from
-/// then on a release whose `checksums.txt.sig` verifies with it can be
-/// downloaded and installed in the app. Never upstream's key.
+/// Only a release whose `checksums.txt.sig` verifies with it is downloaded or
+/// installed. Never upstream's key.
 const SIGNING_KEY: &str = include_str!("../assets/update-public-key.hex");
 
-/// Whether `text` is empty or a key as fastframe-update reads one: 64
-/// hexadecimal digits, with nothing but ASCII white space around them.
-const fn empty_or_key(text: &str) -> bool {
+/// Whether `text` is a key as fastframe-update reads one: 64 hexadecimal
+/// digits, with nothing but ASCII white space around them.
+const fn is_key(text: &str) -> bool {
     let digits = text.trim_ascii().as_bytes();
     let mut index = 0;
     while index < digits.len() {
@@ -57,26 +58,14 @@ const fn empty_or_key(text: &str) -> bool {
         }
         index += 1;
     }
-    digits.is_empty() || digits.len() == 64
+    digits.len() == 64
 }
 
 // A mistake in the file would otherwise build and refuse every release.
 const _: () = assert!(
-    empty_or_key(SIGNING_KEY),
-    "assets/update-public-key.hex must be empty or exactly 64 hexadecimal digits"
+    is_key(SIGNING_KEY),
+    "assets/update-public-key.hex must be exactly 64 hexadecimal digits"
 );
-
-/// Whether the app can download and install a release itself. Without a
-/// signing key nothing could tell who published one, so a newer release is
-/// only announced, with a link to its page.
-pub const INSTALLS_IN_APP: bool = !SIGNING_KEY.trim_ascii().is_empty();
-
-/// Whether a newer release may download and install by itself, without the
-/// person asking. Off in the local-files mod, also once
-/// [`INSTALLS_IN_APP`] is on: installing one then stays the person's own
-/// choice in the update window. See
-/// `docs/_reference/soloist-local-files-mod.md`.
-pub const INSTALLS_ON_ITS_OWN: bool = false;
 
 /// Whether package managers carry this build. Theirs (the AUR, COPR,
 /// Homebrew, Nix) is upstream's Spotifast, and the mod's releases have no
@@ -118,13 +107,10 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
     },
     // Releases publish an Ed25519 signature for checksums.txt. Require it
     // before downloading an update, using the release workflow's public key.
-    // While the key is empty it stays `Some`: no signature can verify with
-    // it, so fastframe-update refuses every download.
     publisher_key: Some(SIGNING_KEY),
-    // Releases build their AppImages before publishing, so the signed
-    // checksums.txt lists them (#737): an AppImage replaces itself with the
-    // next one.
-    appimage: true,
+    // The mod releases no AppImage, so a home-made one is only told about a
+    // release.
+    appimage: false,
     ..UpdateConfig::new(
         REPOSITORY.split_at("https://github.com/".len()).1,
         // The folder the Windows package installs to.
@@ -174,28 +160,29 @@ fn cached_updater(
 }
 
 /// Downloads `release` for this copy, once its signature verifies. Every
-/// download goes through here, so a build without a signing key has none.
+/// download goes through here, so only the mod's own copies have one.
 pub fn download(
     updater: &Updater,
     release: &Release,
     progress: impl FnMut(u64, u64),
 ) -> anyhow::Result<Prepared> {
-    anyhow::ensure!(INSTALLS_IN_APP, ANNOUNCED);
-    if cfg!(windows)
-        && let Ok(installation) = updater.installation()
-    {
-        anyhow::ensure!(is_ours(&installation), ANNOUNCED);
-    }
+    let installation = updater.installation()?;
+    anyhow::ensure!(is_ours(updater, &installation), ANNOUNCED);
     updater.download(release, progress)
 }
 
-/// Whether an update may replace `installation`. Upstream's package leaves
+/// Whether an update may replace `installation`: the mod releases a Windows
+/// package and a portable ZIP, and nothing else. Upstream's package leaves
 /// the same marker file as the mod's, so a copy of the mod put in upstream's
 /// folder looks installed there. Only the folder the mod's own package
 /// recorded counts as its installation.
-fn is_ours(installation: &Installation) -> bool {
-    installation.kind != Kind::WindowsInstaller
-        || recorded_folder().is_some_and(|folder| is_in(&installation.executable, &folder))
+fn is_ours(updater: &Updater, installation: &Installation) -> bool {
+    match installation.kind {
+        Kind::Portable => true,
+        Kind::WindowsInstaller => recorded_folder(updater.config().app_name)
+            .is_some_and(|folder| is_in(&installation.executable, &folder)),
+        _ => false,
+    }
 }
 
 /// Whether `executable` is directly in `folder`, however either is spelled.
@@ -206,16 +193,16 @@ fn is_in(executable: &Path, folder: &Path) -> bool {
     parent.is_some() && parent == folder.canonicalize().ok()
 }
 
-/// Where the mod's Windows package says it installed
-/// (`packaging/windows/spotifast.wxs`).
+/// Where the Windows package called `name`, the mod's own outside tests, says
+/// it installed (`packaging/windows/spotifast.wxs`).
 #[cfg(windows)]
-fn recorded_folder() -> Option<PathBuf> {
-    let key = format!(r"Software\{}\Installer", CONFIG.app_name);
+fn recorded_folder(name: &str) -> Option<PathBuf> {
+    let key = format!(r"Software\{name}\Installer");
     current_user_text(&key, "InstallFolder").map(PathBuf::from)
 }
 
 #[cfg(not(windows))]
-fn recorded_folder() -> Option<PathBuf> {
+fn recorded_folder(_: &str) -> Option<PathBuf> {
     None
 }
 
@@ -249,7 +236,6 @@ fn current_user_text(key: &str, name: &str) -> Option<String> {
 /// newest version of the mod that ran here
 /// ([`Settings::local_files_newest_run`](crate::settings::Settings::local_files_newest_run)).
 pub fn offer(release: &str, automatic: bool, newest_run: Option<&str>) -> Offer {
-    let automatic = automatic && INSTALLS_ON_ITS_OWN;
     policy::offer(VERSION, release, automatic, Ok(()), newest_run)
 }
 
@@ -258,13 +244,22 @@ pub fn offer(release: &str, automatic: bool, newest_run: Option<&str>) -> Offer 
 /// helper took it and this process must quit now; it relaunches Spotifast
 /// with `arguments` once the new version is in place.
 pub fn install_kept(automatic: bool, newest_run: Option<&str>, arguments: Vec<String>) -> bool {
-    if !INSTALLS_IN_APP {
-        // What an earlier build left here was one of upstream's releases.
-        return false;
-    }
-    let automatic = automatic && INSTALLS_ON_ITS_OWN;
     let updater = Updater::new(CONFIG, NoNetwork);
-    if !updater.installation().is_ok_and(|copy| is_ours(&copy)) {
+    install_kept_with(&updater, automatic, newest_run, arguments)
+}
+
+/// [`install_kept`] with a given updater, which `tests/update_drill.rs`
+/// needs to install releases it signed itself.
+pub fn install_kept_with(
+    updater: &Updater,
+    automatic: bool,
+    newest_run: Option<&str>,
+    arguments: Vec<String>,
+) -> bool {
+    if !updater
+        .installation()
+        .is_ok_and(|copy| is_ours(updater, &copy))
+    {
         return false;
     }
     let prepared = match updater.kept() {
@@ -276,7 +271,8 @@ pub fn install_kept(automatic: bool, newest_run: Option<&str>, arguments: Vec<St
         }
     };
     let version = prepared.version().to_owned();
-    if !policy::installs_at_start(VERSION, &version, automatic, newest_run, true) {
+    let current = updater.config().current_version;
+    if !policy::installs_at_start(current, &version, automatic, newest_run, true) {
         log::info!("keeping the downloaded update {version} for when it is asked for");
         return false;
     }
@@ -372,13 +368,6 @@ impl Route {
 /// for this copy. Any other release is announced as one to download from its
 /// page: a mistake in signing one must not keep it from people.
 pub fn support(updater: &Updater, release: &Release) -> Support {
-    if !INSTALLS_IN_APP {
-        return Err(Notice::failed(ANNOUNCED));
-    }
-    verified_support(updater, release)
-}
-
-fn verified_support(updater: &Updater, release: &Release) -> Support {
     let version = &release.version;
     let verified = updater.verify(release).map_err(|error| {
         log::warn!("update {version} did not verify, so it is only announced: {error:#}");
@@ -387,8 +376,8 @@ fn verified_support(updater: &Updater, release: &Release) -> Support {
     let installation = updater
         .installable(&verified)
         .map_err(|reason| notice(updater, &reason, version))?;
-    if !is_ours(&installation) {
-        log::warn!("update {version} is only announced: the mod's package did not install this");
+    if !is_ours(updater, &installation) {
+        log::warn!("update {version} is only announced: the mod did not install this copy");
         return Err(Notice::failed(ANNOUNCED));
     }
     Ok(installation)
@@ -600,32 +589,35 @@ mod tests {
 
     #[test]
     fn update_config_is_valid() {
-        UpdateConfig {
-            // An empty key is refused, which keeps downloads off; the rest
-            // must be valid with or without one.
-            publisher_key: INSTALLS_IN_APP.then_some(SIGNING_KEY),
-            ..CONFIG
-        }
-        .validate()
-        .unwrap();
+        CONFIG.validate().unwrap();
         assert_eq!(CONFIG.current_version, env!("CARGO_PKG_VERSION"));
     }
 
-    /// Without a key of the mod's own the config still asks for a signature,
-    /// one that can't exist, rather than trusting unsigned checksums.
+    /// Upstream's key, which signs upstream's releases and never the mod's.
+    const UPSTREAMS_KEY: &str = "e44c87b1550484c687947bd927ae333ff431cc7adc6cc33533c628f82016b554";
+
     #[test]
-    fn updates_require_the_release_signing_key() {
+    fn updates_require_the_mods_own_signing_key() {
         assert_eq!(
             CONFIG.publisher_key,
             Some(SIGNING_KEY),
             "updates must require a publisher signature"
         );
-        assert_eq!(CONFIG.validate().is_ok(), INSTALLS_IN_APP);
-        // Upstream's key signs upstream's releases, never the mod's.
-        assert!(
-            !SIGNING_KEY
-                .contains("e44c87b1550484c687947bd927ae333ff431cc7adc6cc33533c628f82016b554")
-        );
+        assert!(CONFIG.additional_publisher_keys.is_empty());
+        assert!(!SIGNING_KEY.trim().eq_ignore_ascii_case(UPSTREAMS_KEY));
+    }
+
+    /// A key pair made up here, and its public half as the config has it.
+    fn made_up_key(seed: u8) -> (ring::signature::Ed25519KeyPair, &'static str) {
+        use ring::signature::KeyPair;
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let public: String = key
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        (key, public.leak())
     }
 
     /// A release as the release workflow publishes it, served as GitHub
@@ -698,15 +690,16 @@ mod tests {
         }
     }
 
-    /// The file is the whole switch, so what can be wrong with it stops the
-    /// build.
+    /// What can be wrong with the file stops the build.
     #[test]
-    fn only_an_empty_file_or_a_whole_key_builds() {
+    fn only_a_whole_key_builds() {
         let key = "0123456789abcdefABCDEF0123456789".repeat(2);
-        for good in ["", "\n", &key, &format!("{key}\r\n")] {
-            assert!(empty_or_key(good), "{good:?}");
+        for good in [&key, &format!("{key}\r\n")] {
+            assert!(is_key(good), "{good:?}");
         }
         for bad in [
+            "",
+            "\n",
             &key[1..],
             &format!("{key}0"),
             &format!("\u{feff}{key}"),
@@ -716,33 +709,50 @@ mod tests {
             &key.replace('0', "g"),
             &format!("{}\n{}", &key[..32], &key[32..]),
         ] {
-            assert!(!empty_or_key(bad), "{bad:?}");
+            assert!(!is_key(bad), "{bad:?}");
         }
     }
 
-    /// Once there is a key, a release it did not sign is still announced,
-    /// with its page and nothing to install.
+    /// A release the mod's key did not sign is announced with its page and
+    /// nothing to install: one nobody signed, one signed with any other key,
+    /// and one whose checksums changed after signing. `tests/update_drill.rs`
+    /// has the same for a copy that does update itself.
     #[test]
-    fn a_release_that_does_not_verify_is_still_announced() {
-        use ring::signature::KeyPair;
-        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-        let public: String = key
-            .public_key()
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let config = UpdateConfig {
-            publisher_key: Some(public.leak()),
+    fn a_release_the_mods_key_did_not_sign_is_only_announced() {
+        let (ours, public) = made_up_key(7);
+        let (other, _) = made_up_key(8);
+        let sign = |key: &ring::signature::Ed25519KeyPair, text: &str| {
+            key.sign(text.as_bytes()).as_ref().to_vec()
+        };
+        let mine = UpdateConfig {
+            publisher_key: Some(public),
             ..CONFIG
         };
-        let updater = Updater::new(config, Published::new("999.0.0"));
-        let release = updater.check().unwrap().unwrap();
-        assert!(updater.verify(&release).is_err());
-        assert_eq!(
-            verified_support(&updater, &release),
-            Err(Notice::failed(ANNOUNCED))
-        );
+        let upstreams = UpdateConfig {
+            publisher_key: Some(UPSTREAMS_KEY),
+            ..CONFIG
+        };
+        let checksums = Published::new("999.0.0").checksums();
+        for (why, config, signature) in [
+            ("no signature", mine, Vec::new()),
+            ("an empty signature", mine, vec![0; 64]),
+            ("another key", mine, sign(&other, &checksums)),
+            ("changed", mine, sign(&ours, &format!("{checksums}\n"))),
+            // What the app as released makes of a signature of any of them.
+            ("the real key", CONFIG, sign(&ours, &checksums)),
+            ("upstream's key", upstreams, sign(&ours, &checksums)),
+        ] {
+            let mut published = Published::new("999.0.0");
+            published.signature = signature;
+            let updater = Updater::new(config, published);
+            let release = updater.check().unwrap().unwrap();
+            assert!(updater.verify(&release).is_err(), "{why}");
+            assert_eq!(
+                support(&updater, &release),
+                Err(Notice::failed(ANNOUNCED)),
+                "{why}"
+            );
+        }
     }
 
     /// Upstream's folder has the same marker file, so a copy of the mod in
@@ -761,13 +771,13 @@ mod tests {
         let found = [&ours, &upstreams, &root]
             .map(|folder| is_in(&folder.join("spotifast.exe"), &recorded));
         let missing = is_in(&root.join("gone/spotifast.exe"), &root.join("gone"));
-        let mut copy = Installation {
+        let updater = Updater::new(CONFIG, NoNetwork);
+        let copy = |kind| Installation {
             executable: upstreams.join("spotifast.exe"),
-            kind: Kind::WindowsInstaller,
+            kind,
         };
-        let installed = is_ours(&copy);
-        copy.kind = Kind::Portable;
-        let portable = is_ours(&copy);
+        let installed = is_ours(&updater, &copy(Kind::WindowsInstaller));
+        let portable = is_ours(&updater, &copy(Kind::Portable));
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(found, [true, false, false]);
         assert!(!missing);
@@ -782,21 +792,13 @@ mod tests {
     }
 
     /// The names the updater looks for are the ones the release workflow
-    /// gives the downloads. Signed with a key made up here, so this is
-    /// checked before the mod has a real one.
+    /// gives the downloads.
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn the_release_files_are_the_ones_the_updater_takes() {
-        use ring::signature::KeyPair;
-        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-        let public: String = key
-            .public_key()
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let (key, public) = made_up_key(7);
         let config = UpdateConfig {
-            publisher_key: Some(public.leak()),
+            publisher_key: Some(public),
             ..CONFIG
         };
         config.validate().unwrap();
@@ -866,34 +868,30 @@ mod tests {
         );
     }
 
-    /// Until the mod has a signing key a release is announced and nothing
-    /// more: the window gets a notice, not a Download update button, and the
-    /// one way to a download refuses before it asks for anything.
+    /// A copy that is neither the mod's own installation nor its portable ZIP
+    /// hears about a signed release and no more: the window gets a notice, not
+    /// a Download update button, and the one way to a download refuses before
+    /// it asks for anything. This test program is such a copy.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
-    fn without_a_signing_key_a_release_is_only_announced() {
-        if INSTALLS_IN_APP {
-            return;
-        }
-        const { assert!(INSTALLS_IN_APP || !INSTALLS_ON_ITS_OWN) };
-        let published = Published::new("999.0.0");
+    fn a_copy_of_another_kind_is_only_told_about_a_signed_release() {
+        let (key, public) = made_up_key(7);
+        let mut published = Published::new("999.0.0");
+        published.signature = key.sign(published.checksums().as_bytes()).as_ref().to_vec();
         let asked = published.asked.clone();
-        let updater = Updater::new(CONFIG, published);
-        let release = updater.check().unwrap().unwrap();
-        asked.lock().unwrap().clear();
-        assert_eq!(
-            support(&updater, &release),
-            Err(Notice {
-                reason: ANNOUNCED.into(),
-                route: None
-            })
+        let updater = Updater::new(
+            UpdateConfig {
+                publisher_key: Some(public),
+                ..CONFIG
+            },
+            published,
         );
-        let error = download(&updater, &release, |_, _| {}).unwrap_err();
-        assert_eq!(error.to_string(), ANNOUNCED);
+        let release = updater.check().unwrap().unwrap();
+        assert!(updater.verify(&release).is_ok());
+        assert_eq!(support(&updater, &release), Err(Notice::failed(ANNOUNCED)));
+        asked.lock().unwrap().clear();
+        assert!(download(&updater, &release, |_, _| {}).is_err());
         assert!(asked.lock().unwrap().is_empty());
-        // fastframe-update itself refuses too, should a call ever skip the
-        // check above: no signature verifies with an empty key.
-        let error = updater.verify(&release).unwrap_err();
-        assert!(error.to_string().contains("public key"), "{error:#}");
     }
 
     /// Package managers carry upstream's Spotifast, so a copy of the mod
@@ -915,12 +913,20 @@ mod tests {
         }
     }
 
-    /// An AppImage may replace itself only because the release workflow
-    /// builds the AppImages into the signed checksums.txt;
-    /// packaging/test-release-names.py checks that side.
+    /// The mod releases for Windows only, so whatever else a copy says it is,
+    /// it isn't one to replace.
     #[test]
-    fn appimages_update_themselves() {
-        const { assert!(CONFIG.appimage) };
+    fn only_the_windows_package_and_the_portable_copy_update_themselves() {
+        const { assert!(!CONFIG.appimage) };
+        let updater = Updater::new(CONFIG, NoNetwork);
+        let copy = |kind| Installation {
+            executable: std::env::current_exe().unwrap(),
+            kind,
+        };
+        assert!(is_ours(&updater, &copy(Kind::Portable)));
+        for kind in [Kind::WindowsInstaller, Kind::AppImage, Kind::MacBundle] {
+            assert!(!is_ours(&updater, &copy(kind)), "{kind:?}");
+        }
     }
 
     /// A start with nothing downloaded starts as usual.
@@ -929,16 +935,17 @@ mod tests {
         assert!(!install_kept(true, Some(VERSION), Vec::new()));
     }
 
-    /// A release on the same major version installs on its own, where that
-    /// is on, until the person turns it off or goes back.
+    /// A release on the same major version installs on its own until the
+    /// person turns it off or goes back.
     #[test]
     fn a_newer_release_installs_on_its_own_unless_the_person_went_back() {
         let major: u64 = VERSION.split('.').next().unwrap().parse().unwrap();
         let next = format!("{major}.999.0");
-        assert_eq!(
-            offer(&next, true, Some(VERSION)) == Offer::Automatic,
-            INSTALLS_ON_ITS_OWN
-        );
+        assert_eq!(offer(&next, true, Some(VERSION)), Offer::Automatic);
+        assert_eq!(offer(&next, true, None), Offer::Automatic);
+        // A new major version always asks.
+        let major = format!("{}.0.0", major + 1);
+        assert_ne!(offer(&major, true, Some(VERSION)), Offer::Automatic);
         assert_ne!(offer(&next, false, Some(VERSION)), Offer::Automatic);
         // Went back from `next`: offered, never installed on its own, and
         // its download is not installed at the next start either.
@@ -957,19 +964,6 @@ mod tests {
             Some(VERSION),
             true
         ));
-    }
-
-    /// The local-files mod installs nothing by itself, not even with Update
-    /// automatically on in settings shared with an upstream Spotifast: a
-    /// newer release is only offered.
-    #[test]
-    fn the_local_files_mod_never_installs_a_release_by_itself() {
-        const { assert!(!INSTALLS_ON_ITS_OWN) };
-        let major: u64 = VERSION.split('.').next().unwrap().parse().unwrap();
-        for newer in [format!("{major}.999.0"), format!("{}.0.0", major + 1)] {
-            assert_ne!(offer(&newer, true, Some(VERSION)), Offer::Automatic);
-            assert_ne!(offer(&newer, true, None), Offer::Automatic);
-        }
     }
 
     fn managed(manager: Manager, command: &str) -> Option<Managed> {

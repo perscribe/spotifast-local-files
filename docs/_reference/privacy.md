@@ -62,10 +62,10 @@ Spotifast connects only to the services below.
   20-second lookup budget, respecting `Retry-After`; search can recover when
   the exact lookup is temporarily unavailable. A failed lookup can use older
   cached lyrics, but never caches an outage as a missing transcription.
-- **GitHub.** Once a day, Spotifast asks GitHub for the latest release. You
-  can turn automatic checks off in Settings. Downloading an update, and the
-  first opening of MilkDrop, also fetch files from GitHub. No Spotify data is
-  sent.
+- **GitHub.** Once a day, Spotifast asks GitHub for the latest release, and
+  downloads a newer one in the background. You can turn both off in Settings:
+  **Automatic update checks** and **Update automatically**. The first opening
+  of MilkDrop also fetches files from GitHub. No Spotify data is sent.
 - **Your local network.** Spotifast looks for Spotify Connect speakers over
   mDNS and talks to the ones you choose.
 

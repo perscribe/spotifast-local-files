@@ -33331,14 +33331,6 @@ mod tests {
             matches!(app.update_download, DownloadState::Idle),
             "downloaded on a metered network"
         );
-        if !crate::updates::INSTALLS_ON_ITS_OWN {
-            // The local-files mod holds nothing back to download by itself.
-            change_power(&app, |conditions| conditions.metered = false);
-            pass(&mut app);
-            assert!(matches!(app.update_download, DownloadState::Idle));
-            assert!(app.held_update.is_none());
-            return;
-        }
 
         // A metered connection that drops reads as neither metered nor
         // online: still nothing to download over.
@@ -33379,12 +33371,11 @@ mod tests {
             ("past it", next.clone(), true, Some(left.clone()), true),
         ];
         for (why, version, automatic, newest_run, downloads) in cases {
-            // The local-files mod never downloads a release by
-            // itself (crate::updates::INSTALLS_ON_ITS_OWN).
-            let downloads = downloads && crate::updates::INSTALLS_ON_ITS_OWN;
             let mut app = headless_app();
             app.settings.update_automatically = automatic;
             app.settings.local_files_newest_run = newest_run;
+            // Upstream's record in the shared settings says nothing here.
+            app.settings.newest_run = Some("999.0.0".into());
             app.update = Some(crate::updates::Release {
                 version,
                 url: "https://example.invalid/release".into(),
@@ -33456,14 +33447,6 @@ mod tests {
             output.textures_delta.clear();
         };
         pass(&mut app);
-        if !crate::updates::INSTALLS_ON_ITS_OWN {
-            // The local-files mod holds nothing back to download by itself.
-            assert!(app.held_update.is_none());
-            change_power(&app, |conditions| conditions.metered = false);
-            pass(&mut app);
-            assert!(matches!(app.update_download, DownloadState::Idle));
-            return;
-        }
         assert!(app.held_update.is_some());
 
         app.settings.update_automatically = false;

@@ -42,23 +42,26 @@ a new `update/<tag>` branch and runs the checks; see
 
 The mod has a version line of its own, starting at 1.0.0, and its updater
 follows only the mod's releases, from the repository `Cargo.toml` names.
-Upstream's releases are never offered, downloaded or installed, and an
-upstream download kept by an earlier build is ignored. **Automatic update
-checks** say when the mod has a new release, and the update window links to
-its release page: download the `.msi` there and run it, which updates the
-installed copy and keeps its settings. Nothing is downloaded or installed in
-the app, because the mod has no release signing key yet.
+Upstream's releases are never offered, downloaded or installed.
 
-Putting the mod's own Ed25519 public key (64 hexadecimal digits) in
-`assets/update-public-key.hex` turns installing in the app on, for releases
-whose `checksums.txt` is signed with it (`checksums.txt.sig`, the raw 64-byte
-signature). Anything else in the file stops the build. A release that does
-not verify is still announced, with its page. Only a copy in the folder the
-mod's Windows package recorded counts as installed by it, so one put in
-upstream's folder never replaces upstream's installation.
-Copies released before that still need one download by hand. Even
-then no release installs by itself (`INSTALLS_ON_ITS_OWN` in
-`src/updates.rs`), and Settings hides **Update automatically**.
+A copy from the mod's Windows package or portable ZIP updates itself. It asks
+GitHub once a day (**Automatic update checks**). A newer release on the same
+major version downloads in the background, not on a metered connection or
+without internet, and installs the next time Spotifast starts, before its
+window opens. **Restart to update** in the update window installs it at once.
+With **Update automatically** off, for a new major version, and after going
+back to an older version, the update window asks first. If the new version
+can't be installed or doesn't open its window, the old one is put back and
+started again.
+
+Only a release whose `checksums.txt` is signed with the mod's own Ed25519 key
+installs (`checksums.txt.sig`, the raw 64-byte signature). The public half is
+in `assets/update-public-key.hex`, 64 hexadecimal digits; anything else in the
+file stops the build. A release that does not verify is only announced, with a
+link to its page. So is any release to a copy of another kind, such as one
+built from source or one put in upstream's folder: only the folder the mod's
+Windows package recorded counts as installed by it. Copies from before 1.0.0
+need one download by hand.
 
 The Windows package installs beside an upstream Spotifast, in
 `%LOCALAPPDATA%\Programs\Spotifast-local-files`, and neither updates or
@@ -68,11 +71,18 @@ links only when no other program has them, and gives up only its own when
 uninstalled; **Settings → Apps → Default apps** in Windows can hand them to it.
 **Start with the computer** is one entry for both.
 
+**Automatic update checks** and **Update automatically** are in the settings
+the two share, so turning either off in one turns it off in both. Each still
+follows only its own releases.
+
 What only the mod knows has fields of its own in the shared files, which
 upstream ignores and drops when it saves: `local_files_newest_run` in
-`settings.json`, so that upstream never takes the mod's version for one of its
-own, and `artist_sorts` in `session.json`, because a sort by artist among the
-others would make upstream drop the whole session.
+`settings.json`, the newest version of the mod that ran here, so that neither
+takes the other's version for one the person went back from, and
+`artist_sorts` in `session.json`, because a sort by artist among the others
+would make upstream drop the whole session. Once upstream has saved
+`settings.json`, the mod no longer knows that you went back to an older
+version of it, and updates it again.
 
 Playback reuses complete, current playlist rows already in the interface.
 For a partially loaded playlist, the same-account Spotify access session can
