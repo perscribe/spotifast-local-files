@@ -1074,6 +1074,9 @@ pub struct App {
     resume_load: Option<(String, u32)>,
     /// Manually queued songs restored with the remembered track.
     pub resume_queue: Vec<String>,
+    /// How many songs at the end of `resume_queue` were queued since the app
+    /// opened. Starting another song drops the saved ones, not these.
+    queued_since_open: usize,
     /// Manually queued songs from this session, oldest first.
     pub manual_queue: Vec<String>,
     /// Queue additions shown before Spotify confirms them, with request time.
@@ -1767,6 +1770,7 @@ impl App {
             resume_position_ms: session.last_position_ms,
             resume_load: None,
             resume_queue: session.last_added_queue.clone(),
+            queued_since_open: 0,
             manual_queue: Vec::new(),
             pending_queue_adds: Vec::new(),
             pending_album_queues: HashMap::new(),
@@ -5019,26 +5023,33 @@ impl App {
                     && start.uri.is_none_or(|uri| uri == now.uri)
             });
         let repeating = same_uri && new_occurrence && now.repeat == RepeatMode::Track;
+        let mut restored = false;
         // Restore the saved queue only when the remembered track resumes.
         if !self.resume_queue.is_empty() && (!self.mixed_resume || now.local) {
             self.mixed_resume = false;
-            let queued = std::mem::take(&mut self.resume_queue);
+            let mut queued = std::mem::take(&mut self.resume_queue);
+            let since_open = std::mem::take(&mut self.queued_since_open).min(queued.len());
             self.session_dirty = true;
             // Our Soloist takes the queue back too, the mixed queue its
             // local files as well.
             let soloist = (!now.local && self.targets_own_soloist())
                 .then(|| self.soloist_device_id.clone())
                 .flatten();
-            if (now.local || soloist.is_some())
-                && self.resume_track.as_deref() == Some(now.uri.as_str())
-            {
+            if self.resume_track.as_deref() != Some(now.uri.as_str()) {
+                let dropped: Vec<String> = queued.drain(..queued.len() - since_open).collect();
+                self.hide_queued_rows(&dropped);
+            }
+            if (now.local || soloist.is_some()) && !queued.is_empty() {
+                // These wait behind the song that starts, even a copy of it.
+                restored = true;
+                self.hide_queued_rows(&queued);
                 for uri in queued {
                     let local_file = uri.starts_with(LOCAL_URI_PREFIX);
                     if local_file && soloist.is_some() && !self.mixed_playback {
                         // Spotify's queue refuses local files.
                         continue;
                     }
-                    self.manual_queue.push(uri.clone());
+                    self.show_queued_song(&uri, "");
                     // Spotify's queue refuses local files; the engine
                     // queues them itself.
                     if local_file && now.local {
@@ -5057,11 +5068,12 @@ impl App {
         // A context load can start the same song as the manual queue's head
         // without consuming that queued copy. Explicit skips have already
         // consumed their rows; only an unrequested advance consumes one here.
-        if !queue_already_updated && !repeating {
+        if !queue_already_updated && !repeating && !restored {
             self.consume_manual_queue_head(&now.uri);
         }
         if !queue_already_updated
             && !repeating
+            && !restored
             && let Loadable::Loaded(queue) = &mut self.queue
         {
             let accounted = queue
@@ -8407,7 +8419,7 @@ impl App {
     /// The songs the user queued here. Before resume, the saved manual
     /// queue, which splits the restored rows.
     pub(crate) fn queued_by_hand(&self) -> &[String] {
-        if self.manual_queue.is_empty() && self.resume_only() {
+        if self.manual_queue.is_empty() {
             &self.resume_queue
         } else {
             &self.manual_queue
@@ -14391,11 +14403,21 @@ impl App {
         if !self.can_queue(&uri) {
             return;
         }
+        // Nothing has played since the app opened: the song waits with the
+        // rows on show.
+        let saved = !self.resume_queue.is_empty() || (self.queue_remembered && self.resume_only());
         let pending_start = self.pending_queue_adds.len();
-        self.show_queued_song(&uri, &label);
+        if saved {
+            self.queue_behind_saved(&uri, &label);
+        } else {
+            self.show_queued_song(&uri, &label);
+        }
         if announce {
             // Translators: {name} is a song, episode, album, or playlist name.
             self.toast(gettext(self.locale, "{name} added to queue").replace("{name}", &label));
+        }
+        if saved {
+            return;
         }
         // Queue tracks, episodes and local files directly on the active
         // local engine. Other targets and item types use the Web API.
@@ -14405,6 +14427,29 @@ impl App {
             return;
         }
         self.write_queue_adds(vec![uri], pending_start);
+    }
+
+    /// Takes the rows of `songs` off the top of the list, when they lead it,
+    /// so each can take its place in line again.
+    fn hide_queued_rows(&mut self, songs: &[String]) {
+        if let Loadable::Loaded(queue) = &mut self.queue
+            && Self::end_of_queued_rows(&queue.queue, songs) == songs.len()
+        {
+            queue.queue.drain(..songs.len());
+        }
+    }
+
+    /// Queues a song behind those saved when the app closed. They reach the
+    /// player together, in this order, once something plays.
+    fn queue_behind_saved(&mut self, uri: &str, label: &str) {
+        let item = self.optimistic_queue_item(uri, label);
+        if let Loadable::Loaded(queue) = &mut self.queue {
+            let at = Self::end_of_queued_rows(&queue.queue, &self.resume_queue);
+            queue.queue.insert(at, item);
+        }
+        self.resume_queue.push(uri.to_string());
+        self.queued_since_open += 1;
+        self.session_dirty = true;
     }
 
     fn show_queued_song(&mut self, uri: &str, label: &str) {
@@ -14788,6 +14833,25 @@ impl App {
         )
     }
 
+    /// Songs saved when the app closed reach the player only once something
+    /// plays. Until then an answer cannot name them.
+    fn keep_saved_rows(&mut self) {
+        let Loadable::Loaded(queue) = &self.queue else {
+            return;
+        };
+        if Self::end_of_queued_rows(&queue.queue, &self.resume_queue) == self.resume_queue.len() {
+            return;
+        }
+        let saved: Vec<PlayableItem> = self
+            .resume_queue
+            .iter()
+            .map(|uri| self.optimistic_queue_item(uri, ""))
+            .collect();
+        if let Loadable::Loaded(queue) = &mut self.queue {
+            queue.queue.splice(0..0, saved);
+        }
+    }
+
     /// Lines the queued songs up with an accepted answer. An addition it does
     /// not know yet keeps its row. Any other song missing from the answer has
     /// started, or was taken out elsewhere, and no longer waits here.
@@ -14802,6 +14866,7 @@ impl App {
             manual.get(addition.manual_index).map(String::as_str) == Some(addition.item.uri())
         });
         if manual.is_empty() {
+            self.keep_saved_rows();
             return;
         }
         let rows: Vec<&str> = queue.queue.iter().map(PlayableItem::uri).collect();
@@ -24809,6 +24874,55 @@ mod tests {
         answer_queue(&mut app, a, &[c]);
         assert!(app.manual_queue.is_empty());
         assert_eq!(queue_uris(&app).1, [c]);
+    }
+
+    /// The app as it opens on a saved queue, before anything plays.
+    fn reopened_with(saved: &[&str], rows: &[&str]) -> App {
+        let mut app = headless_app();
+        app.resume_track = Some("spotify:track:d".into());
+        app.resume_queue = saved.iter().map(|uri| uri.to_string()).collect();
+        app.queue = loaded_queue("spotify:track:d", rows);
+        app.queue_remembered = true;
+        app
+    }
+
+    /// The saved rows vanished until Spotify confirmed them, and a saved copy
+    /// of the resumed song was taken for the song itself.
+    #[test]
+    fn resumed_queued_songs_keep_their_rows() {
+        let (d, x, c) = ("spotify:track:d", "spotify:track:x", "spotify:track:c");
+        let mut app = reopened_with(&[d, x], &[d, x, c]);
+        heard(&mut app, d);
+        assert_eq!(app.manual_queue, [d, x]);
+        assert_eq!(queue_uris(&app).1, [d, x, c]);
+        answer_queue(&mut app, d, &[c]);
+        assert_eq!(queue_uris(&app).1, [d, x, c], "not landed yet");
+        answer_queue(&mut app, d, &[d, x, c]);
+        assert_eq!(queue_uris(&app).1, [d, x, c]);
+        assert_eq!(app.queued_rows_len(), 2);
+    }
+
+    /// A song queued before the first Play went ahead of the saved ones.
+    #[test]
+    fn a_song_queued_before_resuming_waits_behind_the_saved_ones() {
+        let (d, x, y, c) = (
+            "spotify:track:d",
+            "spotify:track:x",
+            "spotify:track:y",
+            "spotify:track:c",
+        );
+        let mut app = reopened_with(&[x], &[x, c]);
+        app.queue_one(y.into(), "y".into(), false);
+        assert_eq!(queue_uris(&app).1, [x, y, c]);
+        assert_eq!(app.queued_rows_len(), 2);
+        heard(&mut app, d);
+        assert_eq!(app.manual_queue, [x, y]);
+
+        // Another song drops the saved ones, as it always did, not the new.
+        let mut app = reopened_with(&[x], &[x, c]);
+        app.queue_one(y.into(), "y".into(), false);
+        heard(&mut app, "spotify:track:other");
+        assert_eq!(app.manual_queue, [y]);
     }
 
     /// Next moves the queue head to the playing row immediately.

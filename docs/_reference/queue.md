@@ -170,6 +170,9 @@ not consume a queue row or restore an older queue saved on this computer.
    and the playlist carries on after that song, even when it was paused or
    playing from a sorted view when you closed the app.
 
+   A song you queue before the first **Play** waits behind the saved ones.
+   Starting something else instead drops the saved songs, not the new one.
+
    A restarted Soloist reports the last song paused but without its playlist
    or queue. Until something plays, the queue saved at close stays on show,
    and **Play** starts that playlist again at the song and its saved position.
