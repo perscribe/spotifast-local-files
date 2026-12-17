@@ -126,6 +126,14 @@ not consume a queue row or restore an older queue saved on this computer.
    later songs behind the album. Pending rows retain their known titles and
    durations. If Spotify permanently rejects an addition, only the rejected
    song and any unsent remainder of its album disappear; accepted songs stay.
+   The rest of the list keeps up with the player meanwhile. A song queued for
+   another device always goes to that device, also when this computer still
+   holds a queue saved earlier.
+
+   Songs queued in another Spotify app play in the order Spotify took them.
+   Spotify's answers do not mark them, so they are listed under *Next up*
+   until one is seen ahead of a song you queued here. Then both are under
+   *Playing next*.
 
 3. **When a song starts, its row leaves the queue.** It doesn't matter
    how it started: the song before it ended, you pressed Next, you
@@ -143,12 +151,16 @@ not consume a queue row or restore an older queue saved on this computer.
    below it stay, and the playlist keeps going afterwards. On this
    computer the rows above leave the queue without playing, so only the
    chosen song loads and no song in between is heard or named. Previous
-   then returns to the song that was playing, not to a skipped row. Another
+   then returns to the song that was playing, not to a skipped row, and every
+   queued song still plays before it, those from other apps included. Another
    device cannot have a song taken out of its queue, so it steps down to the
    row with one skip per row. In the local files mod, Soloist run by
    Spotifast jumps straight to the chosen row where its playback session
    allows (see the mod guide). A skip to or past a song that is still on its
-   way to Soloist waits for it, so the song is not missed and played late.
+   way to the device waits for it, so the song is not missed and played late.
+   It waits for two seconds at most. After that the player skips to the song
+   it has, and the late one returns to the top of the list. Pause never
+   waits. Choosing another device or song drops a skip that still waits.
 
 6. **Starting a playlist or album keeps your songs.** The rows underneath
    change to the new collection; your songs stay under **Playing next**

@@ -12635,7 +12635,7 @@ impl App {
     }
 
     /// Whether one of the first `rows` queued songs is still on its way to
-    /// our Soloist.
+    /// the device that plays.
     fn queue_add_on_its_way(&self, rows: usize) -> bool {
         matches!(self.target(), Target::Remote(_))
             && self.pending_queue_adds.iter().any(|addition| {
@@ -15622,9 +15622,6 @@ impl App {
         }
     }
 
-    /// Lines the queued songs up with an accepted answer. An addition it does
-    /// not know yet keeps its row. Any other song missing from the answer has
-    /// started, or was taken out elsewhere, and no longer waits here.
     /// Whether two links play one recording. Spotify swaps a song for the
     /// release it has in the listener's country.
     fn same_recording(&self, one: &str, other: &str) -> bool {
@@ -15751,6 +15748,9 @@ impl App {
         None
     }
 
+    /// Lines the queued songs up with an accepted answer. An addition it does
+    /// not know yet keeps its row. Any other song missing from the answer has
+    /// started, or was taken out elsewhere, and no longer waits here.
     fn reconcile_pending_queue(&mut self, before: Option<&[String]>) {
         self.expire_pending_queue_adds();
         if let Some((all, places)) = before.and_then(|before| self.queued_elsewhere_too(before)) {
