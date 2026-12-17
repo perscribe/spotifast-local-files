@@ -242,6 +242,9 @@ pub struct PlayRequest {
     /// queue hands it to Soloist with the context, for the "Playing from"
     /// line of Spotify's other apps. Never sent to the Web API.
     pub context_name: Option<String>,
+    /// Play this as a mixed queue even without a local file of its own:
+    /// files queued by hand wait for it. Never sent to Spotify.
+    pub mixed: bool,
 }
 
 impl PlayRequest {

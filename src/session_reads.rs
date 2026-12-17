@@ -772,12 +772,15 @@ async fn playlist_uris(session: &Session, id: &str) -> anyhow::Result<(Vec<u8>, 
 /// Check the lightweight URI list, without resolving every song's metadata.
 /// Large catalogue playlists should not wait for many 50-song detail pages
 /// just because a local-files folder is configured.
+///
+/// `whole` asks for the rows of a playlist without local files as well.
 pub async fn mixed_playlist_items(
     session: &Session,
     id: &str,
+    whole: bool,
 ) -> anyhow::Result<Option<Vec<Option<PlayableItem>>>> {
     let (_, uris) = playlist_uris(session, id).await?;
-    if !uris.iter().any(|uri| uri.starts_with("spotify:local:")) {
+    if !whole && !uris.iter().any(|uri| uri.starts_with("spotify:local:")) {
         return Ok(None);
     }
     let parsed = uris

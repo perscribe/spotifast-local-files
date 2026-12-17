@@ -1723,7 +1723,7 @@ impl<'a> Session<'a> {
             songs.iter().position(|song| *song == uri)
         });
         self.player.playing = true;
-        if self.mode == Mode::Mixed && songs.iter().any(|song| is_local(song)) {
+        if self.mode == Mode::Mixed && (request.mixed || songs.iter().any(|song| is_local(song))) {
             let rows = songs.iter().map(|song| Row { song, hand: false });
             let mut line = Line::new(rows.collect(), start.unwrap_or(0)).expect("a song to start");
             let queued: Vec<Row> = match self.player.mixed.take() {

@@ -13093,7 +13093,7 @@ impl App {
             .iter()
             .filter_map(|row| row.playable())
             .any(|item| item.uri().starts_with(LOCAL_URI_PREFIX));
-        request.local_playlist = Some(Arc::new(if has_files {
+        request.local_playlist = Some(Arc::new(if has_files || request.mixed {
             page.items
                 .items
                 .iter()
@@ -13739,7 +13739,10 @@ impl App {
     }
 
     /// Plays a song at its old place, watching that its context can start it.
-    fn play_resumed(&mut self, request: PlayRequest) {
+    fn play_resumed(&mut self, mut request: PlayRequest) {
+        // Only the mixed queue takes local files back, whatever it plays.
+        let mut queued = self.resume_queue.iter();
+        request.mixed = queued.any(|uri| uri.starts_with(LOCAL_URI_PREFIX));
         let expected = request
             .context_uri
             .as_ref()
@@ -32404,7 +32407,10 @@ mod tests {
         assert_eq!(play.context_uri, None);
         assert_eq!(play.offset_position, Some(0));
         assert_eq!(play.uris, ["spotify:track:song", "spotify:track:later"]);
-        app.on_mixed_playback(true);
+        // Neither song is a local file, but one waits behind them: the
+        // backend starts, and announces, a mixed queue all the same.
+        assert!(play.mixed);
+        app.on_mixed_playback(play.mixed);
         assert_eq!(queued_songs(&app), MIXED_QUEUED);
         app.backend.shutdown();
     }

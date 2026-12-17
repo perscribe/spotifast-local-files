@@ -5680,12 +5680,14 @@ async fn prepare_mixed(
             .context_uri
             .as_ref()
             .is_some_and(|uri| uri.starts_with("spotify:local:"));
-    if playlist.is_none() && !explicit_local {
+    let wanted = play.mixed && (playlist.is_some() || !play.uris.is_empty());
+    if playlist.is_none() && !explicit_local && !wanted {
         return Ok(None);
     }
     let mut rows;
     if playlist.is_some()
         && let Some(cached) = &play.local_playlist
+        && !(wanted && cached.is_empty())
     {
         rows = cached.as_ref().clone();
     } else if let Some(id) = playlist {
@@ -5713,7 +5715,7 @@ async fn prepare_mixed(
             let compact = async {
                 tokio::time::timeout(
                     Duration::from_secs(3),
-                    session_reads::mixed_playlist_items(session, id),
+                    session_reads::mixed_playlist_items(session, id, wanted),
                 )
                 .await
                 .map_err(|_| ApiError::Network("Compact playlist read timed out".into()))?
@@ -5752,10 +5754,11 @@ async fn prepare_mixed(
             })
             .collect();
     }
-    if !rows
-        .iter()
-        .flatten()
-        .any(|item| item.uri().starts_with("spotify:local:"))
+    if !wanted
+        && !rows
+            .iter()
+            .flatten()
+            .any(|item| item.uri().starts_with("spotify:local:"))
     {
         return Ok(None);
     }
@@ -10895,7 +10898,7 @@ mod session_tests {
             crate::eq::shared(),
         );
         let file = "spotify:local:A:B:C:180";
-        for case in 0..3 {
+        for case in 0..4 {
             let has_files = case > 0;
             let mut play = PlayRequest::context("spotify:playlist:uncached").starting_at_index(2);
             play.local_playlist = Some(Arc::new(if has_files {
@@ -10932,6 +10935,11 @@ mod session_tests {
                     Some(detailed.clone()),
                 ]));
             }
+            if case == 3 {
+                // Only a file queued by hand waits for this one.
+                play.mixed = true;
+                play.local_playlist = Some(Arc::new(vec![Some(detailed.clone()); 3]));
+            }
             let result = prepare_mixed(
                 MixedSources {
                     api: &api,
@@ -10961,6 +10969,9 @@ mod session_tests {
                             detailed
                         ]
                     );
+                    assert_eq!(selected.offset_position, Some(2));
+                } else if case == 3 {
+                    assert_eq!(items.len(), 3);
                     assert_eq!(selected.offset_position, Some(2));
                 } else {
                     assert_eq!(items.len(), 2);
