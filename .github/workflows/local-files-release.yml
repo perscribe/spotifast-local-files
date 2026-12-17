@@ -1,24 +1,50 @@
-# Builds the Windows downloads. A v* tag also leaves a draft GitHub release for
-# a person to check and publish (RELEASING.md). Run by hand it is a dry run:
-# the same checks and files, as a workflow artifact, and no release.
+# Builds, signs and publishes the Windows downloads (RELEASING.md). It runs
+#   - after CI passed on main, and goes on only when the version there is new;
+#   - for a v* tag pushed by hand;
+#   - for an upstream update, called by local-files-upstream.yml;
+#   - by hand as a dry run: the same checks and files, and no release.
+#
+# Installed copies take a published release by themselves, so any job that
+# fails stops everything after it and the last release stays. The repository
+# variable AUTO_PUBLISH=false leaves a draft for a person to publish.
 name: Release
 
 on:
   push:
     tags: ['v*']
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      update:
+        description: The upstream release of the update to publish
+        type: string
+        required: true
+      head:
+        description: The commit of that update
+        type: string
+        required: true
+    secrets:
+      UPDATE_SIGNING_KEY:
+        required: true
+      UPSTREAM_PUSH_KEY:
+        required: true
 
-permissions:
-  contents: read
+permissions: {}
 
+# Never two releases at once, whatever started them.
 concurrency:
-  group: release-${{ github.ref }}
+  group: ${{ github.workflow == 'Release' && github.event_name == 'workflow_dispatch' && 'release-dry-run' || 'release' }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   # Every release name comes from here: PACKAGE-vX.Y.Z-TARGET.msi and .zip.
-  # install.ps1, README.md and src/updates.rs must agree (RELEASING.md, "Names").
+  # install.ps1, README.md, src/updates.rs and contrib/perscribe/common.py must
+  # agree (RELEASING.md, "Names").
   DISPLAY_NAME: Spotifast Local Files
   PACKAGE: spotifast-local-files
   TARGET: x86_64-pc-windows-msvc
@@ -28,65 +54,78 @@ jobs:
   # Everything that can be wrong before a build, without spending a build.
   check:
     name: Version and notes
+    # A pull request from a fork may also come from a branch named main. Only a
+    # run for this repository's own main counts.
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event != 'pull_request' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
-      tag: ${{ steps.version.outputs.tag }}
-      version: ${{ steps.version.outputs.version }}
+      mode: ${{ steps.mode.outputs.mode }}
+      commit: ${{ steps.mode.outputs.commit }}
+      build: ${{ steps.decide.outputs.build }}
+      release: ${{ steps.decide.outputs.release }}
+      tag: ${{ steps.decide.outputs.tag }}
+      version: ${{ steps.decide.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - id: version
+      - uses: ./.github/actions/update-tree
+        if: inputs.head != ''
+        with:
+          tag: ${{ inputs.update }}
+          head: ${{ inputs.head }}
+      - id: mode
         env:
-          REF: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          MODE: ${{ inputs.head && 'update' || github.event_name == 'workflow_run' && 'main' || github.event_name == 'push' && 'tag' || 'dry-run' }}
         run: |
-          version=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Cargo.toml has no release version: '$version'"
-            exit 1
-          fi
-          tag="v$version"
-          if [ -n "$REF" ] && [ "$REF" != "$tag" ]; then
-            echo "::error::The tag is $REF, but Cargo.toml says $version."
-            exit 1
-          fi
-          if [ ! -s "packaging/release-notes/$tag.md" ]; then
-            echo "::error::Write packaging/release-notes/$tag.md first."
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: decide
+        name: May this be released?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ steps.mode.outputs.mode }}
+          COMMIT: ${{ steps.mode.outputs.commit }}
+          SWITCH: ${{ vars.AUTO_PUBLISH }}
+        run: |
+          python3 contrib/perscribe/release.py decide --repository "$GITHUB_REPOSITORY" \
+            --mode "$MODE" --commit "$COMMIT" "--ref=$GITHUB_REF_NAME" "--switch=$SWITCH"
 
+  # After CI on main, that run was these same checks on this same commit.
   test:
-    name: Tests
+    name: Checks
     needs: check
-    runs-on: windows-latest
-    timeout-minutes: 90
-    env:
-      CMAKE_GENERATOR: Ninja
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Pinned Rust toolchain
-        run: rustup toolchain install
-      - name: GLEW for libprojectM
-        run: vcpkg install glew:x64-windows-static
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-      # Reads what CI on main saved (same key). Nothing built here ships.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: windows-checks-msvc-${{ env.VCToolsVersion }}
-          save-if: false
-      - name: Tests
-        run: cargo test --locked --all-targets
+    if: needs.check.outputs.build == 'true' && needs.check.outputs.mode != 'main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/local-files-ci.yml
+    with:
+      update: ${{ inputs.update }}
+      head: ${{ inputs.head }}
 
   package:
     name: Build and package
-    needs: check
+    needs: [check, test]
+    if: >-
+      !cancelled() && needs.check.outputs.build == 'true' && (
+        needs.test.result == 'success' ||
+        needs.test.result == 'skipped' && needs.check.outputs.mode == 'main'
+      )
     runs-on: windows-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
     env:
       CMAKE_GENERATOR: Ninja
       TAG: ${{ needs.check.outputs.tag }}
@@ -94,7 +133,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
           persist-credentials: false
+      - uses: ./.github/actions/update-tree
+        if: inputs.head != ''
+        with:
+          tag: ${{ inputs.update }}
+          head: ${{ inputs.head }}
       - name: Pinned Rust toolchain
         run: |
           rustup toolchain install
@@ -157,6 +203,15 @@ jobs:
             }
           }
           if (Test-Path $installed) { throw 'Uninstalling left spotifast.exe behind' }
+      # The same files under names that never change, for the README's links to
+      # releases/latest/download. The app and install.ps1 use the others.
+      - name: Copies with fixed names
+        shell: bash
+        working-directory: release
+        run: |
+          for kind in msi zip; do
+            cp "$PACKAGE-$TAG-$TARGET.$kind" "$PACKAGE-windows-x64.$kind"
+          done
       # sha256sum on Windows marks binary files with "*"; publish plain names.
       - name: Checksums
         shell: bash
@@ -166,57 +221,91 @@ jobs:
           cat checksums.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ env.PACKAGE }}-${{ env.TAG }}
+          name: release-files
           path: release/
           if-no-files-found: error
           retention-days: 7
 
-  draft:
-    name: Draft GitHub release
-    needs: [check, test, package]
-    if: github.event_name == 'push'
+  # The only job that sees the signing key. It runs no code from the update:
+  # the script and the public key come from main.
+  sign:
+    name: Sign
+    needs: [check, package]
+    if: "!cancelled() && needs.package.result == 'success' && needs.check.outputs.release != 'none'"
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
-      contents: write
-    env:
-      TAG: ${{ needs.check.outputs.tag }}
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ env.PACKAGE }}-${{ env.TAG }}
+          name: release-files
           path: release
       - name: Verify the checksums
         working-directory: release
         run: sha256sum --check --strict checksums.txt
-      # The same signature upstream publishes: raw Ed25519 over the bytes of
-      # checksums.txt. Until the app carries a public key there is nothing to
-      # sign for; once it does, an unsigned release would never reach anyone.
+      # Raw Ed25519 over the bytes of checksums.txt, verified right away.
       - name: Sign checksums.txt
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           if [ -z "$UPDATE_SIGNING_KEY" ]; then
-            if [ -n "$(tr -d '[:space:]' < assets/update-public-key.hex)" ]; then
-              echo '::error::The app carries a public key, so this release must be signed. Set the UPDATE_SIGNING_KEY secret.'
-              exit 1
-            fi
-            echo '::notice::No UPDATE_SIGNING_KEY secret, so checksums.txt is not signed.'
-            exit 0
+            echo '::error::Set the UPDATE_SIGNING_KEY secret. An unsigned release would reach nobody.'
+            exit 1
           fi
           bash packaging/sign-checksums.sh release/checksums.txt assets/update-public-key.hex
-      - name: Create the draft
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signature
+          path: release/checksums.txt.sig
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that can change the repository. Again, scripts from main.
+  publish:
+    name: Publish
+    needs: [check, sign]
+    if: "!cancelled() && needs.sign.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # An update goes to main with the deploy key: GitHub lets no workflow
+      # token push upstream's history, which holds upstream's workflows.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          ssh-key: ${{ inputs.head != '' && secrets.UPSTREAM_PUSH_KEY || '' }}
+          persist-credentials: ${{ inputs.head != '' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.head != ''
+        with:
+          name: upstream-update
+          path: ${{ runner.temp }}/upstream-update
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          UPDATE: ${{ inputs.update }}
+          MODE: ${{ needs.check.outputs.mode }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          RELEASE: ${{ needs.check.outputs.release }}
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            echo "::error::$TAG already has a release or a draft. Delete the draft, then run this job again."
-            exit 1
+          # The commit must be in the bundle or the checkout under this very id.
+          if [ -n "$UPDATE" ]; then
+            git fetch --no-tags --quiet "$RUNNER_TEMP/upstream-update/update.bundle" "refs/heads/update/$UPDATE"
           fi
-          options=(--draft --verify-tag --title "$DISPLAY_NAME ${TAG#v}" --notes-file "packaging/release-notes/$TAG.md")
-          if [[ "$TAG" == *-* ]]; then options+=(--prerelease); fi
-          gh release create "$TAG" "${options[@]}" release/*
+          python3 contrib/perscribe/release.py publish --repository "$GITHUB_REPOSITORY" \
+            --mode "$MODE" --commit "$COMMIT" "--ref=$GITHUB_REF_NAME" --release "$RELEASE" \
+            --files "$RUNNER_TEMP/release" --name "$DISPLAY_NAME"
