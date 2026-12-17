@@ -131,6 +131,9 @@ not consume a queue row or restore an older queue saved on this computer.
    how it started: the song before it ended, you pressed Next, you
    clicked its queue row, or another device skipped to it. Only that
    occurrence leaves: another copy you queued remains until its own turn.
+   Spotify's answers do not say which rows you queued. If the playlist's
+   next song is also one you queued, a copy can be listed under the other
+   heading after a quick change. A mixed queue says which rows are yours.
 
 4. **Next removes the top row right away.** The app doesn't wait for
    Spotify to confirm it.
