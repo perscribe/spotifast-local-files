@@ -5230,19 +5230,27 @@ impl App {
                 .then(|| self.soloist_device_id.clone())
                 .flatten();
             let elsewhere = !now.local && soloist.is_none();
+            // Songs queued on another device since took their place.
+            let on_show = self.manual_queue.is_empty();
             if elsewhere {
                 // The saved songs are for this computer. Those queued since, before any
                 // device was known, go to the one that plays.
                 let dropped: Vec<String> = queued.drain(..queued.len() - since_open).collect();
-                self.hide_queued_rows(&dropped);
+                if on_show {
+                    self.hide_queued_rows(&dropped);
+                }
             } else if !resumed && self.resume_track.as_deref() != Some(now.uri.as_str()) {
                 let dropped: Vec<String> = queued.drain(..queued.len() - since_open).collect();
-                self.hide_queued_rows(&dropped);
+                if on_show {
+                    self.hide_queued_rows(&dropped);
+                }
             }
             if !queued.is_empty() {
                 // These wait behind the song that starts, even a copy of it.
                 restored = true;
-                self.hide_queued_rows(&queued);
+                if on_show {
+                    self.hide_queued_rows(&queued);
+                }
                 let start = self.pending_queue_adds.len();
                 let mut sent = Vec::new();
                 for uri in queued {
@@ -8510,7 +8518,16 @@ impl App {
                 || self.queue_start_pending.as_ref().is_some_and(|start| {
                     start.at.elapsed() < QUEUE_START_HOLD && start.target == self.target()
                 }));
-        self.resume_only() && !given
+        (self.resume_only() && !given) || self.saved_rows_elsewhere()
+    }
+
+    /// Whether the queued rows on show are those saved here, while a player
+    /// that does not have them is chosen.
+    fn saved_rows_elsewhere(&self) -> bool {
+        matches!(self.target(), Target::Remote(_))
+            && !self.targets_own_soloist()
+            && self.manual_queue.is_empty()
+            && !self.resume_queue.is_empty()
     }
 
     /// A chosen row of Next up plays at once, and the rows above it go
@@ -15233,6 +15250,12 @@ impl App {
     }
 
     fn show_queued_song(&mut self, uri: &str, label: &str) {
+        if self.manual_queue.is_empty() && !self.resume_queue.is_empty() {
+            // Queued on another device, so its list shows. Those saved here
+            // still wait for this one.
+            let saved = self.resume_queue.clone();
+            self.hide_queued_rows(&saved);
+        }
         let item = self.optimistic_queue_item(uri, label);
         self.pending_queue_adds.push(PendingQueueAdd {
             item: item.clone(),
@@ -26138,6 +26161,46 @@ mod tests {
         assert!(app.resume_queue.is_empty());
         assert_eq!(app.manual_queue, [x, y]);
         assert_eq!(rows_shown(&app), [x, y, c]);
+        app.backend.shutdown();
+    }
+
+    /// The saved songs went as the phone began to play, and took the row of the
+    /// same song queued there with them.
+    #[test]
+    fn a_song_queued_on_the_phone_keeps_its_row_when_the_saved_ones_go() {
+        let (x, c) = ("spotify:track:x", "spotify:track:c");
+        let mut app = reopened_with(&[x], &[x, c]);
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        app.selected_device = Some("phone".into());
+        app.queue_one(x.into(), "x".into(), false);
+        let mut remote = soloist_snapshot(Some("spotify:track:p"), false);
+        remote.state.device.as_mut().unwrap().id = Some("phone".into());
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.on_now_playing_changed();
+        assert!(app.resume_queue.is_empty());
+        assert_eq!(app.manual_queue, [x]);
+        assert_eq!(rows_shown(&app), [x, c]);
+        app.backend.shutdown();
+    }
+
+    /// The saved songs were on show as if the phone had them.
+    #[test]
+    fn queueing_on_the_phone_leaves_the_saved_songs_waiting() {
+        let (x, y, p, c) = (
+            "spotify:track:x",
+            "spotify:track:y",
+            "spotify:track:p",
+            "spotify:track:c",
+        );
+        let mut app = reopened_with(&[x, y], &[x, y, c]);
+        app.selected_device = Some("phone".into());
+        app.queue_one(p.into(), "p".into(), false);
+        assert_eq!(rows_shown(&app), [p, c]);
+        assert_eq!(app.manual_queue, [p]);
+        assert_eq!(app.resume_queue, [x, y]);
         app.backend.shutdown();
     }
 
