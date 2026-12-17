@@ -237,6 +237,14 @@ struct TrackIntent {
     confirmation: TrackConfirmation,
 }
 
+/// Whether this command makes another song play.
+fn changes_song(action: RemoteAction) -> bool {
+    matches!(
+        action,
+        RemoteAction::Play | RemoteAction::Next | RemoteAction::Previous
+    )
+}
+
 /// A start or skip whose queue rows already left the list.
 struct QueueStart {
     target: Target,
@@ -1090,6 +1098,9 @@ pub struct App {
     /// playlist dialog creates.
     new_playlist_context: Option<(String, String)>,
     pending_queue_batches: HashMap<u64, Target>,
+    /// When each Play, Next, Previous and jump still without an answer was
+    /// sent. A report read meanwhile may name the song before it.
+    starts_unanswered: Vec<Instant>,
     /// Skips to or past a queued song Spotify has yet to accept. Sent first,
     /// they would miss it, and it would join the queue after its turn.
     skips_after_adds: Vec<ApiRequest>,
@@ -1785,6 +1796,7 @@ impl App {
             new_playlist_context: None,
             pending_queue_batches: HashMap::new(),
             skips_after_adds: Vec::new(),
+            starts_unanswered: Vec::new(),
             album_queue_serial: 0,
             play_search_serial: 0,
             last_album_queue: None,
@@ -2588,8 +2600,9 @@ impl App {
     /// A poll issued before the command cannot settle its intent. Spotify's
     /// first later answer may still describe the old track, so a mismatch is
     /// held and checked once more. Agreement, or two later mismatches, settles
-    /// on the reported state.
+    /// on the reported state. Mismatches count once the command is answered.
     fn reconcile_remote_track_intent(&mut self, poll: u64, reported: Option<&str>) {
+        let unanswered = self.start_unanswered();
         let mut settled = false;
         let mut recheck = false;
         if let Some(intent) = &mut self.intent_track
@@ -2603,7 +2616,7 @@ impl App {
                 settled = true;
             } else {
                 *after_poll = poll;
-                *mismatches += 1;
+                *mismatches += u8::from(!unanswered);
                 recheck = true;
             }
         }
@@ -5013,6 +5026,17 @@ impl App {
         let new_occurrence =
             now.local && self.last_now_playing_sequence != self.local.track_sequence;
         if same_uri && !new_occurrence {
+            return;
+        }
+        if !now.local
+            && self.intent_track.as_ref().is_some_and(|intent| {
+                matches!(intent.confirmation, TrackConfirmation::Remote { .. })
+                    && intent.uri != now.uri
+                    && self.intent_held(intent)
+            })
+        {
+            // From before the newest choice. Taken for a start of its own, it
+            // would take a queued copy of that song out of line.
             return;
         }
         // A new track is a new resume point.
@@ -8411,6 +8435,7 @@ impl App {
                 self.backend.player(PlayerCommand::Next);
             }
             Target::Remote(device_id) if self.targets_own_soloist() => {
+                self.starts_unanswered.push(Instant::now());
                 let request = ApiRequest::QueueJump {
                     index: skips - 1,
                     uri,
@@ -9789,7 +9814,8 @@ impl App {
                         {
                             self.optimistic_playing = None;
                         }
-                        if uri != previous_uri {
+                        // One put off for a newer choice is still to be taken in.
+                        if uri != previous_uri || uri != self.last_now_playing_uri {
                             self.on_now_playing_changed();
                         }
                     }
@@ -11452,6 +11478,9 @@ impl App {
                 ),
             },
             ApiResponse::Remote { action, result } => {
+                if changes_song(action) {
+                    self.note_start_answered();
+                }
                 if let RemoteAction::Volume { request } = action {
                     let Some(pending) = &mut self.pending_remote_volume else {
                         return;
@@ -11500,29 +11529,30 @@ impl App {
                         }
                     }
                     Err(error) => {
-                        if matches!(
-                            action,
-                            RemoteAction::Play | RemoteAction::Next | RemoteAction::Previous
-                        ) {
+                        // A newer choice still on its way keeps its song.
+                        let replaced = changes_song(action) && self.start_unanswered();
+                        if changes_song(action) && !replaced {
                             // No start follows: the next song that does is
                             // one the queue moved to by itself.
                             self.queue_start_pending = None;
                         }
-                        if action == RemoteAction::Play {
+                        if action == RemoteAction::Play && !replaced {
                             self.requeue_due = false;
                         }
-                        self.optimistic_playing = None;
+                        if !replaced {
+                            self.optimistic_playing = None;
+                        }
                         self.pending_remote_position = None;
                         if matches!(action, RemoteAction::Volume { .. }) {
                             self.pending_remote_volume = None;
                             self.settled_remote_volume = None;
                         }
-                        if matches!(
-                            action,
-                            RemoteAction::Play | RemoteAction::Next | RemoteAction::Previous
-                        ) && self.intent_track.as_ref().is_some_and(|intent| {
-                            matches!(intent.confirmation, TrackConfirmation::Remote { .. })
-                        }) {
+                        if changes_song(action)
+                            && !replaced
+                            && self.intent_track.as_ref().is_some_and(|intent| {
+                                matches!(intent.confirmation, TrackConfirmation::Remote { .. })
+                            })
+                        {
                             self.intent_track = None;
                         }
                         let hint = remote_error_hint(
@@ -12154,6 +12184,9 @@ impl App {
             ));
             return;
         }
+        if changes_song(action) {
+            self.starts_unanswered.push(Instant::now());
+        }
         let request = ApiRequest::Remote {
             action,
             device_id,
@@ -12167,6 +12200,32 @@ impl App {
             self.backend.api(request);
         } else {
             self.skips_after_adds.push(request);
+        }
+    }
+
+    /// Whether a choice of song still waits for its answer. One never
+    /// answered stops counting when the player bar stops holding its song.
+    fn start_unanswered(&self) -> bool {
+        let mut sent = self.starts_unanswered.iter();
+        sent.any(|at| at.elapsed() < PLAYBACK_HOLD)
+    }
+
+    fn note_start_answered(&mut self) {
+        if !self.starts_unanswered.is_empty() {
+            self.starts_unanswered.remove(0);
+        }
+        self.starts_unanswered
+            .retain(|at| at.elapsed() < PLAYBACK_HOLD);
+        // Only reports asked for from here on can know the newest choice.
+        if self.starts_unanswered.is_empty()
+            && let Some(intent) = &mut self.intent_track
+            && let TrackConfirmation::Remote {
+                after_poll,
+                mismatches,
+            } = &mut intent.confirmation
+        {
+            *after_poll = self.remote_poll_seq;
+            *mismatches = 0;
         }
     }
 
@@ -12188,6 +12247,7 @@ impl App {
             self.backend.api(request);
         }
         // The song shown meanwhile is only asked for now.
+        self.starts_unanswered.fill(Instant::now());
         if let Some(intent) = self.intent_track.take() {
             self.expect_track(intent.uri, intent.position_ms);
             if let Some(again) = &mut self.intent_track {
@@ -12826,6 +12886,7 @@ impl App {
                             || remote.state.device.as_ref().and_then(|d| d.id.as_deref())
                                 != device_id.as_deref()
                     });
+                self.starts_unanswered.push(Instant::now());
                 if shuffle || soloist_shuffled {
                     self.backend.api(ApiRequest::ShufflePlay {
                         device_id,
@@ -25170,6 +25231,37 @@ mod tests {
         answer_queue(&mut app, a, &[x, y, c]);
         assert_eq!(app.manual_queue, [x, y]);
         assert_eq!(app.queued_rows_len(), 2);
+        app.backend.shutdown();
+    }
+
+    /// A slow Soloist let two reports of the old song undo Next: its row came
+    /// back until the skip arrived.
+    #[test]
+    fn reports_read_before_the_skip_is_answered_do_not_undo_it() {
+        let (ctx, mut app) = mixed_session_reopened("slow-skip");
+        app.queue_remembered = false;
+        app.resume_queue.clear();
+        app.mixed_resume = false;
+        let (a, b) = ("spotify:track:a", "spotify:track:b");
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[b]);
+        app.apply(Action::Next, &ctx);
+        for _ in 0..3 {
+            app.remote_poll_seq += 1;
+            app.reconcile_remote_track_intent(app.remote_poll_seq, Some(a));
+        }
+        assert_eq!(app.current_track_uri().as_deref(), Some(b));
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Next,
+            result: Ok(()),
+        });
+        for _ in 0..2 {
+            app.remote_poll_seq += 1;
+            app.reconcile_remote_track_intent(app.remote_poll_seq, Some(a));
+        }
+        assert_eq!(app.current_track_uri().as_deref(), Some(a), "it stayed");
         app.backend.shutdown();
     }
 
