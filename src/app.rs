@@ -5165,13 +5165,13 @@ impl App {
         }
         if !now.local
             && !now.playing
-            && self.targets_own_soloist()
-            && !self.resumed
             && !self.resume_queue.is_empty()
-            && self.resume_track.as_ref() != Some(&now.uri)
+            && (!self.targets_own_soloist()
+                || (!self.resumed && self.resume_track.as_ref() != Some(&now.uri)))
         {
             // Soloist opens paused on its last song, which need not be the
-            // one saved here. The saved queue stays until something plays.
+            // one saved here, and a phone may have paused days ago. The saved
+            // queue stays until something plays.
             return;
         }
         // A new track is a new resume point.
@@ -26002,6 +26002,30 @@ mod tests {
         ));
         assert!(app.skips_after_adds.is_empty());
         app.backend.shutdown();
+    }
+
+    /// Opening the app while a phone was paused on some song, perhaps since
+    /// days, dropped the saved queue and saved the loss.
+    #[test]
+    fn a_paused_phone_leaves_the_saved_queue_alone() {
+        let (x, y) = ("spotify:track:x", "spotify:track:y");
+        let mut app = reopened_with(&[x, y], &[x, y]);
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        let song = app.resume_track.clone().unwrap();
+        // The saved song itself is paused there no less often.
+        for paused in ["spotify:track:p", &song] {
+            let mut remote = soloist_snapshot(Some(paused), false);
+            remote.state.device.as_mut().unwrap().id = Some("phone".into());
+            app.remote = Some(remote);
+            app.on_now_playing_changed();
+            assert_eq!(app.resume_queue, [x, y]);
+            assert_eq!(rows_shown(&app)[..2], [x, y]);
+        }
+        app.remote.as_mut().unwrap().state.is_playing = true;
+        app.on_now_playing_changed();
+        assert!(app.resume_queue.is_empty(), "something else plays now");
     }
 
     /// Every answer during a held back addition asked for the playback state
