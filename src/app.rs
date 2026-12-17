@@ -948,6 +948,10 @@ pub struct App {
         std::sync::Arc<HashMap<String, std::path::PathBuf>>,
     )>,
     mixed_playback: bool,
+    /// The remembered song was playing in a mixed queue when Soloist was
+    /// restarted: the mixed player takes it and `resume_queue` back, not the
+    /// new Soloist, which never held them.
+    mixed_resume: bool,
     /// The playlist the last mixed queue played. Spotify never holds it, so
     /// playback that leaves for another device comes back with one song.
     mixed_context: Option<String>,
@@ -1691,6 +1695,7 @@ impl App {
             liked_filter: String::new(),
             filter_focus_requested: false,
             mixed_playback: false,
+            mixed_resume: false,
             mixed_context: None,
             shuffle_wanted: session.shuffle_on,
             repeat_wanted: RepeatMode::from_api(&session.repeat),
@@ -2834,7 +2839,15 @@ impl App {
     }
 
     fn cached_track_preview(&self, uri: &str, position_ms: u32) -> Option<NowPlaying> {
-        let track = self.track_cache.get(util::uri_id(uri)?)?;
+        // A local file's URI ends in its length, which names no song.
+        let file = uri
+            .starts_with(LOCAL_URI_PREFIX)
+            .then(|| self.known_queue_item(uri));
+        let track = match &file {
+            Some(Some(PlayableItem::Track(track))) => track,
+            Some(_) => return None,
+            None => self.track_cache.get(util::uri_id(uri)?)?,
+        };
         Some(NowPlaying {
             local: true,
             device_name: None,
@@ -3308,7 +3321,7 @@ impl App {
                     }
                 }
                 Event::Local(state) => self.handle_local(*state),
-                Event::MixedPlayback(active) => self.mixed_playback = active,
+                Event::MixedPlayback(active) => self.on_mixed_playback(active),
                 Event::RemoteChanged => {
                     self.remote_pushed_at.get_or_insert_with(Instant::now);
                 }
@@ -3704,12 +3717,78 @@ impl App {
             // New preferences are no request to play here: Soloist takes
             // playback back only if it had it, never from another device.
             let selected = self.targets_own_soloist();
+            // Only this computer holds a mixed queue, so no transfer can
+            // bring it back: it is remembered here and played again.
+            let mixed = (selected && self.mixed_playback)
+                .then(|| self.remember_mixed_playback())
+                .flatten();
             self.on_soloist(crate::soloist::Update::Status(
                 crate::soloist::Status::Starting,
             ));
             self.apply(Action::RetrySoloist, ctx);
             self.soloist_select = selected;
+            if mixed == Some(true) {
+                // Held until the new Soloist is bound.
+                self.resume_last();
+            }
         }
+    }
+
+    /// Keeps the mixed queue's song, place and rows, as closing the app
+    /// does, before its player goes. Answers whether it was playing, or
+    /// `None` when no song is known.
+    fn remember_mixed_playback(&mut self) -> Option<bool> {
+        let now = self.now_playing()?;
+        self.mixed_playback = false;
+        self.mixed_resume = true;
+        self.resume_context = self
+            .mixed_context
+            .clone()
+            .or_else(|| self.playing_context_uri());
+        self.resume_track = Some(now.uri);
+        self.resume_position_ms = now.position_ms;
+        self.resume_queue = std::mem::take(&mut self.manual_queue);
+        self.pending_queue_adds.clear();
+        self.queue_remembered = self.queue.get().is_some();
+        self.session_dirty = true;
+        Some(now.playing)
+    }
+
+    /// Takes back the play a restarted Soloist was to carry on with, for a
+    /// newer choice. The song stays remembered, paused at its place. Answers
+    /// whether one was waiting.
+    fn drop_held_mixed_play(&mut self) -> bool {
+        if !self.mixed_resume || self.queued_play.take().is_none() {
+            return false;
+        }
+        self.clear_play_pending();
+        self.intent_track = None;
+        self.assumed_context = None;
+        self.optimistic_playing = None;
+        self.queue_start_pending = None;
+        self.soloist_resume = false;
+        self.queue_remembered = self.queue.get().is_some();
+        true
+    }
+
+    /// The mixed player started, changed or stopped. Once it has taken back
+    /// the song a Soloist restart interrupted, the songs queued by hand
+    /// follow, local files too.
+    fn on_mixed_playback(&mut self, active: bool) {
+        self.mixed_playback = active;
+        if !active || !std::mem::take(&mut self.mixed_resume) {
+            return;
+        }
+        for uri in std::mem::take(&mut self.resume_queue) {
+            self.manual_queue.push(uri.clone());
+            self.backend.api(ApiRequest::AddToQueue {
+                item: self.known_queue_item(&uri).map(Box::new),
+                uri,
+                device_id: self.soloist_device_id.clone(),
+                label: String::new(),
+            });
+        }
+        self.session_dirty = true;
     }
 
     fn retry_soloist_when_due(&mut self, ctx: &egui::Context) {
@@ -3768,6 +3847,11 @@ impl App {
                     && remote.state.device.as_ref().and_then(|d| d.id.as_deref())
                         != Some(id.as_str())
             });
+            if elsewhere && self.drop_held_mixed_play() {
+                // Nobody asked for the interrupted mixed queue: it does not
+                // take playback from a device that started meanwhile.
+                self.soloist_select = false;
+            }
             let resume = std::mem::take(&mut self.soloist_resume) && !elsewhere;
             if self.queued_play.is_some() {
                 // A song chosen while the player was away outranks what it
@@ -4767,7 +4851,7 @@ impl App {
             self.queue_start_pending.take().as_ref() == Some(&self.target());
         let repeating = same_uri && new_occurrence && now.repeat == RepeatMode::Track;
         // Restore the saved queue only when the remembered track resumes.
-        if !self.resume_queue.is_empty() {
+        if !self.resume_queue.is_empty() && !self.mixed_resume {
             let queued = std::mem::take(&mut self.resume_queue);
             self.session_dirty = true;
             // Our Soloist takes the queue back too, the mixed queue its
@@ -11884,6 +11968,7 @@ impl App {
         // A play from a row names its row again after this.
         self.played_row = None;
         self.resume_load = None;
+        self.mixed_resume = false;
         self.start_play(request, shuffle_first);
     }
 
@@ -12574,6 +12659,31 @@ impl App {
         let Some(track) = self.resume_track.clone() else {
             return false;
         };
+        let mixed = self.mixed_resume;
+        if mixed
+            && self
+                .resume_context
+                .as_deref()
+                .is_none_or(|context| self.mixed_context_lacks(context, &track))
+            && let Some(queue) = self.queue.get()
+        {
+            // A song queued by hand, or a list without a context, cannot be
+            // found again in a playlist: the rows on show are its queue.
+            let rows: Vec<String> = queue
+                .queue
+                .iter()
+                .take(MAX_PLAYED_URIS - 1)
+                .map(|item| item.uri().to_string())
+                .collect();
+            let uris = std::iter::once(track).chain(rows.iter().cloned()).collect();
+            let mut request = PlayRequest::tracks(uris).starting_at_index(0);
+            request.position_ms = self.resume_position_ms;
+            request.upcoming = Some(Arc::new(rows));
+            self.resume_queue.clear();
+            self.play_resumed(request);
+            self.mixed_resume = true;
+            return true;
+        }
         let mut request = match self.resume_context.clone() {
             Some(context) => PlayRequest::context(context).starting_at_uri(track),
             None => PlayRequest::tracks(vec![track]),
@@ -12594,6 +12704,7 @@ impl App {
             ));
         }
         self.play_resumed(request);
+        self.mixed_resume = mixed;
         true
     }
 
@@ -12609,6 +12720,10 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
+        if self.drop_held_mixed_play() {
+            // Pause, pressed while Soloist restarts under a mixed queue.
+            return;
+        }
         let playing = self.now_playing().map(|now| now.playing);
         match self.target() {
             Target::Local => {
@@ -13035,6 +13150,11 @@ impl App {
     }
 
     fn transfer(&mut self, device_id: String) {
+        let play = self.now_playing().is_some_and(|now| now.playing);
+        if self.drop_held_mixed_play() {
+            // This device was chosen after Soloist began to restart.
+            self.soloist_select = false;
+        }
         if self
             .pending_remote_volume
             .as_ref()
@@ -13070,7 +13190,6 @@ impl App {
             self.poll_remote_soon();
             return;
         }
-        let play = self.now_playing().is_some_and(|now| now.playing);
         self.transfer_remote(device_id, play);
     }
 
@@ -13699,6 +13818,24 @@ impl App {
             self.backend
                 .api(mode(RemoteAction::Repeat, false, self.repeat_wanted));
         }
+    }
+
+    /// Whether the playlist `context` is loaded whole and lacks this song.
+    fn mixed_context_lacks(&self, context: &str, uri: &str) -> bool {
+        context
+            .strip_prefix("spotify:playlist:")
+            .and_then(|id| self.playlist_pages.get(id))
+            .is_some_and(|page| {
+                page.items
+                    .total
+                    .is_some_and(|total| total > 0 && page.items.items.len() >= total as usize)
+                    && !page
+                        .items
+                        .items
+                        .iter()
+                        .filter_map(|row| row.playable())
+                        .any(|row| row.uri() == uri)
+            })
     }
 
     /// Playback on our Soloist that came back from another device holds only
@@ -14982,7 +15119,11 @@ impl App {
                     | Action::PlayUris { .. }
                     | Action::PlayFromRow { .. }
                     | Action::ShufflePlay(_)
-            );
+            )
+            // Pause stops a mixed queue from carrying on by itself.
+            || matches!(&action, Action::TogglePlay)
+                && self.mixed_resume
+                && self.queued_play.is_some();
         if self.soloist_waiting()
             && !held
             && matches!(
@@ -28831,6 +28972,231 @@ mod tests {
             }
             app.backend.shutdown();
         }
+    }
+
+    /// A listener on a mixed playlist, with `song` on and a queue of one
+    /// local file and one Spotify song by hand, whose Soloist restarts for a
+    /// new preference.
+    fn mixed_soloist_restarting(name: &str, song: &str, playing: bool) -> (egui::Context, App) {
+        let (ctx, mut app) = listening_on_soloist(name);
+        app.selected_device = Some("own".into());
+        app.network_reachable = true;
+        app.on_mixed_playback(true);
+        let mut snapshot = soloist_snapshot(Some(song), false);
+        snapshot.state.is_playing = playing;
+        snapshot.state.progress_ms = Some(39_000);
+        if let Some(PlayableItem::Track(track)) = &mut snapshot.state.item {
+            track.duration_ms = 215_000;
+        }
+        app.remote = Some(snapshot);
+        app.mixed_context = Some("spotify:playlist:mixed".into());
+        app.manual_queue = MIXED_QUEUED.map(String::from).to_vec();
+        app.queue = Loadable::Loaded(Queue {
+            currently_playing: None,
+            queue: MIXED_QUEUED
+                .into_iter()
+                .chain(["spotify:track:later"])
+                .map(crate::mixed_playback::item_from_uri)
+                .collect(),
+        });
+        app.backend.take_transfer_requests();
+        app.backend.take_remote_play_requests();
+        app.backend.take_queue_requests();
+        app.settings.soloist_quality = Some(5);
+        app.soloist_prefs_changed = Some(Instant::now() - SOLOIST_PREFS_SETTLE);
+        app.apply_soloist_prefs_when_due(&ctx);
+        // The stopped player says so.
+        app.on_mixed_playback(false);
+        assert!(app.backend.take_remote_play_requests().is_empty());
+        (ctx, app)
+    }
+
+    const MIXED_QUEUED: [&str; 2] = [
+        "spotify:local:Band:Album:Queued:180",
+        "spotify:track:queued",
+    ];
+
+    fn soloist_is_back(app: &mut App) {
+        app.on_soloist(crate::soloist::Update::Status(
+            crate::soloist::Status::Ready {
+                name: "owned".into(),
+                version: "test".into(),
+                expires: u64::MAX,
+            },
+        ));
+        app.devices = vec![Device {
+            id: Some("own".into()),
+            name: "owned".into(),
+            ..Default::default()
+        }];
+        app.bind_soloist_device();
+    }
+
+    fn only_play(app: &App) -> PlayRequest {
+        let sent = app.backend.take_remote_play_requests();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        sent_play(&sent[0]).clone()
+    }
+
+    fn queued_songs(app: &App) -> Vec<String> {
+        app.backend
+            .take_queue_requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                ApiRequest::AddToQueue { uri, .. } => Some(uri),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A new Soloist preference restarts it under a mixed queue, which only
+    /// this computer holds: its song, local file or not, carries on from its
+    /// playlist and place, and the songs queued by hand follow.
+    #[test]
+    fn a_soloist_preference_restart_keeps_mixed_playback() {
+        for song in ["spotify:local:Band:Album:Song:215", "spotify:track:song"] {
+            let (_ctx, mut app) = mixed_soloist_restarting("soloist-prefs-mixed", song, true);
+            assert!(app.queued_play.is_some(), "{song}: held for the player");
+            soloist_is_back(&mut app);
+            let play = only_play(&app);
+            assert_eq!(play.context_uri.as_deref(), Some("spotify:playlist:mixed"));
+            assert_eq!(play.offset_uri.as_deref(), Some(song));
+            assert!(play.position_ms >= 39_000, "{song}: {}", play.position_ms);
+            assert!(
+                app.backend.take_transfer_requests().is_empty(),
+                "{song}: the new Soloist holds nothing to transfer"
+            );
+
+            // The new Soloist's own old song must not cost the queue.
+            app.remote = Some(soloist_snapshot(Some("spotify:track:stale"), false));
+            app.on_now_playing_changed();
+            assert!(queued_songs(&app).is_empty());
+            app.on_mixed_playback(true);
+            assert_eq!(queued_songs(&app), MIXED_QUEUED);
+            assert_eq!(app.manual_queue, MIXED_QUEUED);
+            app.on_mixed_playback(true);
+            assert!(queued_songs(&app).is_empty(), "only once");
+            app.backend.shutdown();
+        }
+    }
+
+    /// Paused, the restart starts nothing by itself; Play then carries on
+    /// from the same song, place and queue.
+    #[test]
+    fn a_soloist_preference_restart_keeps_a_paused_mixed_queue_paused() {
+        let song = "spotify:local:Band:Album:Song:215";
+        let (ctx, mut app) = mixed_soloist_restarting("soloist-prefs-paused", song, false);
+        assert!(app.queued_play.is_none());
+        soloist_is_back(&mut app);
+        app.remote = Some(soloist_snapshot(Some("spotify:track:stale"), false));
+        assert!(app.backend.take_remote_play_requests().is_empty());
+        assert!(
+            app.backend
+                .take_transfer_requests()
+                .iter()
+                .all(|request| matches!(request, ApiRequest::Transfer { play: false, .. }))
+        );
+        assert_eq!(app.queue.get().map(|queue| queue.queue.len()), Some(3));
+        assert_eq!(app.queued_rows_len(), 2);
+
+        app.apply(Action::TogglePlay, &ctx);
+        let play = only_play(&app);
+        assert_eq!(play.context_uri.as_deref(), Some("spotify:playlist:mixed"));
+        assert_eq!(play.offset_uri.as_deref(), Some(song));
+        assert_eq!(play.position_ms, 39_000);
+        app.on_mixed_playback(true);
+        assert_eq!(queued_songs(&app), MIXED_QUEUED);
+        app.backend.shutdown();
+    }
+
+    /// Whatever is chosen while Soloist restarts wins over the mixed queue
+    /// it interrupted.
+    #[test]
+    fn a_choice_during_a_soloist_preference_restart_wins() {
+        let song = "spotify:track:song";
+        let restarting = || mixed_soloist_restarting("soloist-prefs-choice", song, true);
+
+        // Another song.
+        let (ctx, mut app) = restarting();
+        app.apply(
+            Action::PlayUris {
+                uris: vec!["spotify:track:other".into()],
+                index: 0,
+            },
+            &ctx,
+        );
+        soloist_is_back(&mut app);
+        assert_eq!(only_play(&app).uris, ["spotify:track:other"]);
+        app.on_mixed_playback(true);
+        assert!(queued_songs(&app).is_empty());
+        app.backend.shutdown();
+
+        // Pause.
+        let (ctx, mut app) = restarting();
+        app.apply(Action::TogglePlay, &ctx);
+        soloist_is_back(&mut app);
+        let sent = app.backend.take_remote_play_requests();
+        assert!(sent.is_empty(), "{sent:?}");
+        app.apply(Action::TogglePlay, &ctx);
+        assert_eq!(only_play(&app).offset_uri.as_deref(), Some(song));
+        app.backend.shutdown();
+
+        // Another device, chosen here or started there.
+        for chosen in [true, false] {
+            let (ctx, mut app) = restarting();
+            if chosen {
+                app.apply(Action::Transfer("phone".into()), &ctx);
+            }
+            let mut phone = soloist_snapshot(Some("spotify:track:phone"), false);
+            phone.state.device.as_mut().unwrap().id = Some("phone".into());
+            phone.state.is_playing = true;
+            app.remote = Some(phone);
+            soloist_is_back(&mut app);
+            assert!(
+                app.backend.take_remote_play_requests().is_empty(),
+                "chosen={chosen}"
+            );
+            let transfers = app.backend.take_transfer_requests();
+            assert!(
+                !transfers.iter().any(|request| matches!(
+                    request,
+                    ApiRequest::Transfer { device_id, .. } if device_id == "own"
+                )),
+                "chosen={chosen}: {transfers:?}"
+            );
+            app.backend.shutdown();
+        }
+    }
+
+    /// A song queued by hand is not in its playlist, which could not start
+    /// at it: it carries on with the rows on show.
+    #[test]
+    fn a_soloist_restart_under_a_hand_queued_song_keeps_the_rows() {
+        let (_ctx, mut app) =
+            mixed_soloist_restarting("soloist-prefs-by-hand", "spotify:track:song", false);
+        let page = app.playlist_pages.entry("mixed".into()).or_default();
+        page.items.items = vec![PlaylistItem {
+            item: Some(crate::mixed_playback::item_from_uri("spotify:track:later")),
+            ..Default::default()
+        }];
+        page.items.total = Some(1);
+        soloist_is_back(&mut app);
+        assert!(app.resume_last());
+        let play = only_play(&app);
+        assert_eq!(play.context_uri, None);
+        assert_eq!(play.offset_position, Some(0));
+        assert_eq!(
+            play.uris,
+            [
+                "spotify:track:song",
+                MIXED_QUEUED[0],
+                MIXED_QUEUED[1],
+                "spotify:track:later"
+            ]
+        );
+        app.on_mixed_playback(true);
+        assert!(queued_songs(&app).is_empty(), "already among the rows");
+        app.backend.shutdown();
     }
 
     /// The formats a stopped Soloist reported must not label the next one's

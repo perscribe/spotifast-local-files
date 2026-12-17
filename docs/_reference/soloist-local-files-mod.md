@@ -77,6 +77,11 @@ local files are skipped unless directly selected, in which case playback
 reports the missing file. Ordinary collections without local files keep the
 existing Soloist route.
 
+Changing Soloist's **Audio quality** or **Normalize volume** restarts it. A
+mixed queue that was playing carries on afterwards from the same song and
+place, with the songs queued by hand; a paused one stays paused, and Play
+continues it. Another song, Pause, or another device chosen meanwhile wins.
+
 The controller pauses Soloist before decoding a local file and stops the
 decoder before starting catalogue audio. It uses Soloist's documented
 loopback WebSocket commands. The file decoder does not authenticate to Spotify
