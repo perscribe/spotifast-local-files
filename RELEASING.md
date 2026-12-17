@@ -77,8 +77,9 @@ Commit the public key. Paste the whole `update-key.pem` into a repository secret
 named `UPDATE_SIGNING_KEY`, keep a copy offline, and never commit it. Installed
 copies trust only that key, so losing it ends their updates.
 
-Without the secret the release is made unsigned. With a key that does not match
-the public one, the workflow stops.
+While the public key file is empty, releases are made unsigned and the app only
+announces them. Once it holds a key, the workflow stops if the secret is missing
+or does not match.
 
 ## Names
 

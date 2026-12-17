@@ -202,12 +202,17 @@ jobs:
         working-directory: release
         run: sha256sum --check --strict checksums.txt
       # The same signature upstream publishes: raw Ed25519 over the bytes of
-      # checksums.txt. Without the secret the release simply has none.
+      # checksums.txt. Until the app carries a public key there is nothing to
+      # sign for; once it does, an unsigned release would never reach anyone.
       - name: Sign checksums.txt
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            if [ -n "$(tr -d '[:space:]' < assets/update-public-key.hex)" ]; then
+              echo '::error::The app carries a public key, so this release must be signed. Set the UPDATE_SIGNING_KEY secret.'
+              exit 1
+            fi
             echo '::notice::No UPDATE_SIGNING_KEY secret, so checksums.txt is not signed.'
             exit 0
           fi
