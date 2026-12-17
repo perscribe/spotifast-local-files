@@ -83,9 +83,13 @@ impl<T> Queue<T> {
     /// Songs queued by hand come first. A playlist's song that Previous left
     /// may wait behind them.
     pub fn end_of_hand_queued(&self) -> usize {
+        if self.manual.is_empty() {
+            return 0;
+        }
+        let order: std::collections::HashSet<usize> = self.order.iter().copied().collect();
         let mut manual = self.manual.iter();
         manual
-            .position(|index| self.order.contains(index))
+            .position(|index| order.contains(index))
             .unwrap_or(self.manual.len())
     }
 
