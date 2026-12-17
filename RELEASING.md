@@ -44,7 +44,7 @@ variables, Actions, Variables). Then nothing is published without you:
   **Publish release**. Until then nobody else sees it.
 
 Delete the variable, or set it to `true`, to go back. Any other value counts as
-`false`. It does not stop a run that already decided to publish: cancel that one.
+`false`. To be sure about a run that is already under way, cancel it too.
 
 ## One-time GitHub settings
 

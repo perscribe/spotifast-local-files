@@ -288,10 +288,10 @@ class Case(unittest.TestCase):
             "-out", str(folder / "checksums.txt.sig"))
         return folder
 
-    def publish(self, version, mode="main", commit=None, how="publish", files=None, **more):
+    def publish(self, version, mode="main", commit=None, how="publish", files=None, switch="", **more):
         return self.call(release, "publish", "--repository", FORK, "--mode", mode, "--ref", "main", "--release", how,
                          "--commit", commit or run("git", "rev-parse", "HEAD"), "--name", "Spotifast Local Files",
-                         "--files", str(files or self.files(version)), **more)
+                         "--files", str(files or self.files(version)), f"--switch={switch}", **more)
 
     def main_on_github(self):
         return run("git", "--git-dir", self.origin, "rev-parse", "main")
@@ -670,6 +670,16 @@ class Release(Case):
         self.publish("1.0.1", "update", found["head"], fails=True)
         self.assertIn("main changed", self.log)
         self.assertEqual((self.main_on_github(), self.published()), (now, ["v1.0.0"]))
+
+    def test_switching_off_during_the_builds(self):
+        self.upstream_release("v0.19.0", {"a": "1"})
+        found = self.prepare()
+        before = self.main_on_github()
+        self.publish("1.0.1", "update", found["head"], switch="false", fails=True)
+        self.assertEqual((self.main_on_github(), self.published()), (before, ["v1.0.0"]))
+        self.version("1.1.0")
+        self.publish("1.1.0", switch="false")
+        self.assertEqual([r["draft"] for r in self.github.releases], [False, True])
 
     def test_publishing_can_be_repeated_after_the_push(self):
         self.upstream_release("v0.19.0", {"a": "1"})

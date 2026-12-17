@@ -301,11 +301,12 @@ jobs:
           MODE: ${{ needs.check.outputs.mode }}
           COMMIT: ${{ needs.check.outputs.commit }}
           RELEASE: ${{ needs.check.outputs.release }}
+          SWITCH: ${{ vars.AUTO_PUBLISH }}
         run: |
           # The commit must be in the bundle or the checkout under this very id.
           if [ -n "$UPDATE" ]; then
             git fetch --no-tags --quiet "$RUNNER_TEMP/upstream-update/update.bundle" "refs/heads/update/$UPDATE"
           fi
           python3 contrib/perscribe/release.py publish --repository "$GITHUB_REPOSITORY" \
-            --mode "$MODE" --commit "$COMMIT" "--ref=$GITHUB_REF_NAME" --release "$RELEASE" \
+            --mode "$MODE" --commit "$COMMIT" "--ref=$GITHUB_REF_NAME" --release "$RELEASE" "--switch=$SWITCH" \
             --files "$RUNNER_TEMP/release" --name "$DISPLAY_NAME"

@@ -194,6 +194,11 @@ def check_uploads(release, folder):
 def publish(args):
     version = check_commit(args.commit, args.mode, args.ref)
     tag = f"v{version}"
+    # Switched off while the builds ran.
+    if args.release == "publish" and not automatic(args.switch):
+        if args.mode == "update":
+            raise Failure("AUTO_PUBLISH was switched off. Run the Upstream workflow again for a pull request.")
+        args.release = "draft"
     check_files(args.files, tag, show(args.commit, "assets/update-public-key.hex"))
     # Again, now that the builds took an hour: another run may have been faster.
     found = releases(args.repository)
@@ -243,9 +248,8 @@ def main(arguments=None):
         sub.add_argument("--mode", required=True, choices=MODES)
         sub.add_argument("--commit", required=True)
         sub.add_argument("--ref", default="", help="the tag's name, in tag mode")
-        if function is decide:
-            sub.add_argument("--switch", default="", help="the AUTO_PUBLISH variable")
-        else:
+        sub.add_argument("--switch", default="", help="the AUTO_PUBLISH variable")
+        if function is publish:
             sub.add_argument("--release", required=True, choices=("draft", "publish"))
             sub.add_argument("--files", required=True)
             sub.add_argument("--name", required=True, help="the display name")
