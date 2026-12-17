@@ -12319,12 +12319,31 @@ impl App {
                 .any(|addition| addition.write.is_some() && addition.manual_index < rows)
     }
 
+    fn send_waiting(&mut self, request: ApiRequest) {
+        if let ApiRequest::AddManyToQueue { request, .. } = &request {
+            self.pending_queue_batches.insert(*request, self.target());
+        }
+        self.backend.api(request);
+    }
+
     fn send_skips_after_adds(&mut self) {
         if !self.pending_queue_batches.is_empty() || self.skips_after_adds.is_empty() {
             return;
         }
-        for request in std::mem::take(&mut self.skips_after_adds) {
-            self.backend.api(request);
+        let mut waiting = std::mem::take(&mut self.skips_after_adds).into_iter();
+        let mut skipped = false;
+        while let Some(request) = waiting.next() {
+            let add = matches!(request, ApiRequest::AddManyToQueue { .. });
+            if !add && !self.pending_queue_batches.is_empty() {
+                // This one leads to a song added just now.
+                self.skips_after_adds = std::iter::once(request).chain(waiting).collect();
+                break;
+            }
+            skipped |= !add;
+            self.send_waiting(request);
+        }
+        if !skipped {
+            return;
         }
         // The song shown meanwhile is only asked for now.
         self.starts_unanswered.fill(Instant::now());
@@ -12746,7 +12765,12 @@ impl App {
         if self.wait_for_liked_songs(&request, shuffle_first) {
             return;
         }
-        self.skips_after_adds.clear();
+        for request in std::mem::take(&mut self.skips_after_adds) {
+            // The skips lead nowhere now, but the queue outlives this start.
+            if matches!(request, ApiRequest::AddManyToQueue { .. }) {
+                self.send_waiting(request);
+            }
+        }
         self.resumed = false;
         self.queue_remembered = false;
         if request.context_uri != self.mixed_context {
@@ -14737,13 +14761,19 @@ impl App {
         if self.requeue_due {
             self.adds_after_play.push(request);
         }
-        self.pending_queue_batches.insert(request, target);
-        self.backend.api(ApiRequest::AddManyToQueue {
+        let add = ApiRequest::AddManyToQueue {
             request,
             items: uris.iter().map(|uri| self.known_queue_item(uri)).collect(),
             uris,
             device_id,
-        });
+        };
+        if self.skips_after_adds.is_empty() {
+            self.pending_queue_batches.insert(request, target);
+            self.backend.api(add);
+        } else {
+            // Sent ahead of a skip still waiting, it would be skipped too.
+            self.skips_after_adds.push(add);
+        }
     }
 
     /// Roll back only the rejected occurrences, leaving accepted songs,
@@ -25553,6 +25583,46 @@ mod tests {
         app.resume_track = Some("spotify:track:first".into());
         heard(&mut app, d);
         assert_eq!(app.manual_queue, [x]);
+    }
+
+    /// A song queued behind a skip that still waited went out ahead of it,
+    /// and the skip took it along.
+    #[test]
+    fn a_song_queued_after_a_waiting_skip_is_sent_after_it() {
+        let (ctx, mut app) = listening_on_soloist("add-after-skip");
+        let (a, x, y) = ("spotify:track:a", "spotify:track:x", "spotify:track:y");
+        app.selected_device = Some("own".into());
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[]);
+        app.backend.take_sent_requests();
+        app.queue_one(x.into(), "x".into(), false);
+        app.apply(Action::Next, &ctx);
+        app.queue_one(y.into(), "y".into(), false);
+        app.apply(Action::Next, &ctx);
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            sent.extend(
+                app.backend
+                    .take_sent_requests()
+                    .into_iter()
+                    .filter_map(|request| match request {
+                        ApiRequest::AddManyToQueue { uris, .. } => Some(uris[0].clone()),
+                        ApiRequest::Remote { action, .. } => Some(format!("{action:?}")),
+                        _ => None,
+                    }),
+            );
+            if let Some(request) = app.pending_queue_batches.keys().next().copied() {
+                app.handle_api(ApiResponse::QueueBatchAdded {
+                    request,
+                    added: 1,
+                    result: Ok(()),
+                });
+            }
+        }
+        assert_eq!(sent, [x, "Next", y, "Next"]);
+        app.backend.shutdown();
     }
 
     /// Next moves the queue head to the playing row immediately.
