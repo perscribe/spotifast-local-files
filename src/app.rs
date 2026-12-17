@@ -8978,8 +8978,20 @@ impl App {
     /// A skip took these before any player had them.
     fn return_saved(&mut self, songs: Vec<PlayableItem>) {
         let uris = songs.iter().map(|item| item.uri().to_string());
-        if self.resume_only() || !self.targets_own_soloist() {
-            self.resume_queue.splice(0..0, uris);
+        if self.resume_only() || !self.targets_own_soloist() || !self.resume_queue.is_empty() {
+            if self.manual_queue.is_empty() {
+                // Each takes its row again below.
+                let waiting = self.resume_queue.clone();
+                self.resume_queue.splice(0..0, uris);
+                if let Loadable::Loaded(queue) = &self.queue
+                    && Self::end_of_queued_rows(&queue.queue, &self.resume_queue)
+                        < self.resume_queue.len()
+                {
+                    self.hide_queued_rows(&waiting);
+                }
+            } else {
+                self.resume_queue.splice(0..0, uris);
+            }
             self.keep_saved_rows();
             return;
         }
@@ -26611,6 +26623,23 @@ mod tests {
         app.remote.as_mut().unwrap().state.is_playing = true;
         app.on_now_playing_changed();
         assert!(app.resume_queue.is_empty(), "something else plays now");
+    }
+
+    /// A refused click on a saved song listed the ones below it twice.
+    #[test]
+    fn a_refused_click_on_a_saved_song_lists_each_once() {
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let (_ctx, mut app) = queued_on_soloist("refused-click-saved", &[]);
+        app.resume_track = Some("spotify:track:a".into());
+        app.remote = None;
+        app.resume_queue = vec![y.into()];
+        app.queue = loaded_queue("spotify:track:a", &[y, c]);
+        assert!(app.resume_only());
+        let item = app.optimistic_queue_item(x, "");
+        app.return_saved(vec![item]);
+        assert_eq!(app.resume_queue, [x, y]);
+        assert_eq!(rows_shown(&app), [x, y, c]);
+        app.backend.shutdown();
     }
 
     /// A refused Next left its song out of Playing next for good.
