@@ -2,6 +2,9 @@
 # .github/repo-page.json says (RELEASING.md, "The repository page"). The
 # workflow's own token cannot change repository settings, so this uses the
 # secret REPO_ADMIN_TOKEN, and does nothing without it.
+#
+# A release that a workflow publishes does not start this (GitHub starts no
+# workflow for what GITHUB_TOKEN does); one published by a person does.
 name: Repository page
 
 on:
