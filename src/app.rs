@@ -15847,7 +15847,14 @@ impl App {
             return;
         }
         if self.queue_recheck_at.is_none() {
-            self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+            // Spotify lists an addition only once it has answered it.
+            let mut adds = self.pending_queue_adds.iter();
+            let recheck = if adds.any(|addition| addition.write.is_some()) {
+                QUEUE_WRITE_RECHECK
+            } else {
+                QUEUE_RECHECK
+            };
+            self.queue_recheck_at = Some(Instant::now() + recheck);
         }
         let mut missing: Vec<(usize, PlayableItem)> = self
             .pending_queue_adds
@@ -26045,6 +26052,19 @@ mod tests {
         assert!(app.remote_polled_at.elapsed() < Duration::from_millis(500));
         let due = app.queue_recheck_at.unwrap();
         assert!(due > Instant::now() + Duration::from_secs(2));
+
+        // Nor later, when answers are believed again while it is held back.
+        app.pending_queue_adds[0].at -= QUEUE_WRITE_HOLD;
+        for _ in 0..3 {
+            app.queue_recheck_at = None;
+            app.handle_api(ApiResponse::Queue {
+                seq: app.queue_seq,
+                result: Ok(loaded_queue(a, &[c]).get().unwrap().clone()),
+            });
+            assert_eq!(rows_shown(&app), ["spotify:track:x", c]);
+            let due = app.queue_recheck_at.unwrap();
+            assert!(due > Instant::now() + Duration::from_secs(2));
+        }
 
         app.show_queue_panel = false;
         app.starts_unanswered = vec![Instant::now()];
