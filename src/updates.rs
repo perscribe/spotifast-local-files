@@ -14,7 +14,7 @@
 //!
 //! The local-files mod follows its own releases, from the repository in
 //! `Cargo.toml`, never upstream's, and installs only what its own key
-//! signed ([`SIGNING_KEY`]). It updates two kinds of copy: the one its
+//! signed (`SIGNING_KEY`). It updates two kinds of copy: the one its
 //! Windows package installed and the one from its portable ZIP. Any other
 //! copy, and any release that does not verify, only gets a link to the
 //! release page.

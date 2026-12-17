@@ -2053,7 +2053,7 @@ pub struct SessionState {
     /// restarts. Sessions saved before it existed read as off.
     pub repeat: String,
     /// Each table's chosen sort, by encoded page, restored at start. The
-    /// file has the sorts by artist apart ([`ArtistSorts`]).
+    /// file has the sorts by artist apart (`ArtistSorts`).
     #[serde(serialize_with = "sorts_upstream_reads")]
     pub sorts: Vec<(String, crate::model::TableSort)>,
     /// The player bar's right time shows what is left of the song rather
