@@ -713,6 +713,9 @@ pub struct App {
     /// When to retry after a stale queue response.
     queue_recheck_at: Option<Instant>,
     queue_stale_retries: u8,
+    /// Rows that left the top since the last accepted answer. One that still
+    /// leads with them was read before they started.
+    queue_started: Option<(Vec<String>, Instant)>,
     /// Rows removed by Clear queue, used to detect stale responses.
     queue_cleared: Option<(std::collections::HashSet<String>, Instant)>,
     /// Upcoming context order before shuffle was toggled, used to detect lagging responses.
@@ -1573,6 +1576,7 @@ impl App {
             queue_seq: 0,
             queue_recheck_at: None,
             queue_stale_retries: 0,
+            queue_started: None,
             queue_cleared: None,
             queue_shuffle_pending: None,
             queue_reorder_pending: None,
@@ -5057,6 +5061,7 @@ impl App {
             {
                 let item = queue.queue.remove(0);
                 queue.currently_playing = Some(item);
+                self.note_started_rows(std::slice::from_ref(&now.uri));
             }
         }
         self.last_now_playing_uri = Some(now.uri.clone());
@@ -8326,6 +8331,7 @@ impl App {
         let mut consumed = skipped.clone();
         consumed.push(chosen.uri().to_string());
         queue.currently_playing = Some(chosen);
+        self.note_started_rows(&consumed);
         for gone in &consumed {
             if let Some(at) = self.manual_queue.iter().position(|queued| queued == gone) {
                 self.remove_manual_queue_row(at);
@@ -8823,6 +8829,7 @@ impl App {
         {
             self.track_cache.entry(id.to_owned()).or_insert(track);
         }
+        self.note_started_rows(std::slice::from_ref(&uri));
         self.consume_manual_queue_head(&uri);
         self.note_queue_start(Some(uri.clone()));
         self.expect_track(uri, 0);
@@ -8835,6 +8842,18 @@ impl App {
             at: Instant::now(),
             uri,
         });
+    }
+
+    fn note_started_rows(&mut self, uris: &[String]) {
+        let (mut rows, _) = self
+            .queue_started
+            .take()
+            .filter(|(_, at)| at.elapsed() < PLAYBACK_HOLD)
+            .unwrap_or_else(|| (Vec::new(), Instant::now()));
+        rows.extend_from_slice(uris);
+        // Each change gets the full allowance of stale answers.
+        self.queue_stale_retries = 0;
+        self.queue_started = Some((rows, Instant::now()));
     }
 
     /// Consume one queued occurrence, retaining any later copy of this song.
@@ -8881,6 +8900,36 @@ impl App {
                 .currently_playing
                 .as_ref()
                 .is_some_and(|item| item.uri() != track.uri)
+        {
+            return true;
+        }
+        // So does another device's, as far as its last state tells. One of
+        // the two is behind: ask again until they agree.
+        if !self.local.is_active()
+            && let Some(now) = self.now_playing_live()
+            && fetched
+                .currently_playing
+                .as_ref()
+                .is_some_and(|item| item.uri() != now.uri)
+        {
+            return true;
+        }
+        // Rows that started, still ahead of the rows on show. The same song
+        // twice in a row tells this apart from nothing else.
+        if let Some((started, at)) = &self.queue_started
+            && at.elapsed() < PLAYBACK_HOLD
+            && fetched.currently_playing.as_ref().map(PlayableItem::uri)
+                == started.last().map(String::as_str)
+            && let Loadable::Loaded(shown) = &self.queue
+            && (0..started.len()).any(|from| {
+                let before = started[from..].iter().map(String::as_str);
+                let mut before = before.chain(shown.queue.iter().map(PlayableItem::uri));
+                fetched.queue.len() >= started.len() - from
+                    && fetched
+                        .queue
+                        .iter()
+                        .all(|item| before.next() == Some(item.uri()))
+            })
         {
             return true;
         }
@@ -9665,7 +9714,12 @@ impl App {
                 {
                     // Keep the optimistic queue and retry after a stale
                     // response. Accept Spotify's state after the retry limit.
-                    self.queue_stale_retries = self.queue_stale_retries.saturating_add(1);
+                    if !matches!(self.target(), Target::Local) {
+                        self.poll_remote_soon();
+                    }
+                    if !writing_queue {
+                        self.queue_stale_retries = self.queue_stale_retries.saturating_add(1);
+                    }
                     self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
                     return;
                 }
@@ -9687,6 +9741,7 @@ impl App {
                     self.queue_shuffle_pending = None;
                     self.queue_reorder_pending = None;
                     self.queue_removed = None;
+                    self.queue_started = None;
                 }
                 self.queue = Loadable::from_result(result);
                 self.reconcile_pending_queue();
@@ -24565,6 +24620,49 @@ mod tests {
         heard(&mut app, y);
         assert_eq!(app.manual_queue, [z]);
         assert_eq!(queue_uris(&app).1, [z]);
+    }
+
+    /// Spotify's answer to the newest question about the queue.
+    fn answer_queue(app: &mut App, current: &str, next: &[&str]) {
+        let Loadable::Loaded(queue) = loaded_queue(current, next) else {
+            unreachable!();
+        };
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(queue),
+        });
+    }
+
+    /// The same song twice in a row: only the rows tell an answer from before
+    /// Next from one after it.
+    #[test]
+    fn an_answer_still_leading_with_the_started_row_is_stale() {
+        let ctx = egui::Context::default();
+        let (d, x, c) = ("spotify:track:d", "spotify:track:x", "spotify:track:c");
+        let mut app = playing_here(d, &[d, x, c]);
+        app.manual_queue = vec![d.into(), x.into()];
+        app.apply(Action::Next, &ctx);
+        assert_eq!(queue_uris(&app).1, [x, c]);
+        answer_queue(&mut app, d, &[d, x, c]);
+        assert_eq!(queue_uris(&app).1, [x, c], "read before Next");
+        answer_queue(&mut app, d, &[x, c]);
+        assert_eq!(queue_uris(&app).1, [x, c]);
+        assert!(app.queue_started.is_none());
+    }
+
+    /// Answers overtake each other: one about an earlier song brought back
+    /// every row since.
+    #[test]
+    fn a_queue_answer_about_another_song_than_the_device_plays_is_stale() {
+        let (_ctx, mut app) = listening_on_soloist("queue-other-song");
+        let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+        let mut remote = soloist_snapshot(Some(b), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(b, &[c]);
+        answer_queue(&mut app, a, &[b, c]);
+        assert_eq!(queue_uris(&app).1, [c]);
+        app.backend.shutdown();
     }
 
     /// Next moves the queue head to the playing row immediately.
