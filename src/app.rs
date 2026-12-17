@@ -134,6 +134,8 @@ type RemoteModes = (bool, RepeatMode, Option<String>);
 /// Delay before reading a playlist's metadata again while Spotify still
 /// reports the snapshot from before a write.
 const PLAYLIST_SNAPSHOT_RECHECK: Duration = Duration::from_secs(1);
+/// How many rows Spotify's queue answers hold at most.
+const SPOTIFY_QUEUE_ROWS: usize = 20;
 /// Number of stale queue responses accepted before trusting Spotify's state.
 const QUEUE_STALE_RETRIES: u8 = 6;
 /// Duplicate queue requests within this window count as one click.
@@ -385,9 +387,6 @@ struct PendingQueueAdd {
     manual_index: usize,
     /// Remote write and position within it, until Spotify accepts this copy.
     write: Option<(u64, usize)>,
-    /// Copies of the song Next up listed before this one, the playlist's own
-    /// included: an answer listing no more than these came before the add.
-    copies_before: usize,
 }
 
 /// Song links pasted into a playlist, in clipboard order, while some of
@@ -3844,6 +3843,10 @@ impl App {
         if !active {
             if was {
                 self.mixed_left = self.manual_queue.clone();
+                // The plain player's answers miss them until they are added.
+                for row in 0..self.manual_queue.len() {
+                    self.await_queued_song(row);
+                }
             }
             return;
         }
@@ -3869,7 +3872,10 @@ impl App {
         if songs.is_empty() {
             return;
         }
-        self.manual_queue.extend(songs.iter().cloned());
+        for uri in &songs {
+            self.manual_queue.push(uri.clone());
+            self.await_queued_song(self.manual_queue.len() - 1);
+        }
         // One request, so they arrive in this order.
         self.album_queue_serial = self.album_queue_serial.wrapping_add(1);
         let request = self.album_queue_serial;
@@ -4499,6 +4505,16 @@ impl App {
         }
         if state.track != self.local.track {
             self.clear_play_pending();
+        }
+        if state.loading
+            && state.loading_uri != self.local.loading_uri
+            && let Some(uri) = &state.loading_uri
+            && self.manual_queue.first() == Some(uri)
+        {
+            // The engine took this song from the queue: its addition landed.
+            // It may be skipped before it is ever heard.
+            self.pending_queue_adds
+                .retain(|addition| addition.manual_index != 0);
         }
         self.reconcile_local_track_intent(
             track_changed,
@@ -8810,8 +8826,13 @@ impl App {
         let Loadable::Loaded(queue) = &mut self.queue else {
             return;
         };
-        let anchored =
-            current.as_deref() == queue.currently_playing.as_ref().map(PlayableItem::uri);
+        // Right after a start only the queued songs are sure to be next.
+        let anchored = match &queue.currently_playing {
+            Some(item) => current.as_deref() == Some(item.uri()),
+            None => {
+                current.is_none() || Self::end_of_queued_rows(&queue.queue, &self.manual_queue) > 0
+            }
+        };
         if !anchored || queue.queue.is_empty() {
             return;
         }
@@ -9743,8 +9764,9 @@ impl App {
                     self.queue_removed = None;
                     self.queue_started = None;
                 }
+                let before = self.rows_before_pending_adds();
                 self.queue = Loadable::from_result(result);
-                self.reconcile_pending_queue();
+                self.reconcile_pending_queue(before.as_deref());
                 if let Some(queue) = self.queue.get() {
                     let uris: Vec<String> = queue
                         .queue
@@ -12515,6 +12537,10 @@ impl App {
             }
         }
         self.queue_shuffle_pending = None;
+        if let Loadable::Loaded(queue) = &mut self.queue {
+            // The rows are from before this start, whatever song it names.
+            queue.currently_playing = None;
+        }
         if shuffle_first {
             self.shuffle_wanted = true;
             self.shuffle_set_at = Some(Instant::now());
@@ -12593,10 +12619,6 @@ impl App {
         });
         self.note_queue_start(self.intent_track.as_ref().map(|intent| intent.uri.clone()));
         self.requeue_due = self.targets_own_soloist();
-        for addition in &mut self.pending_queue_adds {
-            // Counted in the queue that now ends.
-            addition.copies_before = 0;
-        }
         // Held for Soloist, never handed to the built-in player meanwhile.
         if self.soloist_waiting() {
             self.queued_play = Some(request);
@@ -14387,13 +14409,11 @@ impl App {
 
     fn show_queued_song(&mut self, uri: &str, label: &str) {
         let item = self.optimistic_queue_item(uri, label);
-        let copies_before = self.copies_in_queue(uri);
         self.pending_queue_adds.push(PendingQueueAdd {
             item: item.clone(),
             at: Instant::now(),
             manual_index: self.manual_queue.len(),
             write: None,
-            copies_before,
         });
         if let Loadable::Loaded(queue) = &self.queue {
             let at = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
@@ -14733,48 +14753,126 @@ impl App {
             .retain(|addition| addition.at.elapsed() < Duration::from_secs(30));
     }
 
-    /// How many rows of the shown queue are this song.
-    fn copies_in_queue(&self, uri: &str) -> usize {
-        self.queue.get().map_or(0, |queue| {
-            let rows = queue.queue.iter();
-            rows.filter(|item| item.uri() == uri).count()
-        })
+    /// Keeps the row of the queued song at `row` until an answer names it.
+    fn await_queued_song(&mut self, row: usize) {
+        let mut pending = self.pending_queue_adds.iter();
+        if pending.any(|addition| addition.manual_index == row) {
+            return;
+        }
+        let item = self.optimistic_queue_item(&self.manual_queue[row], "");
+        self.pending_queue_adds.push(PendingQueueAdd {
+            item,
+            at: Instant::now(),
+            manual_index: row,
+            write: None,
+        });
     }
 
-    /// Restores pending additions missing from a stale fetched queue.
-    fn reconcile_pending_queue(&mut self) {
+    /// The rows on show as they were before the additions Spotify has not
+    /// confirmed: an answer still holding just these is from before them.
+    fn rows_before_pending_adds(&mut self) -> Option<Vec<String>> {
         self.expire_pending_queue_adds();
+        let queue = self.queue.get()?;
+        if Self::end_of_queued_rows(&queue.queue, &self.manual_queue) < self.manual_queue.len() {
+            return None;
+        }
+        let pending = |row: usize| {
+            let mut additions = self.pending_queue_adds.iter();
+            additions.any(|addition| addition.manual_index == row)
+        };
+        let rows = queue.queue.iter().enumerate();
+        Some(
+            rows.filter(|(row, _)| !pending(*row))
+                .map(|(_, item)| item.uri().to_string())
+                .collect(),
+        )
+    }
+
+    /// Lines the queued songs up with an accepted answer. An addition it does
+    /// not know yet keeps its row. Any other song missing from the answer has
+    /// started, or was taken out elsewhere, and no longer waits here.
+    fn reconcile_pending_queue(&mut self, before: Option<&[String]>) {
+        self.expire_pending_queue_adds();
+        let Loadable::Loaded(queue) = &self.queue else {
+            return;
+        };
+        // An addition without its queued song has played already.
+        let manual = &self.manual_queue;
+        self.pending_queue_adds.retain(|addition| {
+            manual.get(addition.manual_index).map(String::as_str) == Some(addition.item.uri())
+        });
+        if manual.is_empty() {
+            return;
+        }
+        let rows: Vec<&str> = queue.queue.iter().map(PlayableItem::uri).collect();
+        let mut waiting = vec![false; manual.len()];
+        for addition in &self.pending_queue_adds {
+            waiting[addition.manual_index] = true;
+        }
+        let full = rows.len() >= SPOTIFY_QUEUE_ROWS;
+        let unchanged = before.is_some_and(|before| {
+            (before.len() == rows.len() || (full && before.len() >= SPOTIFY_QUEUE_ROWS))
+                && rows.iter().zip(before).all(|(row, before)| row == before)
+        });
+        // Songs land and leave in order: the answer leads with a run of them,
+        // after those that started and before those still on their way.
+        let run = |from: usize| {
+            if waiting[..from].contains(&true) {
+                return None;
+            }
+            let matched = manual[from..]
+                .iter()
+                .zip(&rows)
+                .take_while(|(queued, row)| queued == *row)
+                .count();
+            let rest = &waiting[from + matched..];
+            (matched > 0 && (rest.iter().all(|waits| *waits) || (full && matched == rows.len())))
+                .then_some((from, from + matched))
+        };
+        let mut landed = vec![false; manual.len()];
+        let mut lead;
+        if unchanged {
+            for (at, waits) in waiting.iter().enumerate() {
+                landed[at] = !waits;
+            }
+            lead = landed.iter().filter(|landed| **landed).count();
+        } else if let Some((from, to)) = (0..manual.len()).find_map(run) {
+            landed[from..to].fill(true);
+            lead = to - from;
+        } else {
+            // Another order than ours: go by the copies.
+            lead = Self::end_of_queued_rows(&queue.queue, manual);
+            for row in &rows[..lead] {
+                let copy = (0..manual.len()).find(|at| !landed[*at] && manual[*at] == *row);
+                landed[copy.expect("a queued song")] = true;
+            }
+        }
+        let beyond_list = full && lead == rows.len();
+        self.pending_queue_adds
+            .retain(|addition| !landed[addition.manual_index]);
+        if !unchanged && !beyond_list {
+            for at in (0..landed.len()).rev() {
+                if !landed[at] && !waiting[at] {
+                    self.remove_manual_queue_row(at);
+                }
+            }
+        }
         if self.pending_queue_adds.is_empty() {
             return;
         }
-        let Loadable::Loaded(queue) = &mut self.queue else {
-            return;
-        };
-        let mut fetched: HashMap<String, usize> = HashMap::new();
-        for item in &queue.queue {
-            *fetched.entry(item.uri().to_string()).or_default() += 1;
-        }
-        // A fetched or currently playing addition is no longer pending.
-        let current = self.current_track_uri();
-        self.pending_queue_adds.retain(|addition| {
-            fetched.get(addition.item.uri()).copied().unwrap_or(0) <= addition.copies_before
-                && current.as_deref() != Some(addition.item.uri())
-        });
-        let missing: Vec<PlayableItem> = self
-            .pending_queue_adds
-            .iter()
-            .map(|addition| addition.item.clone())
-            .collect();
-        let at = match &self.queue {
-            Loadable::Loaded(queue) => Self::end_of_queued_rows(&queue.queue, &self.manual_queue),
-            _ => 0,
-        };
-        if !missing.is_empty() && self.queue_recheck_at.is_none() {
+        if self.queue_recheck_at.is_none() {
             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         }
+        let mut missing: Vec<(usize, PlayableItem)> = self
+            .pending_queue_adds
+            .iter()
+            .map(|addition| (addition.manual_index, addition.item.clone()))
+            .collect();
+        missing.sort_by_key(|(at, _)| *at);
         if let Loadable::Loaded(queue) = &mut self.queue {
-            for item in missing.into_iter().rev() {
-                queue.queue.insert(at, item);
+            for (at, item) in missing {
+                queue.queue.insert(at.min(lead), item);
+                lead += 1;
             }
         }
     }
@@ -16036,13 +16134,11 @@ impl App {
                             addition.manual_index += 1;
                         }
                     }
-                    let copies_before = self.copies_in_queue(&uri);
                     self.pending_queue_adds.push(PendingQueueAdd {
                         item: item.clone(),
                         at: Instant::now(),
                         manual_index: at,
                         write: None,
-                        copies_before,
                     });
                     if let Loadable::Loaded(queue) = &mut self.queue {
                         queue.queue.insert(at.min(queue.queue.len()), item);
@@ -24665,6 +24761,56 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A queued song can start and be left before the app hears of it. Its
+    /// entry claimed the playlist's rows and came back after a restart.
+    #[test]
+    fn a_queued_song_gone_from_spotifys_answer_no_longer_waits() {
+        let (x, y, c) = ("spotify:track:x", "spotify:track:y", "spotify:track:c");
+        let mut app = playing_here("spotify:track:a", &[x, y, c]);
+        app.manual_queue = vec![x.into(), y.into()];
+        answer_queue(&mut app, "spotify:track:a", &[y, c]);
+        assert_eq!(app.manual_queue, [y]);
+        assert_eq!(queue_uris(&app).1, [y, c]);
+        assert_eq!(app.queued_rows_len(), 1);
+    }
+
+    /// The first of two copies played, and the copy left was taken for it: a
+    /// second row was added for a song waiting once.
+    #[test]
+    fn a_song_queued_twice_is_listed_once_after_one_copy_played() {
+        let (a, x, y) = ("spotify:track:a", "spotify:track:x", "spotify:track:y");
+        let mut app = playing_here(a, &[]);
+        app.show_queued_song(x, "x");
+        app.show_queued_song(y, "y");
+        app.show_queued_song(x, "x");
+        heard(&mut app, x);
+        answer_queue(&mut app, x, &[y, x]);
+        assert_eq!(queue_uris(&app).1, [y, x]);
+        heard(&mut app, y);
+        answer_queue(&mut app, y, &[x]);
+        assert_eq!(queue_uris(&app).1, [x]);
+        assert_eq!(app.manual_queue, [x]);
+    }
+
+    /// A queued copy of the playing song can play before any answer names it.
+    /// Its addition waited its time, and then the row stayed for good.
+    #[test]
+    fn an_addition_no_answer_names_gives_up_its_row() {
+        let (a, x, c) = ("spotify:track:a", "spotify:track:x", "spotify:track:c");
+        let mut app = playing_here(a, &[x, c]);
+        app.manual_queue = vec![x.into()];
+        let item = app.optimistic_queue_item(x, "");
+        app.pending_queue_adds.push(PendingQueueAdd {
+            item,
+            at: Instant::now() - Duration::from_secs(31),
+            manual_index: 0,
+            write: None,
+        });
+        answer_queue(&mut app, a, &[c]);
+        assert!(app.manual_queue.is_empty());
+        assert_eq!(queue_uris(&app).1, [c]);
+    }
+
     /// Next moves the queue head to the playing row immediately.
     #[test]
     fn next_pops_the_queue_head_into_now_playing() {
@@ -25115,7 +25261,6 @@ mod tests {
             at: Instant::now(),
             manual_index: 0,
             write: None,
-            copies_before: 0,
         }];
         app.local.track = Some(crate::player::LocalTrack {
             uri: "spotify:track:b".into(),
@@ -25123,7 +25268,7 @@ mod tests {
         });
         app.local.playback = Playback::Playing;
         app.queue = loaded_queue("spotify:track:b", &["spotify:track:c"]);
-        app.reconcile_pending_queue();
+        app.reconcile_pending_queue(None);
         let (_, next) = queue_uris(&app);
         assert_eq!(next, vec!["spotify:track:c"], "no resurrected row on top");
         assert!(
@@ -26573,14 +26718,13 @@ mod tests {
             at: Instant::now(),
             manual_index: 1,
             write: None,
-            copies_before: 0,
         }];
         // Spotify's answer knows b already but not c yet.
         app.queue = loaded_queue(
             "spotify:track:a",
             &["spotify:track:b", "spotify:track:ctx1"],
         );
-        app.reconcile_pending_queue();
+        app.reconcile_pending_queue(None);
         let (_, next) = queue_uris(&app);
         assert_eq!(
             next,
@@ -26966,21 +27110,18 @@ mod tests {
                 at: Instant::now(),
                 manual_index: 0,
                 write: None,
-                copies_before: 0,
             },
             PendingQueueAdd {
                 item: queued_song("spotify:track:m1"),
                 at: Instant::now(),
                 manual_index: 1,
                 write: None,
-                copies_before: 0,
             },
             PendingQueueAdd {
                 item: queued_song("spotify:track:m2"),
                 at: Instant::now(),
                 manual_index: 2,
                 write: None,
-                copies_before: 0,
             },
         ];
 
@@ -27330,7 +27471,6 @@ mod tests {
             at: Instant::now(),
             manual_index: 2,
             write: None,
-            copies_before: 0,
         }];
         let ctx = egui::Context::default();
         // A Next up row, and an index that no longer holds its song, stay.
@@ -27453,14 +27593,12 @@ mod tests {
                 at: Instant::now(),
                 manual_index: 0,
                 write: None,
-                copies_before: 0,
             },
             PendingQueueAdd {
                 item: queued_song("spotify:track:m1"),
                 at: Instant::now(),
                 manual_index: 1,
                 write: None,
-                copies_before: 0,
             },
         ];
 
@@ -29985,11 +30123,13 @@ mod tests {
         app.queue = Loadable::Loaded(answer(&[a, x]));
         app.show_queued_song(x, "x");
         assert_eq!(rows_shown(&app), [x, a, x]);
+        let before = app.rows_before_pending_adds();
         app.queue = Loadable::Loaded(answer(&[a, x]));
-        app.reconcile_pending_queue();
+        app.reconcile_pending_queue(before.as_deref());
         assert_eq!(rows_shown(&app), [x, a, x], "still from before the add");
+        let before = app.rows_before_pending_adds();
         app.queue = Loadable::Loaded(answer(&[x, a, x]));
-        app.reconcile_pending_queue();
+        app.reconcile_pending_queue(before.as_deref());
         assert_eq!(rows_shown(&app), [x, a, x], "landed, and not added again");
         assert!(app.pending_queue_adds.is_empty());
         app.backend.shutdown();
