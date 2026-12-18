@@ -33,6 +33,15 @@
 //! another app's song and one of ours cannot be told from the playlist's, only
 //! the list has to come right, not the line below Playing next.
 //!
+//! With `QUEUE_SIM_UNDONE=1` the sessions also hold what may undo a choice:
+//! Spotify's answers lag behind a play and tell of the moment before it, a
+//! play brings back the Shuffle Spotify remembers for the account, a phone
+//! taps Shuffle or Repeat, and the heart answers come in any order. Nothing
+//! the listener chose (Shuffle, Repeat, the song and context started, the
+//! heart) may then go back by itself, and once things settle the app shows
+//! the Shuffle and Repeat the player plays. A tap on the phone is a change
+//! of its own, which the app takes on.
+//!
 //! `QUEUE_SIM_SESSIONS`, `QUEUE_SIM_SEED` and `QUEUE_SIM_MODE` ("built-in",
 //! "soloist" or "mixed") run more sessions, or one seed again.
 //! `QUEUE_SIM_SHARDS` splits the sessions into that many shards, and
@@ -84,6 +93,11 @@ const OWN: &str = "own";
 const PHONE: &str = "phone";
 /// A press leaves the app within two seconds, and the frame after them.
 const PRESS_WAITS: u64 = 2_000 + 750;
+/// For how long after a play Spotify's answers may tell of the moment
+/// before it.
+const STALE_FOR: u64 = 2_500;
+/// How long Spotify takes to remember the account's Shuffle.
+const REMEMBERED_AFTER: u64 = 60_000;
 
 const PLAYLIST: Song = "spotify:playlist:long";
 const REPEATS: Song = "spotify:playlist:repeats";
@@ -927,6 +941,11 @@ enum Act {
     AddRelinked,
     /// Spotify was asked too much: it takes no additions for a while.
     Limit(usize),
+    /// Someone taps Shuffle (even) or Repeat (odd) on a phone: a change made
+    /// outside the app, which it has to take on.
+    Tap(usize),
+    /// The heart beside the playing song.
+    Like,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -938,7 +957,7 @@ struct Step {
     luck: u64,
 }
 
-fn script(seed: u64) -> Vec<Step> {
+fn script(seed: u64, undone: bool) -> Vec<Step> {
     let mut dice = Dice::new(seed);
     let steps = 4 + dice.below(26);
     let mut script = vec![Step {
@@ -990,6 +1009,19 @@ fn script(seed: u64) -> Vec<Step> {
                 _ => Act::Limit(dice.below(64)),
             };
             let then = 40 + dice.below(2_500) as u64;
+            let luck = dice.roll();
+            let at = 1 + dice.below(script.len());
+            script.insert(at, Step { act, then, luck });
+        }
+    }
+    if undone && seed % 4 == 1 {
+        for _ in 0..1 + dice.below(3) {
+            let act = if dice.one_in(2) {
+                Act::Like
+            } else {
+                Act::Tap(dice.below(64))
+            };
+            let then = 40 + dice.below(4_000) as u64;
             let luck = dice.roll();
             let at = 1 + dice.below(script.len());
             script.insert(at, Step { act, then, luck });
@@ -1119,6 +1151,30 @@ struct Session<'a> {
     /// What the app sent that it should not have.
     fault: Option<String>,
     log: Option<Vec<String>>,
+
+    // What the listener did must never be undone by itself.
+    /// What the screen showed before and after one of the listener's
+    /// choices: it must not show the first again until another choice.
+    held: Vec<(&'static str, String, String)>,
+    /// Shuffle and Repeat as the listener left them.
+    pinned: (Option<bool>, Option<RepeatMode>),
+    /// What a tap on the phone set, until the app shows it.
+    tapped: (Option<bool>, Option<RepeatMode>),
+    /// When the last play reached the player, and the moment before it.
+    /// Spotify's answers lag behind it for a while.
+    landed: Option<(u64, u64)>,
+    /// When the player's Shuffle changed, and what it was before. Spotify
+    /// remembers the account's Shuffle late, and restores it on a play.
+    shuffle_was: Vec<(u64, bool)>,
+    /// Liked Songs, as Spotify holds them.
+    liked: Vec<Song>,
+    liked_song: Option<Song>,
+    /// Every play is answered late and with the Shuffle Spotify remembers.
+    always_stale: bool,
+    /// Whether answers lag behind plays, Spotify restores the Shuffle it
+    /// remembers, a phone taps Shuffle and Repeat, the heart is used, and
+    /// whether nothing the listener did may be undone by itself.
+    undone: bool,
 }
 
 type Outcome = Result<(), String>;
@@ -1180,6 +1236,15 @@ impl<'a> Session<'a> {
             plain_rows: Vec::new(),
             fault: None,
             log: None,
+            held: Vec::new(),
+            pinned: (None, None),
+            tapped: (None, None),
+            landed: None,
+            shuffle_was: Vec::new(),
+            liked: Vec::new(),
+            liked_song: None,
+            always_stale: false,
+            undone: undone(),
         }
     }
 
@@ -1227,6 +1292,7 @@ impl<'a> Session<'a> {
         if let Some(fault) = self.fault.take() {
             return Err(fault);
         }
+        self.never_undone()?;
         if let Some((at, action)) = self.pressed.first()
             && self.now - at > PRESS_WAITS
         {
@@ -1313,6 +1379,128 @@ impl<'a> Session<'a> {
         }
         if self.app.resume_queue.is_empty() && !self.saved_may_go {
             self.saved = 0;
+        }
+        Ok(())
+    }
+
+    /// What the listener chose last, as the screen shows it now.
+    fn facts(&self) -> [(&'static str, String); 3] {
+        let liked = self.liked_song.and_then(|song| self.app.is_saved(song));
+        [
+            (
+                "playing song",
+                format!("{:?}", self.playing_shown().map(short)),
+            ),
+            ("context", format!("{:?}", self.app.playing_context_uri())),
+            ("heart", format!("{liked:?}")),
+        ]
+    }
+
+    /// Notes what a choice changed on screen, which nothing but another
+    /// choice may change back.
+    fn hold(&mut self, act: Act, before: [(&'static str, String); 3]) {
+        if !self.undone {
+            return;
+        }
+        let starts = matches!(
+            act,
+            Act::Start(..) | Act::StartHeader(_) | Act::ShufflePlay(_)
+        );
+        // Neither changes what plays.
+        let beside = matches!(
+            act,
+            Act::Wait
+                | Act::Add(_)
+                | Act::AddMany(_)
+                | Act::PlayNext(_)
+                | Act::Insert(..)
+                | Act::Remove(_)
+                | Act::Move(..)
+                | Act::Clear
+                | Act::Undo
+                | Act::ToggleShuffle
+                | Act::ShuffleQueue
+                | Act::Repeat(_)
+                | Act::Limit(_)
+                | Act::Elsewhere(_)
+                | Act::AddRelinked
+                | Act::Like
+                | Act::Tap(_)
+                | Act::Refuse
+        );
+        for ((what, from), (_, to)) in before.into_iter().zip(self.facts()) {
+            let (owns, touches) = match what {
+                "heart" => (
+                    act == Act::Like,
+                    matches!(act, Act::Like | Act::Reopen | Act::ReopenByPhone),
+                ),
+                _ => (starts, !beside),
+            };
+            if touches {
+                self.held.retain(|(held, _, _)| *held != what);
+            }
+            if owns && from != to {
+                self.held.push((what, from, to));
+            }
+        }
+        // Spotify takes Repeat a song off on a skip by itself.
+        let shuffles = matches!(
+            act,
+            Act::ToggleShuffle
+                | Act::ShufflePlay(_)
+                | Act::ShuffleQueue
+                | Act::Reopen
+                | Act::ReopenByPhone
+        );
+        let repeats = matches!(
+            act,
+            Act::Repeat(_)
+                | Act::Next
+                | Act::Previous
+                | Act::ClickRow(_)
+                | Act::SongEnds
+                | Act::Reopen
+                | Act::ReopenByPhone
+                | Act::Switch
+        );
+        if shuffles {
+            self.tapped.0 = None;
+        }
+        if matches!(act, Act::Repeat(_) | Act::Reopen | Act::ReopenByPhone) {
+            self.tapped.1 = None;
+        }
+        let started = self.started;
+        self.pinned.0 = (started && self.tapped.0.is_none()).then_some(self.app.shuffle_wanted);
+        self.pinned.1 =
+            (started && self.tapped.1.is_none() && !repeats).then_some(self.app.repeat_wanted);
+    }
+
+    /// Nothing the listener did flickers away and comes back.
+    fn never_undone(&mut self) -> Outcome {
+        if !self.undone {
+            return Ok(());
+        }
+        let now = self.facts();
+        for (what, from, to) in &self.held {
+            let shown = &now.iter().find(|(fact, _)| fact == what).expect("a fact").1;
+            if shown == from {
+                return Err(format!(
+                    "the {what} went back from {to} to {from} by itself"
+                ));
+            }
+        }
+        let (shuffle, repeat) = (self.app.shuffle_wanted, self.app.repeat_wanted);
+        if self.tapped.0 == Some(shuffle) {
+            (self.tapped.0, self.pinned.0) = (None, Some(shuffle));
+        }
+        if self.tapped.1 == Some(repeat) {
+            (self.tapped.1, self.pinned.1) = (None, Some(repeat));
+        }
+        if self.pinned.0.is_some_and(|pinned| pinned != shuffle) {
+            return Err(format!("Shuffle turned {} by itself", on_off(shuffle)));
+        }
+        if self.pinned.1.is_some_and(|pinned| pinned != repeat) {
+            return Err(format!("Repeat turned to {repeat:?} by itself"));
         }
         Ok(())
     }
@@ -1511,7 +1699,16 @@ impl<'a> Session<'a> {
                     self.commands_until = at;
                     self.later(at, Due::Change(request));
                 }
-                // Covers, names, Liked: nothing the queue waits for.
+                ApiRequest::Contains { .. } if self.undone => {
+                    let at = self.now + self.delay() / 2;
+                    self.later(at, Due::Ask(request));
+                }
+                // Its own lane: Liked Songs are not the player.
+                ApiRequest::SetSaved { .. } if self.undone => {
+                    let at = self.now + self.delay();
+                    self.later(at, Due::Change(request));
+                }
+                // Covers, names: nothing the queue waits for.
                 _ => {}
             }
         }
@@ -1649,7 +1846,9 @@ impl<'a> Session<'a> {
             | Act::Reopen
             | Act::ReopenByPhone
             | Act::Refuse
-            | Act::Limit(_) => false,
+            | Act::Limit(_)
+            | Act::Tap(_)
+            | Act::Like => false,
             Act::Add(_) | Act::AddMany(_) | Act::AddRelinked | Act::Elsewhere(_) => {
                 self.shown().is_none_or(|rows| rows != told.listed())
             }
@@ -1801,6 +2000,10 @@ impl<'a> Session<'a> {
                 self.reports.push(self.now + 5 + self.now * 7 % 60);
             }
         }
+        let was = self.past.last().map(|(_, before, _)| before.shuffle);
+        if self.started && was.is_some_and(|was| was != told.shuffle) {
+            self.shuffle_was.push((self.now, !told.shuffle));
+        }
         self.past.push((self.now, told, position));
         if self.past.len() > 64 {
             self.past.remove(0);
@@ -1829,6 +2032,15 @@ impl<'a> Session<'a> {
         (told.clone(), *position)
     }
 
+    /// The Shuffle Spotify remembers for the account: the one from before
+    /// the last change, until it catches up.
+    fn remembered(&self) -> bool {
+        match self.shuffle_was.last() {
+            Some((at, was)) if self.now - at < REMEMBERED_AFTER => *was,
+            _ => self.player.told().shuffle,
+        }
+    }
+
     fn ask(&mut self, request: ApiRequest) {
         let lag = if self.calm || self.player.mixed.is_some() || !self.dice.one_in(4) {
             0
@@ -1839,6 +2051,7 @@ impl<'a> Session<'a> {
         let lost = !self.calm && self.dice.one_in(12);
         let twice = self.dice.one_in(15);
         let failed = || ApiError::Network("the answer was lost".into());
+        let mut late = 0;
         let responses: Vec<ApiResponse> = match request {
             ApiRequest::Queue { seq } => {
                 // Spotify never takes back what it has said already.
@@ -1867,10 +2080,47 @@ impl<'a> Session<'a> {
                 };
                 std::iter::repeat_with(answer).take(2).collect()
             }
+            ApiRequest::Contains { uris } => {
+                let result = if lost {
+                    Err(failed())
+                } else {
+                    Ok(uris
+                        .iter()
+                        .map(|uri| self.liked.contains(&known(uri)))
+                        .collect())
+                };
+                let answer = || ApiResponse::Contains {
+                    uris: uris.clone(),
+                    result: result.clone(),
+                };
+                std::iter::repeat_with(answer).take(2).collect()
+            }
             ApiRequest::PlaybackState { seq } => {
-                self.asked_state = self.asked_state.max(seen);
-                let (told, then) = self.recall(self.asked_state);
-                let position = if lag == 0 {
+                // Just after a play Spotify may still tell of the moment
+                // before it, and of the Shuffle it remembers for the account,
+                // until it has told of the play once.
+                let landed = self
+                    .landed
+                    .filter(|(at, _)| self.now - at < STALE_FOR && *at > self.asked_state);
+                let stale = landed.filter(|_| self.always_stale || self.dice.one_in(3));
+                let remembered = landed
+                    .filter(|_| self.player.mixed.is_none())
+                    .filter(|_| self.always_stale || self.dice.one_in(3))
+                    .map(|_| self.remembered());
+                let (mut told, then) = match stale {
+                    Some((_, before)) => {
+                        late = self.dice.below(1_500) as u64;
+                        self.recall(before)
+                    }
+                    None => {
+                        self.asked_state = self.asked_state.max(seen);
+                        self.recall(self.asked_state)
+                    }
+                };
+                if let Some(remembered) = remembered {
+                    told.shuffle = remembered;
+                }
+                let position = if lag == 0 && stale.is_none() {
                     self.player.position(self.now)
                 } else {
                     then
@@ -1913,7 +2163,7 @@ impl<'a> Session<'a> {
         };
         // Now and then the same answer comes twice.
         for response in responses.into_iter().take(1 + usize::from(twice)) {
-            let at = self.now + self.delay();
+            let at = self.now + self.delay() + late;
             self.later(at, Due::Answer(Box::new(response)));
         }
     }
@@ -1979,6 +2229,7 @@ impl<'a> Session<'a> {
                 self.say_local();
             }
             PlayerCommand::Load(spec) => {
+                self.landed = self.undone.then_some((now, now.saturating_sub(1)));
                 let (context, songs) = match &spec.context_uri {
                     Some(uri) if uri.starts_with("spotify:track:") => {
                         (Some(known(uri)), vec![known(uri)])
@@ -2083,7 +2334,8 @@ impl<'a> Session<'a> {
                 ..
             } => {
                 self.plays_on(device_id);
-                self.start(request, false);
+                self.landed = self.undone.then_some((now, now.saturating_sub(1)));
+                self.start(request, None);
                 play(Ok(()))
             }
             ApiRequest::ShufflePlay {
@@ -2093,8 +2345,23 @@ impl<'a> Session<'a> {
                 ..
             } => {
                 self.plays_on(device_id);
-                self.start(request, shuffle);
+                self.landed = self.undone.then_some((now, now.saturating_sub(1)));
+                self.start(request, Some(shuffle));
                 play(Ok(()))
+            }
+            ApiRequest::SetSaved { uris, saved } => {
+                for uri in &uris {
+                    let song = known(uri);
+                    self.liked.retain(|liked| *liked != song);
+                    if saved {
+                        self.liked.push(song);
+                    }
+                }
+                ApiResponse::SavedChanged {
+                    uris,
+                    saved,
+                    result: Ok(()),
+                }
             }
             ApiRequest::QueueJump { index, uri, .. } => {
                 let song = known(&uri);
@@ -2248,8 +2515,16 @@ impl<'a> Session<'a> {
         true
     }
 
-    fn start(&mut self, request: PlayRequest, shuffle: bool) {
+    /// `shuffle` is what a Shuffle Play set first. A plain play keeps the
+    /// player's.
+    fn start(&mut self, request: PlayRequest, shuffle: Option<bool>) {
         let now = self.now;
+        // The play itself may bring back the Shuffle Spotify remembers.
+        let restores = self.undone
+            && self.player.mixed.is_none()
+            && (self.always_stale || self.dice.one_in(8));
+        let remembered = restores.then(|| self.remembered());
+        let kept = self.player.told().shuffle;
         let context = request.context_uri.as_deref().map(known);
         let songs: Vec<Song> = match context {
             Some(context) if request.uris.is_empty() => songs_of(context).to_vec(),
@@ -2278,6 +2553,7 @@ impl<'a> Session<'a> {
                 _ => Repeat::Off,
             };
             queued.into_iter().for_each(|row| line.add(row));
+            let shuffle = shuffle.unwrap_or(false);
             let mut mixed = MixedPlayer {
                 line,
                 context,
@@ -2299,10 +2575,20 @@ impl<'a> Session<'a> {
         }
         // After reopening, too: the app still holds those of a mixed queue.
         self.files_may_go |= self.mode == Mode::Mixed;
-        if self.player.mixed.take().is_some() {
+        if let Some(previous) = self.player.mixed.take() {
+            if self.undone {
+                // The mixed queue hands Soloist back its own options.
+                let spotify = &mut self.player.spotify;
+                spotify.shuffle = previous.shuffle;
+                spotify.repeat_context = previous.line.repeat == Repeat::Context;
+                spotify.repeat_track = previous.line.repeat == Repeat::Track;
+            }
             self.old_go_last = true;
             self.later(now + 5, Due::MixedPlayback(false));
         }
+        // Assumed before: a plain play turns Shuffle off.
+        let kept = kept && self.undone;
+        let shuffle = remembered.or(shuffle).unwrap_or(kept);
         let modes = (shuffle, self.player.told().repeat);
         self.player
             .spotify
@@ -2413,6 +2699,7 @@ impl<'a> Session<'a> {
     // The listener's side
 
     fn act(&mut self, act: Act) -> Outcome {
+        let before = self.facts();
         let rows = self.shown().unwrap_or_default();
         let queued = self.app.queued_rows_len();
         let label = |song: Song| short(song).to_string();
@@ -2717,10 +3004,62 @@ impl<'a> Session<'a> {
             Act::Limit(roll) => {
                 self.limited_until = self.now + 5_000 + 1_800 * roll as u64;
             }
+            Act::Tap(roll) => self.tap(roll),
+            Act::Like => {
+                if let Some(song) = self.playing_shown().filter(|song| !is_local(song)) {
+                    // The heart asked whether the song is liked when it
+                    // came on screen.
+                    self.app.request_contains(vec![song.into()]);
+                    self.collect();
+                    self.liked_song = Some(song);
+                    self.apply(Action::ToggleSaved(song.into()));
+                }
+            }
         }
         self.collect();
         self.note(|session| format!("         app: {}", session.screen()));
+        self.hold(act, before);
         self.look()
+    }
+
+    /// Shuffle or Repeat changed on a phone. Assumed: not within the five
+    /// seconds after the listener set it here, when the app takes any change
+    /// for the echo of its own.
+    fn tap(&mut self, roll: usize) {
+        let quiet = |at: Option<Instant>| at.is_none_or(|at| at.elapsed() > Duration::from_secs(6));
+        let spotify = &mut self.player.spotify;
+        if self.player.mixed.is_some() || spotify.current.is_none() {
+            return;
+        }
+        if roll.is_multiple_of(2) {
+            if !quiet(self.app.shuffle_set_at) {
+                return;
+            }
+            let on = !spotify.shuffle;
+            spotify.set_shuffle(on, &mut self.dice);
+            self.tapped.0 = Some(on);
+            self.pinned.0 = None;
+            self.gone.clear();
+        } else {
+            if !quiet(self.app.repeat_set_at) {
+                return;
+            }
+            let modes = [RepeatMode::Off, RepeatMode::Context, RepeatMode::Track];
+            let now = self.player.told().repeat;
+            let next = modes[(modes.iter().position(|mode| *mode == now).unwrap_or(0) + 1) % 3];
+            self.player.spotify.set_repeat(next);
+            self.tapped.1 = Some(next);
+            self.pinned.1 = None;
+            self.gone.clear();
+        }
+        self.unsure = true;
+        self.note(|_| "  phone: tapped".into());
+        self.remember();
+        if self.mode == Mode::BuiltIn {
+            self.say_local();
+        } else if self.player.device == OWN {
+            self.later(self.now + 20, Due::SoloistChanged);
+        }
     }
 
     fn apply(&mut self, action: Action) {
@@ -2891,6 +3230,11 @@ impl<'a> Session<'a> {
         self.gone_back = false;
         self.was_loaded = self.app.queue.get().is_some();
         self.added_at.clear();
+        // The app opens on what it saved.
+        self.held.clear();
+        self.pinned = (None, None);
+        self.tapped = (None, None);
+        self.landed = None;
     }
 
     /// Everything on its way arrives, and nothing else happens for a while.
@@ -2925,6 +3269,17 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         let told = self.player.told();
+        if self.undone
+            && (told.shuffle, told.repeat) != (self.app.shuffle_wanted, self.app.repeat_wanted)
+        {
+            return Err(format!(
+                "the app shows Shuffle {} and Repeat {:?}, the player plays Shuffle {} and Repeat {:?}",
+                on_off(self.app.shuffle_wanted),
+                self.app.repeat_wanted,
+                on_off(told.shuffle),
+                told.repeat
+            ));
+        }
         let hand = told.hand();
         // The rows may not have told which of the same songs started.
         let most = self.starting.min(self.wanted.len());
@@ -3049,6 +3404,10 @@ fn replaces(request: &ApiRequest) -> bool {
     )
 }
 
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
 fn brief(value: &impl std::fmt::Debug) -> String {
     let text = format!("{value:?}");
     let end = text.find("local_playlist").unwrap_or(text.len());
@@ -3092,6 +3451,7 @@ fn play(
     root: &std::path::Path,
     ctx: &egui::Context,
     log: bool,
+    always_stale: bool,
 ) -> Result<(), (String, Vec<String>)> {
     // A folder of its own: the last app may still be writing to the others.
     static FOLDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3099,6 +3459,8 @@ fn play(
     let root = &root.join(folder.to_string());
     let mut session = Session::new(mode, root, ctx);
     session.log = log.then(Vec::new);
+    session.always_stale = always_stale;
+    session.undone |= always_stale;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run(script)))
         .unwrap_or_else(|panic| {
             let text = panic
@@ -3128,7 +3490,7 @@ fn shrink(
         while at < script.len() {
             let mut fewer = script.clone();
             fewer.drain(at..(at + size).min(script.len()));
-            if play(mode, &fewer, root, ctx, false).is_err() {
+            if play(mode, &fewer, root, ctx, false, false).is_err() {
                 script = fewer;
                 dropped = true;
             } else {
@@ -3141,6 +3503,12 @@ fn shrink(
             return script;
         }
     }
+}
+
+/// `QUEUE_SIM_UNDONE=1` adds what may undo the listener's choices, and
+/// checks that nothing does. Off by default until the app passes it.
+fn undone() -> bool {
+    std::env::var("QUEUE_SIM_UNDONE").is_ok_and(|on| on != "0")
 }
 
 fn number(name: &str) -> Option<u64> {
@@ -3201,8 +3569,8 @@ fn listen(mode: Mode, name: &str) {
                     if seed >= first + sessions || failures.lock().unwrap().len() >= most {
                         break;
                     }
-                    let steps = script(seed);
-                    let Err(whole) = play(mode, &steps, &root, &ctx, true) else {
+                    let steps = script(seed, undone());
+                    let Err(whole) = play(mode, &steps, &root, &ctx, true, false) else {
                         continue;
                     };
                     let steps = if std::env::var("QUEUE_SIM_SHRINK").is_ok_and(|on| on == "0") {
@@ -3210,7 +3578,9 @@ fn listen(mode: Mode, name: &str) {
                     } else {
                         shrink(mode, steps, &root, &ctx)
                     };
-                    let (error, log) = play(mode, &steps, &root, &ctx, true).err().unwrap_or(whole);
+                    let (error, log) = play(mode, &steps, &root, &ctx, true, false)
+                        .err()
+                        .unwrap_or(whole);
                     failures.lock().unwrap().push((seed, steps, error, log));
                 }
                 let _ = std::fs::remove_dir_all(&root);
@@ -3249,4 +3619,48 @@ fn soloist_keeps_every_promise_about_the_queue() {
 #[test]
 fn the_mixed_queue_keeps_every_promise_about_the_queue() {
     listen(Mode::Mixed, "mixed");
+}
+
+/// Shuffle is on when a song of another playlist starts. Spotify answers
+/// late, with the moment before the play and with the Shuffle it remembers
+/// for the account, which is off. Seen once as Shuffle going off by itself
+/// two seconds later, with Next up down to the playlist's last rows.
+fn shuffle_survives_a_start_in_another_playlist(mode: Mode) {
+    let step = |act, then, luck| Step { act, then, luck };
+    // A plain playlist, then the album, or with local files the mixed one.
+    let (first, other) = if mode == Mode::Mixed { (5, 0) } else { (0, 3) };
+    let script = [
+        step(Act::Start(first, 0), 800, 11),
+        step(Act::ToggleShuffle, 9_000, 12),
+        step(Act::Start(other, 1), 2_000, 13),
+        step(Act::Wait, 6_000, 14),
+        step(Act::ShufflePlay(0), 9_000, 15),
+        step(Act::Start(3, 2), 2_000, 16),
+        step(Act::Next, 6_000, 17),
+    ];
+    let root = std::env::temp_dir().join(format!(
+        "spotifast-queue-sim-clip-{mode:?}-{}",
+        std::process::id()
+    ));
+    let outcome = play(mode, &script, &root, &egui::Context::default(), true, true);
+    let _ = std::fs::remove_dir_all(&root);
+    if let Err((error, log)) = outcome {
+        panic!("{mode:?}: {error}\nlog:\n{}", log.join("\n"));
+    }
+}
+
+#[test]
+fn shuffle_survives_a_start_in_another_playlist_on_the_built_in_player() {
+    shuffle_survives_a_start_in_another_playlist(Mode::BuiltIn);
+}
+
+#[test]
+#[ignore = "Soloist plays the remembered Shuffle, and the app neither sends its own again nor keeps showing it"]
+fn shuffle_survives_a_start_in_another_playlist_on_soloist() {
+    shuffle_survives_a_start_in_another_playlist(Mode::Soloist);
+}
+
+#[test]
+fn shuffle_survives_a_start_in_another_playlist_on_the_mixed_queue() {
+    shuffle_survives_a_start_in_another_playlist(Mode::Mixed);
 }
