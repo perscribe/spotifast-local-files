@@ -13941,9 +13941,12 @@ impl App {
         }
         if shuffle_first {
             self.shuffle_wanted = true;
-            self.shuffle_set_at = Some(Instant::now());
             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         }
+        // Every start tells the player the shuffle wanted. A new context
+        // can report the account's shuffle from before for a while; that
+        // is the player catching up, never the listener changing it.
+        self.shuffle_set_at = Some(Instant::now());
         let shuffle = shuffle_first || self.shuffle_wanted;
         if request.offset_uri.is_none()
             && request.offset_position.is_none()
@@ -38733,6 +38736,45 @@ mod tests {
             seq: app.remote_poll_seq,
             result: Ok(Some(phone_snapshot(song).state)),
         });
+    }
+
+    /// Shuffle on, a song started in another playlist on the phone: the
+    /// phone reports the shuffle from before the play for a while, off as
+    /// the account last had it. That is the phone catching up, not the
+    /// listener turning shuffle off, however long ago shuffle was chosen.
+    #[test]
+    fn a_start_in_another_context_keeps_the_shuffle_chosen() {
+        let mut app = headless_app();
+        phone_playing(&mut app, "spotify:track:a");
+        if let Some(remote) = app.remote.as_mut() {
+            remote.state.shuffle_state = true;
+        }
+        app.shuffle_wanted = true;
+        app.shuffle_set_at = None;
+        app.start_play(
+            PlayRequest {
+                context_uri: Some("spotify:playlist:other".into()),
+                offset_uri: Some("spotify:track:b".into()),
+                ..Default::default()
+            },
+            false,
+        );
+        for _ in 0..3 {
+            phone_answers(&mut app, "spotify:track:a");
+            assert!(app.shuffle_wanted, "shuffle stays as chosen");
+        }
+        // Long after, a change on the phone is the listener's again.
+        app.shuffle_set_at = Some(Instant::now() - Duration::from_secs(6));
+        let mut shuffled = phone_snapshot("spotify:track:b").state;
+        shuffled.shuffle_state = true;
+        app.remote_poll_seq += 1;
+        app.remote_poll_pending = true;
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(shuffled)),
+        });
+        phone_answers(&mut app, "spotify:track:b");
+        assert!(!app.shuffle_wanted, "a later tap on the phone counts");
     }
 
     /// A song double-clicked for a phone shows at once, waiting. When

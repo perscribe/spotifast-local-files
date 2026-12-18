@@ -104,6 +104,10 @@ struct Playing {
     repeat_track_set: bool,
     /// When Spotifast last changed Soloist's shuffle or repeat.
     options_sent: Instant,
+    /// Whether Soloist has reported the shuffle and repeat it was last told
+    /// since. Until it has, a different report is Soloist yet to take them,
+    /// or a play putting back the account's own, never a tap on the phone.
+    options_seen: bool,
     /// A start Soloist has not confirmed yet: the position to settle at
     /// (options, seek, pause) once the song is heard.
     pending_settle: Option<u32>,
@@ -355,6 +359,7 @@ impl Controller {
             held: Vec::new(),
             repeat_track_set: true,
             options_sent: Instant::now(),
+            options_seen: false,
             pending_settle: None,
             start_attempts: 0,
             skips: 0,
@@ -659,7 +664,7 @@ impl Playing {
             self.soloist
                 .control(json!({"command":"set_shuffle", "enabled":false}))
                 .await?;
-            self.options_sent = Instant::now();
+            self.options_told();
             let requested_at = Instant::now();
             let handed = self.play_run(&uri).await;
             if handed.is_none() {
@@ -691,11 +696,22 @@ impl Playing {
         Ok(())
     }
 
+    /// Notes that Soloist was just told its shuffle and repeat.
+    fn options_told(&mut self) {
+        self.options_sent = Instant::now();
+        self.options_seen = false;
+    }
+
     /// Applies the options, seek and pause once Soloist plays the song.
     async fn settle_start(&mut self, position: u32) -> Result<()> {
         self.pending_settle = None;
         // Apply these after the new context has loaded: a play command
-        // can otherwise overwrite options and an early seek.
+        // can otherwise overwrite options and an early seek. A new context
+        // starts with the shuffle Spotify remembers for the account, which
+        // this queue, shuffled by itself, never wants.
+        self.soloist
+            .control(json!({"command":"set_shuffle", "enabled":false}))
+            .await?;
         self.soloist
             .control(json!({"command":"set_repeat_context", "enabled":false}))
             .await?;
@@ -703,7 +719,7 @@ impl Playing {
         self.soloist
             .control(json!({"command":"set_repeat_track", "enabled":self.repeat_track_set}))
             .await?;
-        self.options_sent = Instant::now();
+        self.options_told();
         if position > 0 {
             let deadline = Instant::now() + START_INLINE;
             self.soloist
@@ -987,7 +1003,7 @@ impl Playing {
                 .control(json!({"command":"set_repeat_track", "enabled":hold}))
                 .await?;
             self.repeat_track_set = hold;
-            self.options_sent = Instant::now();
+            self.options_told();
         }
         Ok(())
     }
@@ -1080,14 +1096,33 @@ impl Playing {
     /// the phone. Soloist plays the list as handed, so its own shuffle and
     /// repeat go back to what this queue needs, and the queue changes.
     async fn adopt_options(&mut self, state: &PlaybackState) -> Result<bool> {
-        if self.options_sent.elapsed() < OPTIONS_SETTLE || !self.confirmed {
-            return Ok(false);
-        }
         let held = if self.repeat_track_set {
             "track"
         } else {
             "off"
         };
+        if !self.options_seen {
+            // Only a change after Soloist showed what it was told is the
+            // listener's. Before that, tell it again now and then.
+            if !state.shuffle_state && state.repeat_state == held {
+                self.options_seen = true;
+            } else if self.confirmed && self.options_sent.elapsed() >= OPTIONS_SETTLE {
+                self.soloist
+                    .control(json!({"command":"set_shuffle", "enabled":false}))
+                    .await?;
+                self.soloist
+                    .control(json!({"command":"set_repeat_context", "enabled":false}))
+                    .await?;
+                self.soloist
+                    .control(json!({"command":"set_repeat_track", "enabled":self.repeat_track_set}))
+                    .await?;
+                self.options_told();
+            }
+            return Ok(false);
+        }
+        if self.options_sent.elapsed() < OPTIONS_SETTLE || !self.confirmed {
+            return Ok(false);
+        }
         let shuffle = state.shuffle_state;
         let repeat = (state.repeat_state != held).then_some(match state.repeat_state.as_str() {
             "context" => Repeat::Context,
@@ -1116,7 +1151,7 @@ impl Playing {
         } else {
             self.sync_hold().await?;
         }
-        self.options_sent = Instant::now();
+        self.options_told();
         Ok(true)
     }
 
@@ -2000,6 +2035,9 @@ mod tests {
         /// Answers Soloist will still miss.
         miss: usize,
         paused: bool,
+        /// The shuffle Spotify remembers for the account, which a play of a
+        /// new song puts back.
+        account_shuffle: bool,
     }
 
     async fn fake_soloist(
@@ -2037,6 +2075,7 @@ mod tests {
                                 "play" if command["uri"].is_null() => state.paused = false,
                                 "play" => {
                                     state.paused = false;
+                                    state.shuffle = state.account_shuffle;
                                     let uri = command["uri"].as_str().unwrap();
                                     if state.refuse != Some(uri) {
                                         state.uri = uri.to_owned();
@@ -2568,14 +2607,16 @@ mod tests {
             panic!("a stale removal must fail");
         };
 
-        // Shuffle tapped on the phone turns this queue's shuffle on, and
-        // Soloist's own goes back off.
+        // Shuffle tapped on the phone, once Soloist showed what it was told,
+        // turns this queue's shuffle on, and Soloist's own goes back off.
+        wait_until(&controller, |playing| playing.options_seen).await;
         controller.0.lock().await.as_mut().unwrap().options_sent = Instant::now() - OPTIONS_SETTLE;
         fake.lock().unwrap().shuffle = true;
         wait_until(&controller, |playing| playing.shuffle).await;
         assert!(!fake.lock().unwrap().shuffle);
 
         // Repeat chosen on the phone is the listener's repeat.
+        wait_until(&controller, |playing| playing.options_seen).await;
         controller.0.lock().await.as_mut().unwrap().options_sent = Instant::now() - OPTIONS_SETTLE;
         fake.lock().unwrap().repeat = "context";
         wait_until(&controller, |playing| {
@@ -2587,6 +2628,53 @@ mod tests {
             "track",
             "Soloist holds the last song"
         );
+
+        controller.reserve();
+        controller.stop().await;
+        server.abort();
+    }
+
+    /// A mixed playlist started while Spotify remembers shuffle on for the
+    /// account, as when the playlist before was shuffled on Soloist: the play
+    /// puts that shuffle back after Soloist was told off. Soloist reporting it
+    /// is no tap on the phone. The queue keeps the shuffle the listener chose
+    /// and Soloist is told off again; a later tap still counts.
+    #[tokio::test]
+    async fn a_play_that_puts_the_accounts_shuffle_back_is_not_a_tap() {
+        let songs: Vec<String> = (0..10).map(|id| format!("spotify:track:{id}")).collect();
+        let fake = fake_playing(&songs[0]);
+        fake.lock().unwrap().account_shuffle = true;
+        let (controller, server) = mixed_over(&fake, &songs, true).await;
+        controller.0.lock().await.as_mut().unwrap().shuffle(true);
+        wait_until(&controller, |playing| playing.options_seen).await;
+        assert!(
+            !fake.lock().unwrap().shuffle,
+            "told off once the song plays"
+        );
+
+        // Long after, Soloist still or again reports the account's shuffle
+        // before it has shown the one it was told.
+        for _ in 0..3 {
+            {
+                let mut guard = controller.0.lock().await;
+                let playing = guard.as_mut().unwrap();
+                playing.options_seen = false;
+                playing.options_sent = Instant::now() - OPTIONS_SETTLE;
+            }
+            fake.lock().unwrap().shuffle = true;
+            wait_until(&controller, |playing| playing.options_seen).await;
+            assert!(!fake.lock().unwrap().shuffle, "told off again");
+            let guard = controller.0.lock().await;
+            assert!(
+                guard.as_ref().unwrap().shuffle,
+                "the listener's shuffle stays"
+            );
+        }
+
+        // A tap on the phone once Soloist showed shuffle off is the listener's.
+        controller.0.lock().await.as_mut().unwrap().options_sent = Instant::now() - OPTIONS_SETTLE;
+        fake.lock().unwrap().shuffle = true;
+        wait_until(&controller, |playing| !playing.shuffle).await;
 
         controller.reserve();
         controller.stop().await;

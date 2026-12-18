@@ -8,6 +8,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 - **Local Files** is spelled like Spotify's, with its own green folder tile instead of a computer icon.
 - A song chosen for your phone or another device starts its clock as soon as Spotify says it started there.
 - **Playing on** names the device you switch to at once.
+- Starting a song in another playlist keeps shuffle on. It could turn off by itself about two seconds later, most often in a mixed playlist on Soloist.
 - Soloist plays at **Very high** (320 kbit/s) until you choose another audio quality. A quality you chose stays.
 
 ## 1.0.0
