@@ -916,6 +916,10 @@ pub struct App {
     /// Songs taken out of Playing next one by one, and when, used to
     /// reject a fetch that still has one right after the queued rows.
     queue_removed: Option<(std::collections::HashSet<String>, Instant)>,
+    /// Songs that left Playing next, and when: on this computer's player an
+    /// answer that still lists one under Next up, where the playlist has no
+    /// such song, was read before it left.
+    queue_left: Vec<(String, Instant)>,
     /// What the window's title bar says, as last set.
     window_title: String,
 
@@ -1814,6 +1818,7 @@ impl App {
             queue_reorder_pending: None,
             previous_pressed_at: None,
             queue_removed: None,
+            queue_left: Vec::new(),
             window_title: String::new(),
             library: Library::default(),
             liked_songs: crate::liked::LikedSongs::default(),
@@ -4797,6 +4802,7 @@ impl App {
         self.queue_shuffle_pending = None;
         self.queue_reorder_pending = None;
         self.queue_removed = None;
+        self.queue_left.clear();
         self.devices.clear();
         self.control_devices_stale = true;
         self.devices_fetched_at = None;
@@ -9867,7 +9873,10 @@ impl App {
     }
 
     fn remove_manual_queue_row(&mut self, index: usize) {
-        self.manual_queue.remove(index);
+        let uri = self.manual_queue.remove(index);
+        self.queue_left
+            .retain(|(_, at)| at.elapsed() < PLAYBACK_HOLD);
+        self.queue_left.push((uri, Instant::now()));
         self.pending_queue_adds.retain_mut(|addition| {
             if addition.manual_index == index {
                 return false;
@@ -9958,6 +9967,26 @@ impl App {
             })
         {
             return true;
+        }
+        // This computer's player lists under Next up only the playlist's
+        // songs and those queued in another app. One queued here that has
+        // left since, listed there though the playlist has no such song, is
+        // from an answer read before it left (Previous takes a queued song
+        // off the list).
+        if self.queue_locally_reorderable() {
+            let lead = Self::end_of_queued_rows(&fetched.queue, self.queued_by_hand());
+            let left = |uri: &str| {
+                let mut left = self.queue_left.iter();
+                left.any(|(song, at)| {
+                    at.elapsed() < PLAYBACK_HOLD && self.same_recording(song, uri)
+                })
+            };
+            if fetched.queue[lead..]
+                .iter()
+                .any(|item| left(item.uri()) && self.not_in_context(item.uri()))
+            {
+                return true;
+            }
         }
         // A cleared row still on top means the clear has not landed yet.
         if let Some((cleared, at)) = &self.queue_cleared
@@ -29542,6 +29571,53 @@ mod tests {
                     ]
         ));
         assert!(app.backend.take_player_commands().is_empty());
+    }
+
+    /// Next played the queued x, and Previous went back to a: librespot
+    /// drops a queued song it leaves. An answer read before Previous, and
+    /// arriving after one read since, listed x as the playlist's.
+    #[test]
+    fn a_late_answer_does_not_bring_back_a_queued_song_previous_left() {
+        let (a, b, c, x) = (
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:track:c",
+            "spotify:track:x",
+        );
+        let mut app = headless_app();
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: a.into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        let page = app.playlist_pages.entry("left".into()).or_default();
+        page.items.loaded_once = true;
+        page.items.next_offset = None;
+        page.items.total = Some(3);
+        page.items.items = [a, b, c]
+            .map(|song| PlaylistItem {
+                item: Some(queued_song(song)),
+                ..PlaylistItem::default()
+            })
+            .into();
+        app.assumed_context = Some(AssumedContext {
+            uri: "spotify:playlist:left".into(),
+            shuffle: None,
+            at: Instant::now(),
+        });
+        app.manual_queue = vec![x.into()];
+        app.queue = loaded_queue(a, &[x, b, c]);
+        // x started, and the step back left it.
+        app.consume_manual_queue_head(x);
+        answer_queue(&mut app, a, &[b, c]);
+        assert_eq!(rows_shown(&app), [b, c]);
+        answer_queue(&mut app, a, &[x, b, c]);
+        assert_eq!(rows_shown(&app), [b, c], "x is not the playlist's");
+        app.backend.shutdown();
     }
 
     /// A move rebuilds the local queue one song at a time. An answer that
