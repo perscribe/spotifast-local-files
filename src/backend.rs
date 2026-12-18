@@ -1036,6 +1036,9 @@ pub enum Command {
     },
     StoreLibraryCache(crate::account_cache::Cache<Vec<Playlist>>),
     StoreHomeCache(crate::account_cache::Cache<crate::model::HomeSnapshot>),
+    /// Ask Spotify for names in this language, or for the original names
+    /// with `None`. Caches written in another go (`crate::names`).
+    NameLanguage(Option<String>),
     /// Resolve the precise type of Web API singles through the streaming session.
     AlbumTypes(Vec<String>),
     /// Ask the streaming session which saved shows are audiobooks.
@@ -3123,6 +3126,9 @@ impl Worker {
                         }
                     }
                 }
+                Command::NameLanguage(language) => {
+                    self.ask_for_names(language.as_deref(), &cache_writes).await;
+                }
                 Command::AlbumTypes(uris) => self.fetch_album_types(uris),
                 Command::AudiobookShows(uris) => {
                     self.audiobook_lookup.extend(uris);
@@ -3811,6 +3817,45 @@ impl Worker {
         }
         self.emit(Event::Playback(LocalPlayback::Unavailable));
         self.emit(Event::Auth(AuthStatus::SignedOut));
+    }
+
+    /// Asks Spotify for names in `language` from now on. The saved song
+    /// lists, playlist list and Home hold names as they were read, so when
+    /// they were written in another language they go, and refill as the
+    /// lists are read again: a list never shows names from both. A marker
+    /// beside them says which language they hold; none, as every version
+    /// before this setting left, means the original names.
+    async fn ask_for_names(
+        &mut self,
+        language: Option<&str>,
+        cache_writes: &mpsc::Sender<PlaylistCacheJob>,
+    ) {
+        crate::names::set(language);
+        let key = crate::names::cache_key(language);
+        let marker = self.dirs.names_file();
+        let written = tokio::fs::read_to_string(&marker).await.unwrap_or_default();
+        if written.trim() == key {
+            return;
+        }
+        // Home's personalized shelves are kept in memory for ten minutes.
+        self.made_for_you = Arc::new(crate::made_for_you::MadeForYou::new(self.http.clone()));
+        self.new_releases = Arc::new(crate::new_releases::NewReleases::new(self.http.clone()));
+        for dir in self.dirs.account_snapshot_dirs() {
+            log_cache_removal(&dir, tokio::fs::remove_dir_all(&dir).await);
+        }
+        // Behind any page still being written, as on sign-out.
+        let purge = PlaylistCacheJob::Purge(self.dirs.playlist_cache_dir());
+        if cache_writes.send(purge).await.is_err() {
+            log::warn!("unable to remove the playlist caches: writer unavailable");
+        }
+        let bytes = key.as_bytes().to_vec();
+        let written = tokio::task::spawn_blocking(move || fastframe_file::write(&marker, bytes))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result);
+        if let Err(error) = written {
+            log::warn!("unable to record the names language of the caches: {error}");
+        }
     }
 
     // ---- local playback engine -------------------------------------------
@@ -8709,6 +8754,58 @@ mod authorization_tests {
             "a pending disk write blocked the command loop"
         );
         assert_eq!(read_playlist_manifest(&path).unwrap().snapshot, "old");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Saved lists hold names in the language they were read in. Asking
+    /// for another, or for the original names, removes them, so no list
+    /// mixes the two; asking again in the same keeps them. Caches from
+    /// before the setting hold the original names.
+    #[test]
+    fn caches_in_another_names_language_are_removed() {
+        let (runtime, worker, _events) = worker("names-language-caches");
+        let dirs = worker.dirs.clone();
+        let root = dirs.cache.parent().unwrap().to_path_buf();
+        let caches = [
+            dirs.library_cache_file("alice"),
+            dirs.home_cache_file("alice"),
+            dirs.liked_songs_cache_file("alice"),
+            dirs.account_playlist_cache_dir("alice").join("mix.json"),
+        ];
+        let fill = || {
+            for file in &caches {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"{}").unwrap();
+            }
+        };
+        let mut worker = Some(worker);
+        let mut ask = |language: Option<&str>| {
+            let mut current = worker.take().unwrap();
+            let (commands, receiver) = mpsc::unbounded_channel();
+            commands
+                .send(Command::NameLanguage(language.map(str::to_owned)))
+                .unwrap();
+            commands.send(Command::Shutdown).unwrap();
+            runtime.block_on(current.run(receiver));
+            worker = Some(current);
+        };
+        let kept = || caches.iter().filter(|file| file.exists()).count();
+
+        fill();
+        ask(None);
+        assert_eq!(kept(), caches.len(), "older caches hold original names");
+        ask(Some("en"));
+        assert_eq!(kept(), 0, "original names must not show as translated");
+        assert_eq!(std::fs::read_to_string(dirs.names_file()).unwrap(), "en");
+        fill();
+        ask(Some("en"));
+        assert_eq!(kept(), caches.len(), "the same language keeps its caches");
+        ask(Some("ja"));
+        assert_eq!(kept(), 0);
+        fill();
+        ask(None);
+        assert_eq!(kept(), 0, "translated names must not show as original");
+        assert_eq!(std::fs::read_to_string(dirs.names_file()).unwrap(), "");
         std::fs::remove_dir_all(root).unwrap();
     }
 

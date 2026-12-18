@@ -1873,9 +1873,27 @@ async fn metadata_tolerating(
     if asked.is_empty() {
         return Ok(HashMap::new());
     }
-    let response = session.spclient().get_extended_metadata(request).await?;
+    let response = named_metadata(session, request).await?;
     let market = Market::of(session);
     answers_tolerating(&asked, tolerated, response, Some(&market))
+}
+
+/// librespot's extended metadata read, asking for names in the listener's
+/// language as Spotify's own clients do (`crate::names`).
+async fn named_metadata(
+    session: &Session,
+    request: BatchedEntityRequest,
+) -> Result<BatchedExtensionResponse, librespot_core::Error> {
+    let bytes = session
+        .spclient()
+        .request_with_protobuf(
+            &reqwest::Method::POST,
+            "/extended-metadata/v0/extended-metadata",
+            Some(crate::names::headers()),
+            &request,
+        )
+        .await?;
+    Ok(BatchedExtensionResponse::parse_from_bytes(&bytes)?)
 }
 
 /// Where and on which plan this account listens, which decides whether a

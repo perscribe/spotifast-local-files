@@ -1574,6 +1574,9 @@ pub enum Action {
     SetTheme(crate::settings::ThemeChoice),
     /// Draw the interface in this language from the next frame on.
     SetLanguage(crate::settings::LanguageChoice),
+    /// Show Spotify's translated artist, song and album names, or the
+    /// original ones, and read the shown lists again in them.
+    SetTranslateNames(bool),
     OpenThemesFolder,
     SetCustomTheme(String),
     /// Follow system shows this palette file (or Spotifast's own with

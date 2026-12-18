@@ -81,11 +81,12 @@ async fn read_feed(session: &Session, http: &Http) -> Result<Vec<Album>, ApiErro
         .client_token()
         .await
         .map_err(|_| session_error())?;
-    let response = client
+    let request = client
         .post(ENDPOINT)
         .bearer_auth(&token.access_token)
         .header("client-token", &client_token)
-        .json(&query())
+        .json(&query());
+    let response = crate::names::ask(request)
         .send()
         .await
         .map_err(|error| ApiError::Network(error.without_url().to_string()))?;

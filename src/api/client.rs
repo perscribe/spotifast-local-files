@@ -498,14 +498,13 @@ impl ApiClient {
             .as_ref()
             .map(|base| format!("{base}/partner"))
             .unwrap_or(endpoint);
-        let response = self
+        let request = self
             .http_client()?
             .post(endpoint)
             .bearer_auth(bearer)
             .header("client-token", client_token)
-            .json(query)
-            .send()
-            .await?;
+            .json(query);
+        let response = crate::names::ask(request).send().await?;
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
             let seconds = response
@@ -604,6 +603,7 @@ impl ApiClient {
                 .request(method.clone(), &url)
                 .bearer_auth(&token)
                 .query(query);
+            request = crate::names::ask(request);
             if let Some(jpeg) = jpeg {
                 request = request
                     .header(reqwest::header::CONTENT_TYPE, "image/jpeg")
@@ -1419,6 +1419,39 @@ mod tests {
             "a slow network reply must not block another caller"
         );
         assert_eq!(second.unwrap().unwrap()["ok"], true);
+    }
+
+    /// Spotify names artists and songs in the language a read asks for, as
+    /// its own apps do; translation off asks for none, the original names.
+    #[tokio::test]
+    async fn names_are_asked_for_in_the_chosen_language_or_not_at_all() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for language in [Some("ja"), None] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = vec![0u8; 8192];
+                let read = socket.read(&mut bytes).await.unwrap();
+                let request = String::from_utf8_lossy(&bytes[..read]).to_ascii_lowercase();
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                request.lines().find_map(|line| {
+                    line.strip_prefix("accept-language:")
+                        .map(|value| value.trim().to_owned())
+                })
+            });
+            crate::names::set(language);
+            let client = client_with_token(Some(format!("http://{address}")), "token");
+            let sent = client.send(Method::GET, "/tracks/t1", &[], None).await;
+            crate::names::set(None);
+            sent.unwrap();
+            assert_eq!(server.await.unwrap().as_deref(), language, "{language:?}");
+        }
     }
 
     /// Only the shared app's "too many requests" counts towards suggesting a

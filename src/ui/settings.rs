@@ -1198,6 +1198,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let theme_guide = gettext(locale, "How to make a theme");
     let themes_folder = gettext(locale, "Open themes folder");
     let accent_from_art = gettext(locale, "Colour from album art");
+    let translate_names = gettext(locale, "Translated names");
     let sidebar_compact = gettext(locale, "Compact library sidebar");
     let tracklist_compact = gettext(locale, "Compact track list");
     let middle_click = gettext(locale, "Middle-click autoscroll");
@@ -1320,6 +1321,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ),
         pair_row(fastframe_theme::Base::Light),
         pair_row(fastframe_theme::Base::Dark),
+        RowText::new(
+            translate_names.clone(),
+            gettext(
+                locale,
+                "Show artist, song and album names as Spotify translates them into this language. Off shows the original names.",
+            ),
+        ),
     ];
     for index in [8, 9, 10] {
         appearance_rows[index].available &= visualizers;
@@ -1440,6 +1448,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 &appearance,
                 &appearance_rows[1],
                 |ui| language_picker(app, ui),
+            );
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &appearance,
+                &appearance_rows[13],
+                |ui| {
+                    let mut translate = app.settings.translate_names;
+                    if widgets::switch(ui, &palette, &translate_names, &mut translate).changed() {
+                        app.actions.push(Action::SetTranslateNames(translate));
+                    }
+                },
             );
             filtered_row(
                 ui,

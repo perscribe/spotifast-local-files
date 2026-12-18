@@ -1597,6 +1597,11 @@ impl App {
             waker.clone(),
             options.restore_sign_in,
         );
+        // Ahead of every read, so none asks in the wrong language and the
+        // caches are checked before they are shown.
+        backend.send(Command::NameLanguage(
+            settings.name_language().map(str::to_owned),
+        ));
         let locale = settings.language.resolve();
         let applied_proxy = if options.restore_sign_in {
             crate::settings::ProxyConfig::Invalid(
@@ -8681,6 +8686,40 @@ impl App {
             _ => {}
         }
         self.ensure_loaded(page);
+    }
+
+    /// Asks Spotify for names in the language Settings now gives, and reads
+    /// again what already shows names. The backend drops the saved lists
+    /// written in the old language; open playlists, Liked Songs, the
+    /// playlist list, Home, the queue and a search are read anew, and album
+    /// and artist pages when next opened.
+    fn reread_names(&mut self) {
+        self.backend.send(Command::NameLanguage(
+            self.settings.name_language().map(str::to_owned),
+        ));
+        if self.user_id().is_none() {
+            return;
+        }
+        self.album_pages.clear();
+        self.artist_pages.clear();
+        self.table_rows.clear();
+        let playlists: Vec<String> = self.playlist_pages.keys().cloned().collect();
+        for id in playlists {
+            self.reload(Page::Playlist(id));
+        }
+        self.load_playlists();
+        if self.home.requested {
+            self.load_home(true);
+        }
+        if self.liked_songs.cache_checked {
+            self.refresh_liked_songs();
+        }
+        if !self.queue.needs_load() {
+            self.refresh_queue(true);
+        }
+        if !self.search.committed.is_empty() {
+            self.reload(Page::Search);
+        }
     }
 
     fn poll_remote(&mut self, _immediate: bool) {
@@ -18703,10 +18742,21 @@ impl App {
                 self.apply_theme(ctx);
             }
             Action::SetLanguage(choice) => {
+                let names = self.settings.name_language();
                 self.settings.language = choice;
                 self.locale = choice.resolve();
                 self.mark_settings_dirty();
                 ctx.request_repaint();
+                if self.settings.name_language() != names {
+                    self.reread_names();
+                }
+            }
+            Action::SetTranslateNames(translate) => {
+                if self.settings.translate_names != translate {
+                    self.settings.translate_names = translate;
+                    self.mark_settings_dirty();
+                    self.reread_names();
+                }
             }
             Action::SetCustomTheme(filename) => {
                 if let Some(theme) = self.custom_themes.find(&filename) {
@@ -34526,6 +34576,67 @@ mod tests {
         );
         app.reveal_theme_changes = false;
         app
+    }
+
+    /// Turning translated names off, or changing the language they are
+    /// translated into, reads the open playlist and the playlist list again,
+    /// so no row keeps a name from before. The same language asks nothing.
+    #[test]
+    fn changing_how_names_are_shown_reads_the_open_lists_again() {
+        let mut app = test_app("names-reread");
+        let ctx = egui::Context::default();
+        app.user = Some(User {
+            id: "alice".into(),
+            ..Default::default()
+        });
+        app.network_reachable = true;
+        app.playlist_pages.insert(
+            "pl1".into(),
+            PlaylistPage {
+                playlist: Loadable::Loaded(Playlist {
+                    id: "pl1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        app.album_pages.insert("al1".into(), Default::default());
+        app.backend.take_sent_requests();
+        let reread = |sent: &[ApiRequest]| {
+            sent.iter()
+                .any(|request| matches!(request, ApiRequest::PlaylistItems { id, offset: 0, .. } if id == "pl1"))
+                && sent
+                    .iter()
+                    .any(|request| matches!(request, ApiRequest::MyPlaylists { .. }))
+        };
+
+        app.apply(Action::SetTranslateNames(false), &ctx);
+        assert!(!app.settings.translate_names);
+        assert_eq!(app.settings.name_language(), None);
+        assert!(reread(&app.backend.take_sent_requests()));
+        assert!(app.album_pages.is_empty(), "albums read again when opened");
+
+        // Off, the interface language says nothing about names.
+        app.apply(
+            Action::SetLanguage(crate::settings::LanguageChoice::Locale(
+                crate::i18n::Locale::Japanese,
+            )),
+            &ctx,
+        );
+        assert!(app.backend.take_sent_requests().is_empty());
+        app.apply(Action::SetTranslateNames(true), &ctx);
+        assert_eq!(app.settings.name_language(), Some("ja"));
+        assert!(reread(&app.backend.take_sent_requests()));
+        app.apply(Action::SetTranslateNames(true), &ctx);
+        assert!(app.backend.take_sent_requests().is_empty());
+        app.apply(
+            Action::SetLanguage(crate::settings::LanguageChoice::Locale(
+                crate::i18n::Locale::English,
+            )),
+            &ctx,
+        );
+        assert!(reread(&app.backend.take_sent_requests()));
+        app.backend.shutdown();
     }
 
     /// #1233: pages are made sure of on every frame. A playlist whose songs

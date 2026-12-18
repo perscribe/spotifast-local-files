@@ -216,7 +216,7 @@ async fn read_section(request: &Request<'_>, section: &str) -> Result<Vec<Playli
     let mut seen = HashSet::new();
     for page in 0..MAX_PAGES {
         let offset = page * PAGE_SIZE;
-        let response = request
+        let post = request
             .client
             .post(ENDPOINT)
             .bearer_auth(request.token)
@@ -227,7 +227,8 @@ async fn read_section(request: &Request<'_>, section: &str) -> Result<Vec<Playli
                 request.timezone,
                 request.context_token,
                 offset,
-            ))
+            ));
+        let response = crate::names::ask(post)
             .send()
             .await
             .map_err(|error| ApiError::Network(error.without_url().to_string()))?;

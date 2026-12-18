@@ -245,6 +245,12 @@ impl AppDirs {
         self.cache.join("home").join(account_file_name(account_id))
     }
 
+    /// Which language the names in the account caches are in: a language
+    /// tag, or empty (or missing) for Spotify's original names.
+    pub fn names_file(&self) -> PathBuf {
+        self.cache.join("names-language")
+    }
+
     /// The account snapshots the backend writes as it goes: the playlist
     /// list, Home and Liked Songs.
     pub fn account_snapshot_dirs(&self) -> [PathBuf; 3] {

@@ -42,6 +42,7 @@ mod mixed_playback;
 mod mixed_queue;
 pub mod model;
 pub mod motion;
+pub mod names;
 pub mod new_releases;
 pub mod notch;
 pub mod opener;

@@ -295,6 +295,10 @@ pub struct Settings {
     pub theme: ThemeChoice,
     /// The interface language; older files without it follow the system.
     pub language: LanguageChoice,
+    /// Ask Spotify for artist, song and album names in the interface
+    /// language, as its own apps and Soloist show them; off shows the
+    /// original names. Older files without it translate.
+    pub translate_names: bool,
     /// Filename selected from the local themes directory.
     pub custom_theme: Option<String>,
     /// Last accepted appearance, retained if its source file becomes unavailable.
@@ -532,6 +536,7 @@ impl Default for Settings {
             audio_cache_mb: 1024,
             theme: ThemeChoice::System,
             language: LanguageChoice::System,
+            translate_names: true,
             custom_theme: None,
             custom_theme_cache: None,
             system_theme_cache: None,
@@ -620,6 +625,12 @@ fn default_buffer_ms() -> u32 {
 }
 
 impl Settings {
+    /// The language Spotify is asked to name things in (`crate::names`), or
+    /// `None` for the original names.
+    pub fn name_language(&self) -> Option<&'static str> {
+        self.translate_names.then(|| self.language.resolve().tag())
+    }
+
     /// The local files folder, when one is set.
     pub fn local_files_folder(&self) -> Option<std::path::PathBuf> {
         self.local_files_folder
@@ -1188,6 +1199,33 @@ mod tests {
             Locale::English,
             "tests pin English"
         );
+    }
+
+    #[test]
+    fn names_are_translated_into_the_interface_language_unless_turned_off() {
+        use super::LanguageChoice;
+        use crate::i18n::Locale;
+        // Files from before the setting translate, and keep the rest.
+        let older: Settings = serde_json::from_value(serde_json::json!({"volume": 37})).unwrap();
+        assert!(older.translate_names);
+        assert_eq!(older.volume, 37);
+        assert!(Settings::default().translate_names);
+        assert_eq!(Settings::default().name_language(), Some("en"));
+        let japanese = Settings {
+            language: LanguageChoice::Locale(Locale::Japanese),
+            ..Default::default()
+        };
+        assert_eq!(japanese.name_language(), Some("ja"));
+        let original = Settings {
+            translate_names: false,
+            ..japanese
+        };
+        assert_eq!(original.name_language(), None);
+        let text = serde_json::to_string(&original).unwrap();
+        assert!(text.contains("\"translate_names\":false"));
+        let saved: Settings = serde_json::from_str(&text).unwrap();
+        assert!(!saved.translate_names);
+        assert_eq!(saved.name_language(), None);
     }
 
     #[test]
