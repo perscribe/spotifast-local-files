@@ -1,8 +1,12 @@
 # Builds, signs and publishes the Windows downloads (RELEASING.md). It runs
-#   - after CI passed on main, and goes on only when the version there is new;
+#   - for a push to main, and goes on only when the version there is new;
 #   - for a v* tag pushed by hand;
 #   - for an upstream update, called by local-files-upstream.yml;
 #   - by hand as a dry run: the same checks and files, and no release.
+#
+# The build starts at once, beside the checks: on main beside the CI run of
+# the same commit, otherwise beside this workflow's own call of CI. Nothing is
+# signed or published until those checks passed.
 #
 # Installed copies take a published release by themselves, so any job that
 # fails stops everything after it and the last release stays. The repository
@@ -11,11 +15,19 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
     branches: [main]
+    tags: ['v*']
+    # The same paths as CI's push trigger in local-files-ci.yml, whose run on
+    # the same commit this waits for; keep the two lists the same. GitHub
+    # applies no path filter to a tag.
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!docs/**'
+      - '!packaging/winget/**'
+      - '!LICENSE'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - 'packaging/release-notes/**'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -54,15 +66,6 @@ jobs:
   # Everything that can be wrong before a build, without spending a build.
   check:
     name: Version and notes
-    # A pull request from a fork may also come from a branch named main. Only a
-    # run for this repository's own main counts.
-    if: >-
-      github.event_name != 'workflow_run' || (
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event != 'pull_request' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository
-      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -77,7 +80,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/update-tree
@@ -87,7 +90,9 @@ jobs:
           head: ${{ inputs.head }}
       - id: mode
         env:
-          MODE: ${{ inputs.head && 'update' || github.event_name == 'workflow_run' && 'main' || github.event_name == 'push' && 'tag' || 'dry-run' }}
+          MODE: >-
+            ${{ inputs.head && 'update' || github.event_name == 'push' && github.ref_type == 'tag' && 'tag' ||
+            github.event_name == 'push' && 'main' || 'dry-run' }}
         run: |
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -102,7 +107,7 @@ jobs:
           python3 contrib/perscribe/release.py decide --repository "$GITHUB_REPOSITORY" \
             --mode "$MODE" --commit "$COMMIT" "--ref=$GITHUB_REF_NAME" "--switch=$SWITCH"
 
-  # After CI on main, that run was these same checks on this same commit.
+  # On main, CI's own run of the same commit is these checks: see ci below.
   test:
     name: Checks
     needs: check
@@ -114,14 +119,57 @@ jobs:
       update: ${{ inputs.update }}
       head: ${{ inputs.head }}
 
+  # The checks of a commit on main: CI ran for the same push. Waits for that
+  # run and passes only if it passed. Re-running failed CI jobs and then this
+  # run's failed jobs tries again with the same build.
+  ci:
+    name: CI on this commit
+    needs: check
+    if: needs.check.outputs.build == 'true' && needs.check.outputs.mode == 'main'
+    runs-on: ubuntu-latest
+    # Above CI's own longest path: 10 minutes on Linux, then 75 on Windows.
+    timeout-minutes: 120
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for CI to pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/local-files-ci.yml/runs?head_sha=$COMMIT&event=push&branch=main&per_page=1"
+          query='.workflow_runs[0] | if . == null then "missing" else "\(.status) \(.conclusion // "none") \(.html_url)" end'
+          start=$SECONDS
+          while :; do
+            # A failed request is asked again, like a run that is not done.
+            found=$(gh api "$runs" --jq "$query") || found=unknown
+            read -r status conclusion link <<< "$found"
+            if [ "$status" = completed ]; then
+              if [ "$conclusion" = success ]; then
+                echo "CI passed on $COMMIT: $link"
+                exit 0
+              fi
+              echo "::error::CI ended with '$conclusion' on $COMMIT ($link), so nothing is signed or published. After a later push cancelled it, that push's own run releases. Otherwise fix it, or re-run CI's failed jobs and then this run's."
+              exit 1
+            fi
+            if [ "$status" = missing ] && (( SECONDS - start > 15 * 60 )); then
+              echo "::error::No CI run started for $COMMIT. The path filters of local-files-ci.yml and local-files-release.yml must be the same."
+              exit 1
+            fi
+            if (( SECONDS - start > 110 * 60 )); then
+              echo "::error::CI did not finish on $COMMIT within 110 minutes ($link)."
+              exit 1
+            fi
+            echo "CI on $COMMIT: $status"
+            sleep 30
+          done
+
+  # Starts beside the checks rather than after them: the signing below waits
+  # for both.
   package:
     name: Build and package
-    needs: [check, test]
-    if: >-
-      !cancelled() && needs.check.outputs.build == 'true' && (
-        needs.test.result == 'success' ||
-        needs.test.result == 'skipped' && needs.check.outputs.mode == 'main'
-      )
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
@@ -133,7 +181,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
           persist-credentials: false
       - uses: ./.github/actions/update-tree
@@ -230,8 +278,13 @@ jobs:
   # the script and the public key come from main.
   sign:
     name: Sign
-    needs: [check, package]
-    if: "!cancelled() && needs.package.result == 'success' && needs.check.outputs.release != 'none'"
+    needs: [check, test, ci, package]
+    # The checks of this very commit passed: CI's run on main, otherwise test.
+    if: >-
+      !cancelled() && needs.package.result == 'success' && needs.check.outputs.release != 'none' && (
+        needs.check.outputs.mode == 'main' && needs.ci.result == 'success' ||
+        needs.check.outputs.mode != 'main' && needs.test.result == 'success'
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -239,7 +292,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -279,7 +332,7 @@ jobs:
       # token push upstream's history, which holds upstream's workflows.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           ssh-key: ${{ inputs.head != '' && secrets.UPSTREAM_PUSH_KEY || '' }}
           persist-credentials: ${{ inputs.head != '' }}

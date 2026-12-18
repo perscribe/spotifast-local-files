@@ -18,8 +18,9 @@ one can be withdrawn first. If several have, it takes the newest. If it merges w
 our patch version, writes the notes and changelog, and then, in this order:
 
 1. runs all checks of **CI** on the merged code, on Windows;
-2. builds the program, the MSI and the ZIP, and tests the package;
-3. signs `checksums.txt` and verifies the signature against
+2. at the same time, builds the program, the MSI and the ZIP, and tests the
+   package;
+3. once both passed, signs `checksums.txt` and verifies the signature against
    `assets/update-public-key.hex`;
 4. checks that the version is newer than every release and tag;
 5. puts the merge on `main` and publishes the release.
@@ -34,9 +35,11 @@ whole number of days; `0` does not wait, and anything else counts as 2. To take
 one release at once, run **Upstream** by hand and tick **Take the newest release
 without waiting**.
 
-**A new version of our own.** Push a commit to `main` with a new version. When
-**CI** passes, **Release** does steps 2 to 4 and publishes it. Pushes that do not
-change the version release nothing.
+**A new version of our own.** Push a commit to `main` with a new version.
+**Release** starts step 2 at once, while **CI** checks the same commit. Once that
+**CI** run passes, **Release** does steps 3 and 4 and publishes it; if it fails
+or is cancelled, nothing is signed or published. Pushes that do not change the
+version release nothing.
 
 ## The off switch
 
@@ -96,7 +99,7 @@ repository, and sends an email first. Turn it on again under Actions, Upstream.
 3. Put the full source on `main`. It shares no history with the patch-only
    `main` that was there, so this replaces that branch. Keep the old one under
    another name first.
-4. Wait for **CI** and then **Release**. Windows minutes count double while the
+4. Wait for **CI** and **Release**, which run side by side. Windows minutes count double while the
    repository is private.
 5. Download the MSI from the draft and try it on a real PC: play a Spotify song,
    a local file, and a playlist with both.
@@ -145,7 +148,8 @@ so it never needs changing.
 ## When something goes wrong
 
 - **A release failed half way.** Open the run and press **Re-run failed jobs**.
-  It never leaves a half-filled draft.
+  It never leaves a half-filled draft. If its **CI on this commit** job failed,
+  re-run **CI**'s failed jobs first and wait for them to pass.
 - **A bad release is out.** Fix it in a higher version: installed copies do not
   go back to a lower one. Until it is ready, delete the bad release on GitHub so
   no more copies take it, but keep its tag. Never move or reuse a published tag.
