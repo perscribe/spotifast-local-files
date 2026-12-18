@@ -937,6 +937,9 @@ pub struct App {
     /// Spotify's own queue, which may hold them back for minutes; the mixed
     /// queue takes its own at once.
     writes_before_mixed: HashSet<u64>,
+    /// When the last Queue answer arrived, the song it named as playing and
+    /// its rows: a jump held behind additions may have come true meanwhile.
+    last_queue_read: Option<(Instant, String, Vec<String>)>,
     /// What the window's title bar says, as last set.
     window_title: String,
 
@@ -1838,6 +1841,7 @@ impl App {
             queue_left: Vec::new(),
             queue_adds_withdrawn: Vec::new(),
             writes_before_mixed: HashSet::new(),
+            last_queue_read: None,
             window_title: String::new(),
             library: Library::default(),
             liked_songs: crate::liked::LikedSongs::default(),
@@ -4831,6 +4835,7 @@ impl App {
         self.queue_left.clear();
         self.queue_adds_withdrawn.clear();
         self.writes_before_mixed.clear();
+        self.last_queue_read = None;
         self.devices.clear();
         self.control_devices_stale = true;
         self.devices_fetched_at = None;
@@ -10844,6 +10849,10 @@ impl App {
                 if let Ok(fetched) = &mut result {
                     self.follow_relinked_rows(fetched);
                     self.drop_queue_padding(fetched);
+                    self.last_queue_read = fetched.currently_playing.as_ref().map(|item| {
+                        let rows = fetched.queue.iter().map(|row| row.uri().to_string());
+                        (Instant::now(), item.uri().to_string(), rows.collect())
+                    });
                 }
                 // Partial reads and read failures must preserve optimistic
                 // additions while Spotify is still accepting their writes.
@@ -13528,6 +13537,7 @@ impl App {
             .into_iter()
             .enumerate();
         let mut skipped = false;
+        let mut came_true = 0;
         while let Some((at, held)) = waiting.next() {
             if held.skips() {
                 let target = Target::Remote(held.device().cloned());
@@ -13540,16 +13550,30 @@ impl App {
                 }
                 skipped = true;
             }
+            let came = self.jump_came_true(&held);
             // With all additions answered the song is there.
             let open = &self.pending_queue_batches;
             self.skipped_to.extend(held.taken.filter(|song| {
                 let mut write = song.write.iter();
                 write.any(|(write, _)| open.contains_key(write))
             }));
+            if came {
+                // The song before ended and the clicked one plays, with
+                // the rows after it the click left: sent now, the jump
+                // would find another copy further on and skip those.
+                came_true += 1;
+                continue;
+            }
             if matches!(held.request, ApiRequest::QueueJump { .. }) {
                 self.note_songs_jumped_past();
             }
             self.send_waiting(held.request);
+        }
+        for _ in 0..came_true {
+            self.handle_api(ApiResponse::Remote {
+                action: RemoteAction::Play,
+                result: Ok(()),
+            });
         }
         if !skipped {
             return;
@@ -13568,6 +13592,33 @@ impl App {
             }
         }
         self.poll_remote_soon();
+    }
+
+    /// Whether a jump held behind additions is what plays already, as an
+    /// answer read since the click tells: its song, followed by the rows
+    /// queued by hand that the click left.
+    fn jump_came_true(&self, held: &HeldCommand) -> bool {
+        let ApiRequest::QueueJump { uri, .. } = &held.request else {
+            return false;
+        };
+        let Some((at, playing, rows)) = &self.last_queue_read else {
+            return false;
+        };
+        let Some(shown) = self.queue.get() else {
+            return false;
+        };
+        // Another song played at the click, so the clicked one has started
+        // since.
+        let jump = self.rows_taken.iter().rfind(|taken| taken.jump);
+        let before = jump.and_then(|taken| taken.playing.as_ref());
+        if before.is_none_or(|before| self.same_recording(before.uri(), uri)) {
+            return false;
+        }
+        let queued = &shown.queue[..self.queued_rows_len()];
+        *at > held.at
+            && self.same_recording(playing, uri)
+            && rows.len() >= queued.len()
+            && queued.iter().zip(rows).all(|(row, read)| row.uri() == read)
     }
 
     /// A jump goes out ahead of songs it passes over. Nothing can take those
@@ -29848,6 +29899,45 @@ mod tests {
         answer_mixed_queue(&mut app, current, &[mine, next], 1);
         assert_eq!(rows_shown(&app), [mine, next]);
         assert_eq!(app.manual_queue, [mine]);
+        app.backend.shutdown();
+    }
+
+    /// A click on the first of two queued copies waited for their additions,
+    /// and the song before ended meanwhile: the clicked copy played, with the
+    /// rest after it. Sent then, the jump went to the other copy and skipped
+    /// the row between.
+    #[test]
+    fn a_held_jump_that_came_true_is_not_sent() {
+        let (x, b, c) = ("spotify:track:x", "spotify:track:b", "spotify:track:c");
+        let (_ctx, mut app) = queued_on_soloist("jump-came-true", &[]);
+        app.mixed_playback = true;
+        for song in [x, b, x] {
+            app.queue_one(song.into(), song.into(), false);
+        }
+        let writes: Vec<u64> = app.pending_queue_batches.keys().copied().collect();
+        assert!(!writes.is_empty());
+        app.play_queue_item(0, x.into());
+        assert_eq!(app.skips_after_adds.len(), 1, "the jump waits");
+        assert_eq!(rows_shown(&app), [b, x, c]);
+        app.backend.take_sent_requests();
+        // The song before ended: x plays from the queue.
+        answer_mixed_queue(&mut app, x, &[b, x, c], 2);
+        for request in writes {
+            app.handle_api(ApiResponse::QueueBatchAdded {
+                request,
+                added: 1,
+                result: Ok(()),
+            });
+        }
+        assert!(app.skips_after_adds.is_empty());
+        let sent = app.backend.take_sent_requests();
+        assert!(
+            !sent
+                .iter()
+                .any(|request| matches!(request, ApiRequest::QueueJump { .. })),
+            "{sent:?}"
+        );
+        assert_eq!(rows_shown(&app), [b, x, c]);
         app.backend.shutdown();
     }
 
