@@ -263,8 +263,9 @@ impl SlowAppBanner {
 pub struct Settings {
     /// Run the optional, separately downloaded Spotify Soloist player.
     pub soloist_enabled: bool,
-    /// Soloist's audio quality: `None` leaves Spotify's default, or 2 to 5
-    /// for Normal, High, Very high or Lossless.
+    /// Soloist's audio quality as chosen: `None` until a choice, which plays
+    /// Very high, 0 for Spotify's default, or 2 to 5 for Normal, High, Very
+    /// high or Lossless. Read it through `soloist_level`.
     pub soloist_quality: Option<u8>,
     /// Let Soloist normalize the volume of each song.
     pub soloist_normalize: bool,
@@ -707,6 +708,15 @@ impl Settings {
         pins
     }
 
+    /// The level Soloist plays at: `None` leaves Spotify's default.
+    pub fn soloist_level(&self) -> Option<u8> {
+        match self.soloist_quality {
+            None => Some(crate::soloist::quality::VERY_HIGH),
+            Some(crate::soloist::quality::SPOTIFY_DEFAULT) => None,
+            chosen => chosen,
+        }
+    }
+
     pub fn load(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -1063,6 +1073,17 @@ impl ManualProxy {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn soloist_plays_very_high_until_a_quality_is_chosen() {
+        let unset: Settings = serde_json::from_str(r#"{"soloist_quality":null}"#).unwrap();
+        assert_eq!(unset.soloist_level(), Some(4));
+        assert_eq!(Settings::default().soloist_level(), Some(4));
+        let spotify: Settings = serde_json::from_str(r#"{"soloist_quality":0}"#).unwrap();
+        assert_eq!(spotify.soloist_level(), None);
+        let lossless: Settings = serde_json::from_str(r#"{"soloist_quality":5}"#).unwrap();
+        assert_eq!(lossless.soloist_level(), Some(5));
+    }
+
     use super::Settings;
 
     #[test]

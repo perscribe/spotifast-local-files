@@ -1,6 +1,10 @@
 use std::path::Path;
 
 pub const LEVELS: [u8; 4] = [2, 3, 4, 5];
+/// The level a listener gets until they choose: Very high, 320 kbit/s.
+pub const VERY_HIGH: u8 = 4;
+/// What the settings file holds once a listener chooses Spotify's default.
+pub const SPOTIFY_DEFAULT: u8 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prefs {

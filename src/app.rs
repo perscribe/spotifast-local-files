@@ -2534,7 +2534,7 @@ impl App {
 
     fn soloist_prefs(&self) -> crate::soloist::quality::Prefs {
         crate::soloist::quality::Prefs {
-            quality: self.settings.soloist_quality,
+            quality: self.settings.soloist_level(),
             normalize: self.settings.soloist_normalize,
         }
     }

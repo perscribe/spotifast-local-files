@@ -1000,7 +1000,7 @@ pub(super) fn settings(
 
 fn quality_picker(app: &mut App, ui: &mut egui::Ui) {
     let locale = app.locale;
-    let current = app.settings.soloist_quality;
+    let current = app.settings.soloist_level();
     let choices = [
         (None, gettext(locale, "Spotify's default")),
         (Some(2), gettext(locale, "Normal")),
@@ -1022,7 +1022,8 @@ fn quality_picker(app: &mut App, ui: &mut egui::Ui) {
                     .clicked()
                     && current != *level
                 {
-                    app.settings.soloist_quality = *level;
+                    app.settings.soloist_quality =
+                        Some(level.unwrap_or(crate::soloist::quality::SPOTIFY_DEFAULT));
                     app.soloist_prefs_changed = Some(std::time::Instant::now());
                     app.actions.push(Action::SettingsChanged);
                 }

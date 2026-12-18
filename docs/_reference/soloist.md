@@ -161,7 +161,8 @@ does not expose playback preferences, but at startup Soloist reads the Spotify
 client's preference keys from its data folder. Before each start Spotifast writes
 `audio.play_bitrate_enumeration` and
 `audio.play_bitrate_non_metered_enumeration` for **Audio quality** (Normal,
-High, Very high or Lossless; **Spotify's default** writes neither), and
+High, Very high or Lossless, with Very high until a choice; **Spotify's
+default** writes neither), and
 `audio.normalize_v2` for **Normalize volume**, into `settings/prefs` and every
 `settings/Users/*/prefs`, keeping their other lines. A change in Settings
 restarts Soloist about half a second after the last one. Lossless needs an
