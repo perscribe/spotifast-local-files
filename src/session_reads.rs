@@ -214,7 +214,7 @@ pub async fn prerelease(
         }],
         ..Default::default()
     });
-    let response = session.spclient().get_extended_metadata(request).await?;
+    let response = named_metadata(session, request).await?;
     let mut page = None;
     for array in &response.extended_metadata {
         if array.extension_kind.enum_value() != Ok(ExtensionKind::PRERELEASE) {
@@ -1228,7 +1228,7 @@ pub async fn audiobook_shows(session: &Session, uris: &[String]) -> anyhow::Resu
     if request.entity_request.is_empty() {
         return Ok(Vec::new());
     }
-    let response = session.spclient().get_extended_metadata(request).await?;
+    let response = named_metadata(session, request).await?;
     Ok(audiobooks_in(&response))
 }
 
@@ -2032,7 +2032,7 @@ pub async fn album_tracks(session: &Session, albums: &[Album]) -> Result<Vec<Tra
     if request.entity_request.is_empty() {
         return Ok(Vec::new());
     }
-    let response = session.spclient().get_extended_metadata(request).await?;
+    let response = named_metadata(session, request).await?;
     let lists = album_track_lists(&response)?;
     let uris: Vec<SpotifyUri> = albums
         .iter()
