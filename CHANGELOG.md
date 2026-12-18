@@ -9,6 +9,11 @@ What changed in this modified version. Changes in Spotifast itself are in
 - A song chosen for your phone or another device starts its clock as soon as Spotify says it started there.
 - **Playing on** names the device you switch to at once.
 - Starting a song in another playlist keeps shuffle on. It could turn off by itself about two seconds later, most often in a mixed playlist on Soloist.
+- Soloist or a phone that reports the shuffle or repeat from before your choice is told yours again, instead of playing on without it.
+- On the built-in player, repeat changed from your phone shows in the app too.
+- A quick Like then Unlike no longer turns the heart back on.
+- A local file started in a mixed playlist shows as playing at once.
+- Queued songs are no longer lost or brought back when Spotify answers late after a move, a Previous, or a removal made while Spotify was busy.
 - Soloist plays at **Very high** (320 kbit/s) until you choose another audio quality. A quality you chose stays.
 - Artist, song and album names appear in your language everywhere, as Spotify translates them: 結束バンド is "kessoku band" in playlists, search and the queue too, as in the player bar. Turn off **Translated names** in Settings to see the original names.
 
