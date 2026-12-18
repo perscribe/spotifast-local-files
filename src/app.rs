@@ -10810,7 +10810,14 @@ impl App {
                 if result.is_ok() {
                     self.queue_cleared = None;
                     self.queue_shuffle_pending = None;
-                    self.queue_reorder_pending = None;
+                    // This computer's player takes a rebuilt queue one song
+                    // at a time, and an answer that agrees may still be from
+                    // before the clear: one read in between, arriving late,
+                    // would drop the songs still to come back. Until the
+                    // rebuild is old, the queued rows must lead every answer.
+                    if !self.queue_locally_reorderable() {
+                        self.queue_reorder_pending = None;
+                    }
                     self.queue_removed = None;
                     self.queue_started = None;
                 }
@@ -29537,6 +29544,41 @@ mod tests {
         assert!(app.backend.take_player_commands().is_empty());
     }
 
+    /// A move rebuilds the local queue one song at a time. An answer that
+    /// agreed came first, then one read halfway, with a single song back.
+    #[test]
+    fn a_late_answer_from_halfway_through_a_rebuild_keeps_every_queued_song() {
+        let (playing, ctx) = ("spotify:track:playing", "spotify:track:ctx");
+        let (one, two, three) = (
+            "spotify:track:one",
+            "spotify:track:two",
+            "spotify:track:three",
+        );
+        let mut app = headless_app();
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: playing.into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.manual_queue = [one, two, three].map(String::from).into();
+        app.queue = loaded_queue(playing, &[one, two, three, ctx]);
+        app.apply(
+            Action::MoveInQueue { from: 0, to: 3 },
+            &egui::Context::default(),
+        );
+        let moved = [two, three, one, ctx];
+        assert_eq!(rows_shown(&app), moved);
+        answer_queue(&mut app, playing, &moved);
+        assert_eq!(rows_shown(&app), moved);
+        answer_queue(&mut app, playing, &[two, ctx]);
+        assert_eq!(rows_shown(&app), moved, "the rebuild was not done");
+        app.backend.shutdown();
+    }
+
     /// Dragging a Playing next row on a mixed queue on our Soloist moves it,
     /// at once and in the backend, and never adds a second copy.
     #[test]
@@ -31197,7 +31239,9 @@ mod tests {
             result: Ok(resynced_response),
         });
         assert_eq!(app.queue_stale_retries, 0);
-        assert!(app.queue_reorder_pending.is_none());
+        // Still held: a later answer read halfway through the rebuild may
+        // yet arrive.
+        assert!(app.queue_reorder_pending.is_some());
         assert_eq!(queue_uris(&app).1, reordered);
     }
 
