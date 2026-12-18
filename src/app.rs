@@ -246,6 +246,13 @@ struct AssumedContext {
     at: Instant,
 }
 
+/// Library writes sent for one song and not yet answered, and the newest
+/// wish among them.
+struct SavedWrite {
+    wanted: bool,
+    outstanding: u32,
+}
+
 /// A track the interface shows before playback has reported its new state.
 ///
 /// Local engine events are ordered, so its next track report settles the
@@ -976,6 +983,9 @@ pub struct App {
 
     pub saved: HashMap<String, bool>,
     saved_pending: HashSet<String>,
+    /// Songs written while a contains read of them was out: that read tells
+    /// of the time before the write.
+    saved_asked_before_write: HashSet<String>,
     /// Spotify may expose one recording under several market-specific track
     /// URIs. Map those URIs to the recording identity returned by the API.
     track_recordings: HashMap<String, String>,
@@ -997,7 +1007,7 @@ pub struct App {
     /// Recording identities for which at least one known URI is saved.
     saved_recordings: HashSet<String>,
     /// Optimistic library writes that a stale contains response must not undo.
-    saved_writes: HashMap<String, bool>,
+    saved_writes: HashMap<String, SavedWrite>,
     pub accents: HashMap<String, Color32>,
     /// Each cover's colours, as read from the art, by the same URL.
     art_palettes: HashMap<String, Vec<[u8; 3]>>,
@@ -1848,6 +1858,7 @@ impl App {
             history_index: 0,
             saved: HashMap::new(),
             saved_pending: HashSet::new(),
+            saved_asked_before_write: HashSet::new(),
             track_recordings: HashMap::new(),
             recording_uris: HashMap::new(),
             playlist_availability: HashMap::new(),
@@ -2427,6 +2438,23 @@ impl App {
         }
         if self.recording_saved(&key) {
             self.saved_recordings.insert(key);
+        }
+    }
+
+    /// A library write on its way: until each one sent is answered, only
+    /// the newest wish may show, whatever order the answers come in.
+    fn note_saved_write(&mut self, uri: &str, saved: bool) {
+        let write = self
+            .saved_writes
+            .entry(uri.to_string())
+            .or_insert(SavedWrite {
+                wanted: saved,
+                outstanding: 0,
+            });
+        write.wanted = saved;
+        write.outstanding += 1;
+        if self.saved_pending.contains(uri) {
+            self.saved_asked_before_write.insert(uri.to_string());
         }
     }
 
@@ -4759,6 +4787,7 @@ impl App {
         self.confirmed_ep_albums.clear();
         self.saved.clear();
         self.saved_pending.clear();
+        self.saved_asked_before_write.clear();
         self.track_recordings.clear();
         self.recording_uris.clear();
         self.playlist_availability.clear();
@@ -11914,18 +11943,23 @@ impl App {
                 saved,
                 result,
             } => {
+                // Only an answer to the newest wish counts: a quick Like
+                // then Unlike may be answered in either order.
                 let current_uris: Vec<String> = uris
                     .iter()
                     .filter(|uri| {
                         self.saved_writes
                             .get(*uri)
-                            .is_none_or(|wanted| *wanted == saved)
+                            .is_none_or(|write| write.wanted == saved)
                     })
                     .cloned()
                     .collect();
                 for uri in &uris {
-                    if self.saved_writes.get(uri) == Some(&saved) {
-                        self.saved_writes.remove(uri);
+                    if let Some(write) = self.saved_writes.get_mut(uri) {
+                        write.outstanding = write.outstanding.saturating_sub(1);
+                        if write.outstanding == 0 {
+                            self.saved_writes.remove(uri);
+                        }
                     }
                 }
                 match result {
@@ -12005,12 +12039,17 @@ impl App {
                 }
             }
             ApiResponse::Contains { uris, result } => {
+                let mut overtaken = HashSet::new();
                 for uri in &uris {
                     self.saved_pending.remove(uri);
+                    if self.saved_asked_before_write.remove(uri) {
+                        overtaken.insert(uri.clone());
+                    }
                 }
                 if let Ok(flags) = result {
                     for (uri, flag) in uris.into_iter().zip(flags) {
-                        if !self.saved_writes.contains_key(&uri)
+                        if !overtaken.contains(&uri)
+                            && !self.saved_writes.contains_key(&uri)
                             && self.liked_songs.intent(&uri).is_none()
                         {
                             self.set_saved_state(uri, flag);
@@ -17502,7 +17541,7 @@ impl App {
             return;
         }
         self.set_saved_state(uri.clone(), saved);
-        self.saved_writes.insert(uri.clone(), saved);
+        self.note_saved_write(&uri, saved);
         if self.change_liked_song(&uri, saved) {
             self.sync_liked_songs();
             self.ensure_liked_songs();
@@ -18060,7 +18099,7 @@ impl App {
                 let mut changed_tracks = false;
                 for uri in &uris {
                     self.set_saved_state(uri.clone(), saved);
-                    self.saved_writes.insert(uri.clone(), saved);
+                    self.note_saved_write(uri, saved);
                     changed_tracks |= self.change_liked_song(uri, saved);
                 }
                 if changed_tracks {
@@ -49488,6 +49527,51 @@ mod tests {
             result: Ok(vec![false]),
         });
         assert_eq!(app.is_saved("spotify:track:new"), Some(true));
+    }
+
+    /// Like then Unlike quickly: the answers may come back in either order,
+    /// and the later answer to the Like must not turn the heart on again.
+    #[test]
+    fn a_late_answer_to_an_earlier_like_leaves_the_newest_choice() {
+        let mut app = headless_app();
+        let song = "spotify:track:quick";
+        app.set_saved(song.into(), true);
+        app.set_saved(song.into(), false);
+        app.handle_api(ApiResponse::SavedChanged {
+            uris: vec![song.into()],
+            saved: false,
+            result: Ok(()),
+        });
+        assert_eq!(app.is_saved(song), Some(false));
+        app.handle_api(ApiResponse::SavedChanged {
+            uris: vec![song.into()],
+            saved: true,
+            result: Ok(()),
+        });
+        assert_eq!(app.is_saved(song), Some(false), "the heart stays off");
+        assert!(app.saved_writes.is_empty(), "both writes are answered");
+        app.backend.shutdown();
+    }
+
+    /// A contains read sent before a save tells of the time before it, even
+    /// when it answers after the save does.
+    #[test]
+    fn a_contains_read_from_before_a_save_does_not_undo_it() {
+        let mut app = headless_app();
+        let album = "spotify:album:kept";
+        app.request_contains(vec![album.into()]);
+        app.set_saved(album.into(), true);
+        app.handle_api(ApiResponse::SavedChanged {
+            uris: vec![album.into()],
+            saved: true,
+            result: Ok(()),
+        });
+        app.handle_api(ApiResponse::Contains {
+            uris: vec![album.into()],
+            result: Ok(vec![false]),
+        });
+        assert_eq!(app.is_saved(album), Some(true));
+        app.backend.shutdown();
     }
 
     #[test]
