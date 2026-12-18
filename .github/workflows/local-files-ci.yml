@@ -83,24 +83,31 @@ jobs:
         run: |
           python3 .github/scripts/check-new-settings.py --base "$BASE"
 
-  windows:
-    name: Windows checks
+  # The Windows checks run as four jobs at once instead of one after another:
+  # a cold run took 101 minutes in one job, nearly all of it compiling. Each job
+  # keeps its own cache, since each builds a different feature and profile
+  # combination; only CI of main saves them, so branches do not evict those
+  # entries and an update that is not on main yet never reaches them. The
+  # shared steps are YAML anchors, defined in the first job.
+  clippy:
+    name: Windows checks (Clippy and documentation)
     needs: quick
     runs-on: windows-latest
-    # A cold build compiles projectM and every crate for four feature and
-    # profile combinations; a warm one takes far less. A cold run once
-    # finished its checks at 89 minutes and was cut off saving the cache.
-    timeout-minutes: 150
+    # Each job is well under an hour when cold, and minutes when warm.
+    timeout-minutes: 75
     env:
       # projectm-sys asks CMake for a Visual Studio generator the runner image
       # no longer satisfies; Ninja in the MSVC environment does the same job.
       CMAKE_GENERATOR: Ninja
+      CACHE_NAME: clippy
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
-      - uses: ./.github/actions/update-tree
+      - &update-tree
+        uses: ./.github/actions/update-tree
         if: inputs.head != ''
         with:
           tag: ${{ inputs.update }}
@@ -108,32 +115,83 @@ jobs:
       # First, while nothing has been built: it takes seconds.
       - name: install.ps1 against a stand-in server
         run: python packaging/test-install-ps1.py -v
-      - name: Pinned Rust toolchain
+      - &toolchain
+        name: Pinned Rust toolchain
         run: rustup toolchain install
-      - name: GLEW for libprojectM
+      - &glew
+        name: GLEW for libprojectM
         run: vcpkg install glew:x64-windows-static
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-      # Only CI of main saves, so branches do not evict its entry and an update
-      # that is not on main yet never reaches it. projectM's cached
-      # CMake build remembers the compiler's full path, so the key follows it.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - &msvc
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      # projectM's cached CMake build remembers the compiler's full path, so
+      # the key follows it.
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: windows-checks-msvc-${{ env.VCToolsVersion }}
+          shared-key: windows-${{ env.CACHE_NAME }}-msvc-${{ env.VCToolsVersion }}
           save-if: ${{ github.workflow == 'CI' && github.ref == 'refs/heads/main' }}
       - name: Clippy (default features)
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Clippy (all features)
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Tests (default features)
-        run: cargo test --locked --all-targets
-      - name: Tests and render checks (all features)
-        run: cargo test --locked --all-targets --all-features
-      - name: Documentation tests
-        run: cargo test --locked --all-features --doc
       - name: Documentation warnings
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --all-features --no-deps
+
+  tests:
+    name: Windows checks (Tests, default features)
+    needs: quick
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CMAKE_GENERATOR: Ninja
+      CACHE_NAME: tests
+    steps:
+      - *checkout
+      - *update-tree
+      - *toolchain
+      - *glew
+      - *msvc
+      - *cache
+      - name: Tests (default features)
+        run: cargo test --locked --all-targets
+
+  tests-all-features:
+    name: Windows checks (Tests, all features)
+    needs: quick
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CMAKE_GENERATOR: Ninja
+      CACHE_NAME: tests-all-features
+    steps:
+      - *checkout
+      - *update-tree
+      - *toolchain
+      - *glew
+      - *msvc
+      - *cache
+      - name: Tests and render checks (all features)
+        run: cargo test --locked --all-targets --all-features
+      - name: Documentation tests
+        run: cargo test --locked --all-features --doc
+
+  runtime:
+    name: Windows checks (Standalone runtime)
+    needs: quick
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CMAKE_GENERATOR: Ninja
+      CACHE_NAME: runtime
+    steps:
+      - *checkout
+      - *update-tree
+      - *toolchain
+      - *glew
+      - *msvc
+      - *cache
       # The debug build answers this as well as a release build does, without
       # the long optimised compile. The release workflow checks the real one.
       - name: Standalone Windows runtime
