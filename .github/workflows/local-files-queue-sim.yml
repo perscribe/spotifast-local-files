@@ -91,5 +91,14 @@ jobs:
           QUEUE_SIM_SHARD: ${{ matrix.shard }}
           QUEUE_SIM_UNDONE: ${{ inputs.undone && '1' || '0' }}
           QUEUE_SIM_THREADS: '4'
-          QUEUE_SIM_FAILURES: '20'
-        run: ./spotifast-tests.exe 'queue_sim::' --test-threads 1
+          # Every failure counted, unshrunk: the total is the result.
+          QUEUE_SIM_FAILURES: '100000'
+          QUEUE_SIM_SHRINK: '0'
+        shell: pwsh
+        run: |
+          ./spotifast-tests.exe 'queue_sim::' --test-threads 1 *> sim.log
+          $code = $LASTEXITCODE
+          $failed = @(Select-String -Path sim.log -Pattern ' session, seed ').Count
+          "${{ matrix.mode }} shard ${{ matrix.shard }}: $failed failed" >> $env:GITHUB_STEP_SUMMARY
+          Select-String -Path sim.log -Pattern ' session, seed ' | ForEach-Object { $_.Line }
+          exit $code
