@@ -1,18 +1,18 @@
 ---
-title: Local files
+title: Local Files
 description: Play music from your PC beside Spotify in Spotifast Local Files.
 ---
 
-# Local files
+# Local Files
 
 ## Choose a folder
 
-Open **Settings**, find **Local files** and press **Choose folder**. Spotifast
-reads the folder and its subfolders and lists the songs under **Local files** in
+Open **Settings**, find **Local Files** and press **Choose folder**. Spotifast
+reads the folder and its subfolders and lists the songs under **Local Files** in
 Your Library. MP3 and FLAC files work. Titles, artists and covers come from the
 tags inside the files.
 
-Press **Refresh** on the Local files page after you add or rename files. With
+Press **Refresh** on the Local Files page after you add or rename files. With
 Soloist, the new files play from the next local song on, even in a playlist that
 is already playing.
 **Remove** in Settings takes the folder out of the app and leaves your files

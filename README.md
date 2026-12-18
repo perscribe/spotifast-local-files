@@ -40,11 +40,11 @@ It runs on 64-bit Windows 10 and later. Playing music needs Spotify Premium.
 
 ### Your files, in Your Library
 
-Pick a folder in Settings and its songs show up as **Local files**, with their own covers. Filter, sort and play them like any other playlist.
+Pick a folder in Settings and its songs show up as **Local Files**, with their own covers. Filter, sort and play them like any other playlist.
 
 <p><picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/local-files-dark.webp">
-  <img src=".github/assets/local-files-light.webp" alt="The Local files page listing songs from a folder on the PC" width="100%">
+  <img src=".github/assets/local-files-light.webp" alt="The Local Files page listing songs from a folder on the PC" width="100%">
 </picture></p>
 
 ### One playlist, both kinds of songs
@@ -53,7 +53,7 @@ Drag a local song onto a playlist you can edit, or right-click it, and play the 
 
 <p><picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/add-dark.webp">
-  <img src=".github/assets/add-light.webp" alt="A song dragged from the Local files page onto a playlist in the sidebar" width="100%">
+  <img src=".github/assets/add-light.webp" alt="A song dragged from the Local Files page onto a playlist in the sidebar" width="100%">
 </picture></p>
 
 ### Save a song in several places at once
@@ -71,7 +71,7 @@ There is also a sleep timer, undo for songs you remove from a playlist, and sear
 
 1. Register the app with Spotify once. The sign-in screen walks you through it.
 2. Choose a player. [Soloist](https://developer.spotify.com/documentation/soloist) is Spotify's own and needs a key from Spotify's developer site. The built-in one needs a second approval in your browser.
-3. Open **Settings**, find **Local files** and choose your music folder.
+3. Open **Settings**, find **Local Files** and choose your music folder.
 
 Spotifast's [Getting started](https://spotifast.rocks/getting-started/) guide covers the first two steps in detail.
 

@@ -3,6 +3,10 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## Unreleased
+
+- **Local Files** is spelled like Spotify's, with its own green folder tile instead of a computer icon.
+
 ## 1.0.0
 
 First public release, based on Spotifast 0.18.0.

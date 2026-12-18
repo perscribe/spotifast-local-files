@@ -1615,7 +1615,7 @@ msgstr ""
 "göster."
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "Yerel dosyalar"
 
 #: src/ui/settings.rs:837

@@ -1622,7 +1622,7 @@ msgstr ""
 "notch."
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "Lokale bestanden"
 
 #: src/ui/settings.rs:837

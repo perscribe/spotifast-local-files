@@ -1601,7 +1601,7 @@ msgstr ""
 "ノッチの上にカーソルを置いたときに対話型の再生中ウィジェットを表示します。"
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "ローカルファイル"
 
 #: src/ui/settings.rs:837

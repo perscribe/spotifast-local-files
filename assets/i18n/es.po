@@ -1621,7 +1621,7 @@ msgstr ""
 "muesca."
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "Archivos locales"
 
 #: src/ui/settings.rs:837

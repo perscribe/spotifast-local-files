@@ -36,16 +36,9 @@ struct Entry {
 }
 
 impl Entry {
-    /// What a row without art shows: a person, the computer for Local
-    /// files, or a note.
+    /// What a row without art shows: a person or a note.
     fn placeholder_icon(&self) -> Icon {
-        if self.round {
-            Icon::User
-        } else if self.page == Page::LocalFiles {
-            Icon::Monitor
-        } else {
-            Icon::Music
-        }
+        if self.round { Icon::User } else { Icon::Music }
     }
 
     fn ordering_key(&self) -> &str {
@@ -315,7 +308,7 @@ fn finish_entry_interaction(
 /// The Local files row, which orders like any playlist.
 fn local_files_entry(app: &App) -> Entry {
     let mut local = liked_entry(app);
-    local.name = gettext(app.locale, "Local files").into_owned();
+    local.name = gettext(app.locale, "Local Files").into_owned();
     // Like Liked Songs: the count once the folder has been read.
     let count = app
         .local_files
@@ -746,7 +739,7 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
 /// collapsed folders remain reachable. Liked Songs belongs to the account.
 fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<Entry>) {
     let query = crate::text_match::Query::new(needle);
-    let local_name = gettext(app.locale, "Local files");
+    let local_name = gettext(app.locale, "Local Files");
     if app.settings.local_files_folder().is_some() && query.matches(&local_name) {
         entries.push(local_files_entry(app));
     }
@@ -1653,6 +1646,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                         );
                         if entry.liked {
                             liked_cover(ui, cover_rect, 6.0);
+                        } else if entry.page == Page::LocalFiles {
+                            local_files_cover(ui, cover_rect, 6.0);
                         } else {
                             super::widgets::paint_cover(
                                 ui,
@@ -1916,6 +1911,8 @@ fn library_grid(
                             }
                             if entry.liked {
                                 liked_cover(ui, cover_rect, 6.0);
+                            } else if entry.page == Page::LocalFiles {
+                                local_files_cover(ui, cover_rect, 6.0);
                             } else if entry.folder.is_some() {
                                 ui.painter().rect_filled(
                                     cover_rect,
@@ -2241,43 +2238,74 @@ fn drop_row(app: &mut App, entries: &[Entry], pinned_rows: usize, slot: usize, k
 
 /// The purple-to-blue Liked Songs tile.
 pub fn liked_cover(ui: &egui::Ui, rect: Rect, radius: f32) {
-    let texture_id = egui::Id::unique("liked-cover-gradient");
+    gradient_cover(
+        ui,
+        rect,
+        radius,
+        "liked-cover-gradient",
+        [
+            [0x45, 0x0a, 0xf5],
+            [0x6a, 0x3a, 0xe8],
+            [0x8e, 0x9f, 0xe5],
+            [0xc4, 0xef, 0xd9],
+        ],
+        Icon::HeartFilled,
+    );
+}
+
+/// The green Local Files tile, a folder of music, drawn like Liked Songs so
+/// the two lists that are not Spotify playlists look alike.
+pub fn local_files_cover(ui: &egui::Ui, rect: Rect, radius: f32) {
+    gradient_cover(
+        ui,
+        rect,
+        radius,
+        "local-files-cover-gradient",
+        [
+            [0x0b, 0x5d, 0x45],
+            [0x10, 0x84, 0x5a],
+            [0x2f, 0xa8, 0x72],
+            [0xa6, 0xe8, 0xb4],
+        ],
+        Icon::FolderMusic,
+    );
+}
+
+/// A square of four corner colours (top left, top right, bottom left,
+/// bottom right) blended across, with a white `icon` in its middle.
+fn gradient_cover(
+    ui: &egui::Ui,
+    rect: Rect,
+    radius: f32,
+    name: &'static str,
+    corners: [[u8; 3]; 4],
+    icon: Icon,
+) {
+    let texture_id = egui::Id::unique(name);
     let texture = ui
         .data(|data| data.get_temp::<egui::TextureHandle>(texture_id))
         .unwrap_or_else(|| {
             let size = 64;
             let lerp = |a: u8, b: u8, t: f32| (a as f32 + (b as f32 - a as f32) * t) as u8;
-            let top_left = [0x45, 0x0a, 0xf5];
-            let top_right = [0x6a, 0x3a, 0xe8];
-            let bottom_left = [0x8e, 0x9f, 0xe5];
-            let bottom_right = [0xc4, 0xef, 0xd9];
+            let [top_left, top_right, bottom_left, bottom_right] = corners;
             let pixels = (0..size)
                 .flat_map(|y| {
                     let y = y as f32 / (size - 1) as f32;
                     (0..size).map(move |x| {
                         let x = x as f32 / (size - 1) as f32;
-                        egui::Color32::from_rgb(
+                        let channel = |c: usize| {
                             lerp(
-                                lerp(top_left[0], top_right[0], x),
-                                lerp(bottom_left[0], bottom_right[0], x),
+                                lerp(top_left[c], top_right[c], x),
+                                lerp(bottom_left[c], bottom_right[c], x),
                                 y,
-                            ),
-                            lerp(
-                                lerp(top_left[1], top_right[1], x),
-                                lerp(bottom_left[1], bottom_right[1], x),
-                                y,
-                            ),
-                            lerp(
-                                lerp(top_left[2], top_right[2], x),
-                                lerp(bottom_left[2], bottom_right[2], x),
-                                y,
-                            ),
-                        )
+                            )
+                        };
+                        egui::Color32::from_rgb(channel(0), channel(1), channel(2))
                     })
                 })
                 .collect();
             let texture = ui.ctx().load_texture(
-                "liked-cover-gradient",
+                name,
                 egui::ColorImage::new([size, size], pixels),
                 egui::TextureOptions::LINEAR,
             );
@@ -2289,8 +2317,7 @@ pub fn liked_cover(ui: &egui::Ui, rect: Rect, radius: f32) {
         .paint_at(ui, rect);
     let size = rect.width() * 0.45;
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size));
-    Icon::HeartFilled
-        .image(egui::Color32::WHITE, size)
+    icon.image(egui::Color32::WHITE, size)
         .paint_at(ui, icon_rect);
 }
 

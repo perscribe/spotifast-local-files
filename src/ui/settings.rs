@@ -829,7 +829,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         )
         .when(cfg!(target_os = "macos")),
-        RowText::new(gettext(locale, "Local files"), local_files_detail(app)),
+        RowText::new(gettext(locale, "Local Files"), local_files_detail(app)),
         RowText::new(
             show_in_dock.clone(),
             gettext(

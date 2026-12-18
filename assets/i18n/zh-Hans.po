@@ -1566,7 +1566,7 @@ msgid "Show interactive Now Playing widget when hovering over the notch."
 msgstr "悬停在刘海区域时显示交互式“正在播放”小组件。"
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "本地文件"
 
 #: src/ui/settings.rs:837

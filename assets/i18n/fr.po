@@ -1624,7 +1624,7 @@ msgstr ""
 "Afficher le widget interactif En cours de lecture au survol de l’encoche."
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "Fichiers locaux"
 
 #: src/ui/settings.rs:837

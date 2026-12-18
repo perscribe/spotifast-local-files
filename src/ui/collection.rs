@@ -28,6 +28,8 @@ pub(super) enum Avatar {
 pub(super) struct Hero<'a> {
     pub images: HeroImages<'a>,
     pub liked: bool,
+    /// The Local Files page, which shows its own tile as Liked Songs does.
+    pub local_files: bool,
     pub kind: Cow<'a, str>,
     pub title: &'a str,
     /// Spotify's description, HTML whose links stay clickable.
@@ -121,7 +123,10 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 24.0;
         // Clicking the cover shows it enlarged (#586).
-        let enlarged = hero.images.enlarged.filter(|_| !hero.liked);
+        let enlarged = hero
+            .images
+            .enlarged
+            .filter(|_| !hero.liked && !hero.local_files);
         let (rect, response) = ui.allocate_exact_size(
             Vec2::splat(cover_size),
             if enlarged.is_some() {
@@ -151,6 +156,8 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
         widgets::paint_shadow(ui, &palette, rect, radius);
         if hero.liked {
             super::sidebar::liked_cover(ui, rect, radius);
+        } else if hero.local_files {
+            super::sidebar::local_files_cover(ui, rect, radius);
         } else {
             widgets::paint_cover_with_thumbnail(
                 ui,
@@ -3788,6 +3795,7 @@ fn playlist_hero<'a>(
         Hero {
             images,
             liked: false,
+            local_files: false,
             kind: if collaborative {
                 gettext(app.locale, "Collaborative Playlist")
             } else if playlist.public == Some(true) {
@@ -3936,6 +3944,7 @@ fn album_hero(
         Hero {
             images,
             liked: false,
+            local_files: false,
             kind: app.album_kind_label(album),
             title: &album.name,
             description: None,
@@ -3983,7 +3992,7 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
     let items = Arc::clone(&app.local_file_rows);
     let locale = app.locale;
     let palette = app.palette;
-    let title = gettext(locale, "Local files");
+    let title = gettext(locale, "Local Files");
     let has_folder = app.settings.local_files_folder().is_some();
     // The first read of a folder has no rows to show yet; a refresh keeps
     // the ones it has until the new list arrives.
@@ -3995,6 +4004,7 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
         Hero {
             images: HeroImages::default(),
             liked: false,
+            local_files: true,
             kind: gettext(locale, "Playlist"),
             title: &title,
             description: Some(
@@ -4154,6 +4164,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         Hero {
             images: HeroImages::default(),
             liked: true,
+            local_files: false,
             kind: gettext(locale, "Playlist"),
             title: &liked_title,
             description: None,
@@ -4560,6 +4571,7 @@ mod tests {
                             Hero {
                                 images: HeroImages::default(),
                                 liked: false,
+                                local_files: false,
                                 kind: Cow::Borrowed("Playlist"),
                                 title: "Mix",
                                 description: Some(description.into()),

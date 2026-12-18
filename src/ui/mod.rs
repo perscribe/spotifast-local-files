@@ -303,6 +303,13 @@ fn page_tint(app: &mut App) -> Option<Color32> {
                 .accent_from_art
                 .then_some(Color32::from_rgb(0x50, 0x38, 0xc8));
         }
+        // Like Liked Songs: its tile's own colour, a green.
+        Page::LocalFiles => {
+            return app
+                .settings
+                .accent_from_art
+                .then_some(Color32::from_rgb(0x16, 0x84, 0x5a));
+        }
         _ => None,
     };
     if !app.settings.accent_from_art && image.is_some() {
@@ -859,6 +866,45 @@ mod window_chrome_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Liked Songs and Local Files have no cover of their own: while art
+    /// tints the interface, each page is washed in its tile's colour.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn liked_songs_and_local_files_wash_in_their_tiles_colours() {
+        let root = std::env::temp_dir().join(format!("spotifast-tile-wash-{}", std::process::id()));
+        let mut app = App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        crate::demo::populate(&mut app);
+        app.settings.accent_from_art = true;
+        app.open(Page::LikedSongs);
+        assert_eq!(
+            page_tint(&mut app),
+            Some(Color32::from_rgb(0x50, 0x38, 0xc8))
+        );
+        app.open(Page::LocalFiles);
+        assert_eq!(
+            page_tint(&mut app),
+            Some(Color32::from_rgb(0x16, 0x84, 0x5a))
+        );
+        app.settings.accent_from_art = false;
+        assert_eq!(page_tint(&mut app), None);
+        app.backend.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     /// A page fades from its cover's colour while art tints the interface,
     /// otherwise from the palette's own wash, and from nothing when the

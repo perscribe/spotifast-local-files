@@ -1,0 +1,17 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="#ffffff"
+>
+  <mask id="note">
+    <rect width="24" height="24" fill="#ffffff" />
+    <circle cx="10" cy="15.75" r="2.25" fill="#000000" />
+    <path d="M11.25 15.75V9.4l5.25-1.4v2.1l-3.25.85v4.8z" fill="#000000" />
+  </mask>
+  <path
+    mask="url(#note)"
+    d="M4 3.5h4.6c.55 0 1.07.23 1.45.63L11.6 5.8H20a2 2 0 0 1 2 2v10.7a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z"
+  />
+</svg>

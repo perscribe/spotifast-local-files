@@ -499,6 +499,7 @@ fastframe_icons::icons! {
         Eye => "eye",
         EyeOff => "eye-off",
         ExternalLink => lucide "external-link",
+        FolderMusic => "folder-music-filled",
         Gamepad => "gamepad-2",
         Globe => "globe",
         GripVertical => "grip-vertical",

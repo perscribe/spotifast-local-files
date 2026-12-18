@@ -1626,7 +1626,7 @@ msgstr ""
 "Notch anzeigen."
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "Lokale Dateien"
 
 #: src/ui/settings.rs:837

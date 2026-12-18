@@ -1620,7 +1620,7 @@ msgstr ""
 "Mostrar widget interativo A reproduzir ao passar o cursor sobre o notch."
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "Ficheiros locais"
 
 #: src/ui/settings.rs:837

@@ -10142,7 +10142,7 @@ mod tests {
             view_frame(&ctx, &mut app, vec![], crate::ui::collection::local_files);
             let text = view_frame(&ctx, &mut app, vec![], crate::ui::collection::local_files);
             for title in [
-                "Local files",
+                "Local Files",
                 "Morning Light",
                 "Night Drive",
                 "Ocean Air",
@@ -10219,7 +10219,7 @@ mod tests {
         app.local_files = None;
         view_frame(&ctx, &mut app, vec![], view);
         let painted = view_frame(&ctx, &mut app, vec![], view);
-        let row = sidebar_text(&painted, "Local files");
+        let row = sidebar_text(&painted, "Local Files");
         let subtitle = painted
             .iter()
             .find(|(_, rect)| rect.top() > row.top() && rect.top() < row.bottom() + 12.0)
@@ -10235,7 +10235,7 @@ mod tests {
             "{painted:?}"
         );
 
-        let row = sidebar_text(&painted, "Local files").center();
+        let row = sidebar_text(&painted, "Local Files").center();
         app.local_files_scanning = true;
         view_frame(
             &ctx,
@@ -10552,7 +10552,7 @@ mod tests {
                 );
             }
             for title in [
-                "Local files",
+                "Local Files",
                 "Keep music playing when the window closes",
                 "Start with your computer",
                 "Automatic update checks",
@@ -10611,11 +10611,11 @@ mod tests {
                 "{title}: {text:?}"
             );
         }
-        let local_files = settings_text(&ctx, &mut app, "Local files");
+        let local_files = settings_text(&ctx, &mut app, "Local Files");
         assert!(
             local_files
                 .iter()
-                .filter(|label| *label == "Local files")
+                .filter(|label| *label == "Local Files")
                 .count()
                 > 1
         );

@@ -4927,7 +4927,7 @@ impl App {
         let context = self.playing_context_uri()?;
         if context == crate::local_library::URI {
             return Some(PlayingFrom {
-                name: gettext(self.locale, "Local files").into_owned(),
+                name: gettext(self.locale, "Local Files").into_owned(),
                 page: Some(Page::LocalFiles),
             });
         }

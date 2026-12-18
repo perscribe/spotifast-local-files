@@ -1623,7 +1623,7 @@ msgstr ""
 "Mostra il widget interattivo In riproduzione passando il cursore sulla tacca."
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "File locali"
 
 #: src/ui/settings.rs:837

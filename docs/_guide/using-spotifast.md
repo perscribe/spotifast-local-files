@@ -166,7 +166,7 @@ songs after those already queued. See [The Queue's Rules](/queue/).
 The **Shuffle** button beside **Play** selects the playback order without
 starting the playlist. Select Shuffle first, then press **Play**.
 
-Sort a playlist, album, Liked Songs or Local files by clicking a column
+Sort a playlist, album, Liked Songs or Local Files by clicking a column
 heading, or from the sort menu beside the filter, which also works in a
 window too narrow for the headings: **Custom order**, **Title**, **Artist**
 (the first artist, ignoring case), **Album**, **Date added** or

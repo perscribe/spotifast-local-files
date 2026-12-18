@@ -1624,7 +1624,7 @@ msgstr ""
 "wycięcie."
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "Pliki lokalne"
 
 #: src/ui/settings.rs:837

@@ -1627,7 +1627,7 @@ msgstr ""
 "вырез."
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr "Локальные файлы"
 
 #: src/ui/settings.rs:837

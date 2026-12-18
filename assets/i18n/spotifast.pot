@@ -1575,7 +1575,7 @@ msgid "Show interactive Now Playing widget when hovering over the notch."
 msgstr ""
 
 #: src/ui/settings.rs:832
-msgid "Local files"
+msgid "Local Files"
 msgstr ""
 
 #: src/ui/settings.rs:837
