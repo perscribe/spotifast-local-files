@@ -34,11 +34,16 @@
 //! the list has to come right, not the line below Playing next.
 //!
 //! `QUEUE_SIM_SESSIONS`, `QUEUE_SIM_SEED` and `QUEUE_SIM_MODE` ("built-in",
-//! "soloist" or "mixed") run more sessions, or one seed again:
+//! "soloist" or "mixed") run more sessions, or one seed again.
+//! `QUEUE_SIM_SHARDS` splits the sessions into that many shards, and
+//! `QUEUE_SIM_SHARD` (from 0) runs one of them, for parallel jobs.
+//! `QUEUE_SIM_SHRINK=0` reports failing seeds without shrinking them, to
+//! count them:
 //!
 //! ```text
 //! QUEUE_SIM_SESSIONS=100000 cargo test --lib queue_sim
 //! QUEUE_SIM_SEED=1234 QUEUE_SIM_SESSIONS=1 cargo test --lib queue_sim
+//! QUEUE_SIM_SESSIONS=100000 QUEUE_SIM_SHARDS=20 QUEUE_SIM_SHARD=3 cargo test --lib queue_sim
 //! ```
 
 use super::*;
@@ -3142,12 +3147,41 @@ fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
 }
 
+/// The first seed and the number of sessions of one shard out of `shards`,
+/// which split the sessions from `first` between them in turn. Every shard
+/// of one run plays different seeds, and together they play them all.
+fn shard(first: u64, sessions: u64, shard: u64, shards: u64) -> (u64, u64) {
+    let shards = shards.max(1);
+    assert!(
+        shard < shards,
+        "QUEUE_SIM_SHARD counts from 0 to QUEUE_SIM_SHARDS - 1"
+    );
+    let each = sessions.div_ceil(shards);
+    let start = (shard * each).min(sessions);
+    (first + start, each.min(sessions - start))
+}
+
+#[test]
+fn shards_share_out_every_seed_once() {
+    let mut seeds = Vec::new();
+    for at in 0..7 {
+        let (first, sessions) = shard(5, 100, at, 7);
+        seeds.extend(first..first + sessions);
+    }
+    assert_eq!(seeds, (5..105).collect::<Vec<_>>());
+    assert_eq!(shard(1, 120, 0, 1), (1, 120));
+}
+
 fn listen(mode: Mode, name: &str) {
     if std::env::var("QUEUE_SIM_MODE").is_ok_and(|only| only != name) {
         return;
     }
-    let sessions = number("QUEUE_SIM_SESSIONS").unwrap_or(120);
-    let first = number("QUEUE_SIM_SEED").unwrap_or(1);
+    let (first, sessions) = shard(
+        number("QUEUE_SIM_SEED").unwrap_or(1),
+        number("QUEUE_SIM_SESSIONS").unwrap_or(120),
+        number("QUEUE_SIM_SHARD").unwrap_or(0),
+        number("QUEUE_SIM_SHARDS").unwrap_or(1),
+    );
     let most = number("QUEUE_SIM_FAILURES").unwrap_or(1) as usize;
     let threads = number("QUEUE_SIM_THREADS").unwrap_or(2);
     let next = std::sync::atomic::AtomicU64::new(first);
@@ -3171,7 +3205,11 @@ fn listen(mode: Mode, name: &str) {
                     let Err(whole) = play(mode, &steps, &root, &ctx, true) else {
                         continue;
                     };
-                    let steps = shrink(mode, steps, &root, &ctx);
+                    let steps = if std::env::var("QUEUE_SIM_SHRINK").is_ok_and(|on| on == "0") {
+                        steps
+                    } else {
+                        shrink(mode, steps, &root, &ctx)
+                    };
                     let (error, log) = play(mode, &steps, &root, &ctx, true).err().unwrap_or(whole);
                     failures.lock().unwrap().push((seed, steps, error, log));
                 }
