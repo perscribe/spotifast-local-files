@@ -386,6 +386,26 @@ preceding tracks. These reads run one at a time per list and retain the existing
 rate-limit handling. Unloaded
 rows are placeholders until their page arrives; scrolling never starts playback.
 
+## Names in your language
+
+Spotify's apps ask for names in the listener's language, and Soloist reports
+the playing song and the queue that way. With **Translated names** on, the
+default, Spotifast sends the interface language as `Accept-Language` on its
+Web API requests, its Pathfinder queries (Home, new releases, album and artist
+play counts, related artists), and the playback session's batched song
+details, which fill playlists read over the session, radio and the queue.
+Only the language tag is sent, and only to Spotify. Off, no such header goes,
+and Spotify answers with the original names, as before.
+
+The saved playlist pages, playlist list, Home and Liked Songs keep the names
+they were read with, and a small `names-language` file beside them says in
+which. When the setting or the language changes, those caches are removed
+before anything reads them, and what is open is read again: open playlists,
+Liked Songs, the playlist list, Home, the queue and a search. Album and artist
+pages are read again when next opened. Caches from versions before this
+setting hold the original names, so the first start with translation on reads
+the lists again.
+
 ## When Spotify pushes back
 
 [Spotify is being slow](/troubleshooting/#rate-limits) explains rate limits

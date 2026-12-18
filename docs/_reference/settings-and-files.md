@@ -31,6 +31,7 @@ Spotifast follows each platform's conventions. On Linux:
 | Account-scoped playlist page cache | `~/.cache/spotifast/playlists/<account-id>/` | Always |
 | Account-scoped playlist list | `~/.cache/spotifast/library/` | Always |
 | Account-scoped Home shelves | `~/.cache/spotifast/home/` | Always |
+| Language of the cached names | `~/.cache/spotifast/names-language` | Always; the account caches above are read again |
 | Last run's log | `~/.local/state/spotifast/spotifast.log`, at most 10 MiB, with the lines before them in `spotifast.1.log` | Always |
 | Crash log | `~/.local/state/spotifast/panic.log` | Always |
 
@@ -393,6 +394,7 @@ main fields are:
 | `local_files_folder` | `null` | Folder, with its subfolders, that a playlist's local files play from |
 | `theme` | `system` | Follow the system appearance by default; explicit `dark` and `light` choices remain available |
 | `language` | `system` | Since 0.10.0: the interface language. `system` follows the operating system's preferred languages and falls back to English; a tag such as `es`, `de-DE`, `pt-BR` or `zh-Hant` selects that language. An unknown tag follows the system |
+| `translate_names` | `true` | Ask Spotify for artist, song and album names in the interface language, as Spotify's own apps and Soloist show them (結束バンド is "kessoku band" in English). `false` shows the original names. Changing it, or the language while it is on, removes the cached playlist pages, playlist list, Home and Liked Songs, which are read again in the new names |
 | `custom_theme` | `null` | Selected JSON filename from the `themes` folder |
 | `custom_theme_cache` | absent | Last accepted custom palette; preserves appearance if its file is missing or invalid |
 | `system_theme_cache` | absent | Last accepted Omarchy palette for Follow system; retained across restarts |

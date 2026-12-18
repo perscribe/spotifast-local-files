@@ -169,6 +169,11 @@ at once. Choose **System** to follow the computer again. Spanish, Turkish and
 Ukrainian are complete; other translations are in progress, and anything not yet
 translated appears in English. See [Translating Spotifast](/translating/) to help.
 
+Spotify translates some artist, song and album names, and Spotifast shows
+them in the interface language, as Spotify's own apps do: in English, 結束バンド
+appears as "kessoku band" in the player bar, the queue and every song list.
+Turn off **Settings → Appearance → Translated names** to see the original names.
+
 ## Choosing which app opens Spotify links
 
 On macOS, opening Spotifast makes it available for Spotify links. If Spotify's

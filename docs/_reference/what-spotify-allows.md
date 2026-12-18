@@ -46,6 +46,16 @@ Spotify sends a `Retry-After` response.
 [Spotify is being slow](/troubleshooting/#rate-limits) explains it for
 listeners.
 
+Spotify keeps translated names for some artists, songs and albums: 結束バンド
+is "kessoku band" in English. Its own apps ask for them with the
+`Accept-Language` header, and Soloist, Spotify's own player, reports the
+playing song and the queue in them. Spotifast sends the interface language
+in that header on its Web API reads, and on the session's batched metadata
+reads and Pathfinder queries, so rows name a song as the player bar does.
+**Translated names** off in Settings sends no header, and Spotify answers
+with the original names. librespot's own metadata reads, which name the song
+playing on the built-in player, carry no header.
+
 Spotify also limits apps created since November 2024. These apps cannot access
 Spotify-owned playlists, related artists, recommendations, or audio features.
 This is why the personal app cannot handle every request. Complete playlist

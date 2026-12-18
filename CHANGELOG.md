@@ -10,6 +10,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 - **Playing on** names the device you switch to at once.
 - Starting a song in another playlist keeps shuffle on. It could turn off by itself about two seconds later, most often in a mixed playlist on Soloist.
 - Soloist plays at **Very high** (320 kbit/s) until you choose another audio quality. A quality you chose stays.
+- Artist, song and album names appear in your language everywhere, as Spotify translates them: 結束バンド is "kessoku band" in playlists, search and the queue too, as in the player bar. Turn off **Translated names** in Settings to see the original names.
 
 ## 1.0.0
 
