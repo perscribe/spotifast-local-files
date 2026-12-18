@@ -1191,7 +1191,8 @@ pub enum Event {
     },
     Local(Box<LocalState>),
     /// Playback on another device changed; poll it now rather than later.
-    RemoteChanged,
+    /// The song the push names comes along, to confirm one chosen there.
+    RemoteChanged(Option<crate::player::RemotePlayback>),
     /// The volume Spotify pushed for the device playing elsewhere, by its
     /// Connect id, on librespot's 0 to 65535 scale.
     RemoteVolume {
@@ -3849,8 +3850,8 @@ impl Worker {
                     let _ = events.send(Event::AudioDeviceFound { name, id });
                     waker.wake();
                 }
-                EngineEvent::RemoteChanged => {
-                    let _ = events.send(Event::RemoteChanged);
+                EngineEvent::RemoteChanged(playback) => {
+                    let _ = events.send(Event::RemoteChanged(playback));
                     waker.wake();
                 }
                 EngineEvent::RemoteVolume { device_id, volume } => {

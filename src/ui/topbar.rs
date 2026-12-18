@@ -300,15 +300,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
             // The badges sit at the right end but grow with their text, so
             // measure them here, before the search field takes its share.
-            let remote_now = app
-                .now_playing()
-                .filter(|now| !now.local && !app.targets_own_soloist());
-            let device_icon = remote_now
+            // The device just chosen shows at once, before Spotify names it.
+            let playing_on = app.playing_on();
+            let device_icon = playing_on
                 .as_ref()
-                .and_then(|now| now.device_kind.as_deref())
+                .and_then(|(_, kind)| kind.as_deref())
                 .map_or(Icon::Speaker, crate::ui::devices::device_icon);
-            let device_galley = remote_now.map(|now| {
-                let label = match now.device_name {
+            let device_galley = playing_on.map(|(name, _)| {
+                let label = match name {
                     Some(device) => {
                         // Translators: {device} is the name of the device playing the music.
                         gettext(locale, "Playing on {device}").replace("{device}", &device)

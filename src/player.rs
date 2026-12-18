@@ -336,7 +336,8 @@ pub enum EngineEvent {
     },
     /// Spotify pushed a change to playback on another device: a switch,
     /// play or pause, a seek, another song or collection, shuffle or repeat.
-    RemoteChanged,
+    /// It carries the song the push names, when another device plays one.
+    RemoteChanged(Option<RemotePlayback>),
     /// Spotify pushed a new volume for the device playing elsewhere, and
     /// nothing else changed. It carries the value, so no poll is needed.
     RemoteVolume {
@@ -344,6 +345,23 @@ pub enum EngineEvent {
         volume: u16,
     },
 }
+
+/// The song a Connect cluster push says another device plays. Spotify's own
+/// state changes there before the Web API reports it, so a song chosen for
+/// that device can show as started, its clock running, a poll earlier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePlayback {
+    pub device_id: String,
+    pub track_uri: String,
+    pub playing: bool,
+    /// Where the song was when the push arrived.
+    pub position_ms: u32,
+}
+
+/// The longest a push may take to arrive and still have its position moved
+/// on by the time it took. Further apart, the two clocks disagree, and the
+/// position as Spotify stamped it is the better guess.
+const PUSH_DELAY_TRUSTED_MS: f64 = 5_000.0;
 
 /// The parts of a Connect cluster push that the interface shows for
 /// another device. Spotify pushes the whole cluster on every change
@@ -443,6 +461,46 @@ impl ClusterPosition {
         let expected = self.position_ms + (next.at_ms - self.at_ms) * self.rate;
         (next.position_ms - expected).abs() > SEEK_TOLERANCE_MS
     }
+
+    /// Where the song is at `clock_ms` on this computer's clock: moved on by
+    /// the push's delay when that delay is believable, as stamped otherwise.
+    fn position_at(&self, clock_ms: f64) -> u32 {
+        let delay = clock_ms - self.at_ms;
+        let moved = if (0.0..=PUSH_DELAY_TRUSTED_MS).contains(&delay) {
+            delay * self.rate
+        } else {
+            0.0
+        };
+        (self.position_ms + moved).clamp(0.0, f64::from(u32::MAX)) as u32
+    }
+}
+
+impl ClusterView {
+    /// The song another device plays, as this push names it.
+    fn playback(
+        &self,
+        own_device: &str,
+        position: &ClusterPosition,
+        clock_ms: f64,
+    ) -> Option<RemotePlayback> {
+        (self.active_device != own_device
+            && !self.active_device.is_empty()
+            && !self.track.is_empty())
+        .then(|| RemotePlayback {
+            device_id: self.active_device.clone(),
+            track_uri: self.track.clone(),
+            playing: self.playing,
+            position_ms: position.position_at(clock_ms),
+        })
+    }
+}
+
+/// This computer's clock in milliseconds since 1970, as Spotify stamps
+/// cluster positions.
+fn clock_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |since| since.as_millis() as f64)
 }
 
 /// Forwards cluster pushes that change another device's playback, so the
@@ -475,7 +533,7 @@ async fn watch_cluster(
                     device_id: view.active_device.clone(),
                     volume,
                 },
-                _ => EngineEvent::RemoteChanged,
+                _ => EngineEvent::RemoteChanged(view.playback(&own_device, &now, clock_ms())),
             });
         }
         shown = view;
@@ -3686,6 +3744,58 @@ mod tests {
         assert!(elsewhere.changed_elsewhere(&ours, "this"));
     }
 
+    /// A push for a song on another device names it, where it is and whether
+    /// it plays, so a song chosen there can show as started at once.
+    #[test]
+    fn a_push_names_the_song_another_device_plays() {
+        let phone = at(
+            cluster("phone", "spotify:track:b", true, 30_000),
+            10_000,
+            4_000,
+        );
+        let view = ClusterView::of(&phone);
+        let position = ClusterPosition::of(&phone);
+        assert_eq!(
+            view.playback("this", &position, 10_300.0),
+            Some(RemotePlayback {
+                device_id: "phone".into(),
+                track_uri: "spotify:track:b".into(),
+                playing: true,
+                position_ms: 4_300,
+            })
+        );
+        // Clocks far apart: the position as Spotify stamped it.
+        let skewed = view.playback("this", &position, 70_000.0).unwrap();
+        assert_eq!(skewed.position_ms, 4_000);
+        let behind = view.playback("this", &position, 9_000.0).unwrap();
+        assert_eq!(behind.position_ms, 4_000);
+        // A paused song stays where it is.
+        let paused = at(
+            cluster("phone", "spotify:track:b", false, 30_000),
+            10_000,
+            4_000,
+        );
+        let still = ClusterView::of(&paused)
+            .playback("this", &ClusterPosition::of(&paused), 12_000.0)
+            .unwrap();
+        assert_eq!((still.playing, still.position_ms), (false, 4_000));
+        // Nothing for this device's own playback, or for no song at all.
+        let ours = at(
+            cluster("this", "spotify:track:b", true, 30_000),
+            10_000,
+            4_000,
+        );
+        assert_eq!(
+            ClusterView::of(&ours).playback("this", &ClusterPosition::of(&ours), 10_000.0),
+            None
+        );
+        let silent = cluster("phone", "", false, 30_000);
+        assert_eq!(
+            ClusterView::of(&silent).playback("this", &ClusterPosition::of(&silent), 0.0),
+            None
+        );
+    }
+
     /// `cluster` with its song at `position_ms` when Spotify's clock read
     /// `at_ms`.
     fn at(mut cluster: Cluster, at_ms: i64, position_ms: i64) -> Cluster {
@@ -3704,7 +3814,7 @@ mod tests {
             let told = told.clone();
             Arc::new(move |event| {
                 told.lock().unwrap().push(match event {
-                    EngineEvent::RemoteChanged => "changed",
+                    EngineEvent::RemoteChanged(_) => "changed",
                     EngineEvent::RemoteVolume { .. } => "volume",
                     _ => "something else",
                 });

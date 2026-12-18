@@ -758,7 +758,11 @@ asks the Web API for playback instead of waiting for its next regular
 poll. If a playback read is already pending, it finishes first; changes
 received after it started are folded into one follow-up. Any read started
 after a push already covers that change. Pushes are ignored when this
-computer is the active device both before and after. A seek on another
+computer is the active device both before and after. A song chosen for
+another device shows at once and waits; when a push names that song on that
+device it counts as started, its position running from the push, before the
+Web API reports it, and a Web API answer still naming the song before is
+taken for lagging for up to ten seconds. A seek on another
 device counts as a change: the song is more than two seconds from where the
 push before put it by then. The position updates Spotify sends as a song
 plays on cause no request. Polls caused by pushes are at least a second

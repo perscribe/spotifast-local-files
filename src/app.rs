@@ -86,6 +86,12 @@ const SHUFFLE_KNOWN_FOR: Duration = Duration::from_secs(20);
 /// How long a song chosen for another device stays on show while Spotify
 /// still names the one before.
 const REMOTE_REVERT_AFTER: Duration = Duration::from_secs(3);
+/// How long a song Spotify's own push says started on another device stays
+/// on show while the Web API still names the one before.
+const PUSHED_START_HOLD: Duration = Duration::from_secs(10);
+/// How long the "Playing on" badge names the device just chosen while
+/// Spotify still reports the one before.
+const TRANSFER_SHOWN_FOR: Duration = Duration::from_secs(10);
 /// How long a start chosen here may take to show: the queue on screen already
 /// moved for it, so the song that then starts consumes no row.
 const QUEUE_START_HOLD: Duration = Duration::from_secs(15);
@@ -252,6 +258,35 @@ struct TrackIntent {
     position_ms: u32,
     at: Instant,
     confirmation: TrackConfirmation,
+    /// Set when a Connect push says the song started on the device it was
+    /// chosen for: its clock runs from there.
+    pushed: Option<PushedStart>,
+}
+
+/// Where a Connect push found a chosen song on another device, and when.
+#[derive(Clone, Copy, Debug)]
+struct PushedStart {
+    at: Instant,
+    position_ms: u32,
+    playing: bool,
+}
+
+impl PushedStart {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < PUSHED_START_HOLD
+    }
+
+    /// Where the song is now, moving on while it plays.
+    fn position_now(&self, duration_ms: u32) -> u32 {
+        let moved = if self.playing {
+            u32::try_from(self.at.elapsed().as_millis()).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        self.position_ms
+            .saturating_add(moved)
+            .min(duration_ms.max(self.position_ms))
+    }
 }
 
 /// Whether Spotify lists `queued` as this row, another release of it.
@@ -839,6 +874,9 @@ pub struct App {
     /// which a manual refresh clears before the new read arrives.
     devices_failed_at: Option<Instant>,
     pub selected_device: Option<String>,
+    /// The device playback was just switched to, by its id, and when: the
+    /// "Playing on" badge names it while Spotify still names the one before.
+    transfer_shown: Option<(String, Instant)>,
     pub queue: Loadable<Queue>,
     /// The queue on show is the one saved at the last close, and nothing has
     /// played since. Cleared by the first play or the first sound.
@@ -1727,6 +1765,7 @@ impl App {
             devices_failure: None,
             devices_failed_at: None,
             selected_device: None,
+            transfer_shown: None,
             queue: match &session.last_track {
                 Some(current) if !session.last_queue_rows.is_empty() => {
                     // The queue as it was at close, shown until something
@@ -2452,6 +2491,30 @@ impl App {
         }
     }
 
+    /// The device the "Playing on" badge names, by name and kind, when music
+    /// plays on another one: the device just switched to at once, before
+    /// Spotify names it, and otherwise the one Spotify reports.
+    pub fn playing_on(&self) -> Option<(Option<String>, Option<String>)> {
+        let now = self.now_playing()?;
+        if let Some((device_id, at)) = &self.transfer_shown
+            && at.elapsed() < TRANSFER_SHOWN_FOR
+            && self.selected_device.as_ref() == Some(device_id)
+        {
+            if self.soloist_device_id.as_ref() == Some(device_id) {
+                return None;
+            }
+            let device = self
+                .devices
+                .iter()
+                .find(|device| device.id.as_ref() == Some(device_id));
+            let named = |field: fn(&crate::api::models::Device) -> &String| {
+                device.map(field).filter(|text| !text.is_empty()).cloned()
+            };
+            return Some((named(|device| &device.name), named(|device| &device.kind)));
+        }
+        (!now.local && !self.targets_own_soloist()).then_some((now.device_name, now.device_kind))
+    }
+
     /// Soloist's own local process still uses the remote command path and
     /// queue capabilities. Its private audio route is tracked separately.
     pub fn targets_own_soloist(&self) -> bool {
@@ -2720,6 +2783,7 @@ impl App {
             position_ms,
             at: Instant::now(),
             confirmation,
+            pushed: None,
         });
     }
 
@@ -2732,9 +2796,45 @@ impl App {
     fn intent_held(&self, intent: &TrackIntent) -> bool {
         intent.at.elapsed() < PLAYBACK_HOLD
             || self.queued_play.is_some()
+            || intent.pushed.as_ref().is_some_and(PushedStart::fresh)
             || (matches!(intent.confirmation, TrackConfirmation::Local)
                 && self.local.loading
                 && self.local.loading_uri.as_deref() == Some(intent.uri.as_str()))
+    }
+
+    /// A Connect push names the song another device plays, before the Web
+    /// API does. The song chosen for that device shows as started, its clock
+    /// running, and the device just switched to has arrived.
+    fn note_remote_push(&mut self, playback: &crate::player::RemotePlayback) {
+        if self
+            .transfer_shown
+            .as_ref()
+            .is_some_and(|(device, _)| *device == playback.device_id)
+        {
+            self.transfer_shown = None;
+        }
+        let for_device = match self.target() {
+            Target::Remote(Some(device)) => device == playback.device_id,
+            // A device the Web API names without an id, such as a Sonos.
+            Target::Remote(None) => true,
+            Target::Local => false,
+        };
+        let Some(intent) = self.intent_track.as_ref() else {
+            return;
+        };
+        if !matches!(intent.confirmation, TrackConfirmation::Remote { .. })
+            || !self.intent_held(intent)
+        {
+            return;
+        }
+        let started = for_device && self.same_recording(&playback.track_uri, &intent.uri);
+        if let Some(intent) = self.intent_track.as_mut() {
+            intent.pushed = started.then(|| PushedStart {
+                at: Instant::now(),
+                position_ms: playback.position_ms,
+                playing: playback.playing,
+            });
+        }
     }
 
     /// Whether `uri` is a song the listener has moved on from, named late: it
@@ -2781,8 +2881,11 @@ impl App {
             && poll > *after_poll
         {
             // A phone takes a while to start the song and longer to say so:
-            // going back to the old one before then only flickers.
-            let waited = intent.at.elapsed() >= REMOTE_REVERT_AFTER;
+            // going back to the old one before then only flickers. Once
+            // Spotify's own push said it started, an answer naming another
+            // song is the Web API lagging behind.
+            let waited = intent.at.elapsed() >= REMOTE_REVERT_AFTER
+                && !intent.pushed.as_ref().is_some_and(PushedStart::fresh);
             if arrived || (*mismatches > 0 && waited) {
                 settled = true;
             } else {
@@ -2882,11 +2985,17 @@ impl App {
         let mut now = self.cached_track_preview(&intent.uri, intent.position_ms)?;
         let actual = self.now_playing_live();
         now.local = matches!(intent.confirmation, TrackConfirmation::Local);
-        now.playing = match self.optimistic_playing {
-            Some((playing, at)) if at.elapsed() < PLAYBACK_HOLD => playing,
+        let pushed = intent.pushed.filter(PushedStart::fresh);
+        now.playing = match (self.optimistic_playing, pushed) {
+            (Some((playing, at)), _) if at.elapsed() < PLAYBACK_HOLD => playing,
+            (_, Some(pushed)) => pushed.playing,
             _ => self.queued_play.is_some() || actual.as_ref().is_some_and(|now| now.playing),
         };
-        now.loading = true;
+        // Started, as Spotify's own push said: its clock runs from there.
+        now.loading = pushed.is_none();
+        if let Some(pushed) = pushed {
+            now.position_ms = pushed.position_now(now.duration_ms);
+        }
         now.resuming = false;
         if let Some(actual) = actual {
             now.device_name = actual.device_name;
@@ -3577,8 +3686,11 @@ impl App {
                 }
                 Event::Local(state) => self.handle_local(*state),
                 Event::MixedPlayback(active) => self.on_mixed_playback(active),
-                Event::RemoteChanged => {
+                Event::RemoteChanged(playback) => {
                     self.remote_pushed_at.get_or_insert_with(Instant::now);
+                    if let Some(playback) = playback {
+                        self.note_remote_push(&playback);
+                    }
                 }
                 Event::RemoteVolume { device_id, volume } => {
                     self.handle_remote_volume(&device_id, volume);
@@ -10458,6 +10570,14 @@ impl App {
                             state,
                             received_at: Instant::now(),
                         });
+                        if let Some((shown, _)) = &self.transfer_shown
+                            && self.remote.as_ref().is_some_and(|remote| {
+                                remote.state.device.as_ref().and_then(|d| d.id.as_deref())
+                                    == Some(shown.as_str())
+                            })
+                        {
+                            self.transfer_shown = None;
+                        }
                         let current_modes = self.remote.as_ref().map(modes);
                         self.reconcile_remote_modes(previous_modes, current_modes);
                         if self.mixed_playback
@@ -12362,11 +12482,21 @@ impl App {
                     self.poll_remote_soon();
                     self.refresh_devices();
                 }
-                Err(error) => self.toast_error(
-                    // Translators: {error} is an error message.
-                    gettext(self.locale, "Couldn't switch device: {error}")
-                        .replace("{error}", &error.to_string()),
-                ),
+                Err(error) => {
+                    // Not switched: the badge goes back to the truth.
+                    if self
+                        .transfer_shown
+                        .as_ref()
+                        .is_some_and(|(shown, _)| *shown == device_id)
+                    {
+                        self.transfer_shown = None;
+                    }
+                    self.toast_error(
+                        // Translators: {error} is an error message.
+                        gettext(self.locale, "Couldn't switch device: {error}")
+                            .replace("{error}", &error.to_string()),
+                    );
+                }
             },
             ApiResponse::QueueRemoved { result } => {
                 if let Err(error) = result {
@@ -14858,6 +14988,7 @@ impl App {
         }
         if Some(device_id.as_str()) == self.local_device_id.as_deref() {
             self.selected_device = None;
+            self.transfer_shown = None;
             self.show_devices = false;
             if !self.local.is_active() {
                 // Connect transfers the active device's full playback state.
@@ -14886,6 +15017,7 @@ impl App {
 
     fn transfer_remote(&mut self, device_id: String, play: bool) {
         self.selected_device = Some(device_id.clone());
+        self.transfer_shown = Some((device_id.clone(), Instant::now()));
         self.backend.api(ApiRequest::Transfer { device_id, play });
     }
 
@@ -38560,6 +38692,189 @@ mod tests {
                 .commands
                 .contains(&egui::ViewportCommand::Fullscreen(false))
         );
+    }
+
+    /// Signed in, and a phone playing `song`.
+    fn phone_playing(app: &mut App, song: &str) {
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        app.network_reachable = true;
+        app.selected_device = Some("phone".into());
+        app.remote = Some(phone_snapshot(song));
+    }
+
+    fn phone_snapshot(song: &str) -> RemoteSnapshot {
+        let mut phone = soloist_snapshot(Some(song), false);
+        phone.state.device = Some(Device {
+            id: Some("phone".into()),
+            name: "Phone".into(),
+            kind: "Smartphone".into(),
+            ..Default::default()
+        });
+        phone.state.is_playing = true;
+        phone
+    }
+
+    fn pushed(device: &str, song: &str, playing: bool, position_ms: u32) -> Event {
+        Event::RemoteChanged(Some(crate::player::RemotePlayback {
+            device_id: device.into(),
+            track_uri: song.into(),
+            playing,
+            position_ms,
+        }))
+    }
+
+    /// The Web API answers a poll naming `song` on the phone.
+    fn phone_answers(app: &mut App, song: &str) {
+        app.remote_poll_seq += 1;
+        app.remote_poll_pending = true;
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(phone_snapshot(song).state)),
+        });
+    }
+
+    /// A song double-clicked for a phone shows at once, waiting. When
+    /// Spotify's push says the phone started it, its clock runs from there,
+    /// a poll before the Web API knows, and the Web API naming the song
+    /// before, as it does for a while, does not take it away.
+    #[test]
+    fn a_song_started_on_a_phone_runs_from_spotifys_push() {
+        let mut app = headless_app();
+        let (a, b) = ("spotify:track:a", "spotify:track:b");
+        phone_playing(&mut app, a);
+        app.track_cache.insert(
+            "b".into(),
+            Track {
+                id: Some("b".into()),
+                uri: b.into(),
+                name: "B".into(),
+                duration_ms: 200_000,
+                ..Default::default()
+            },
+        );
+        app.expect_track(b.into(), 0);
+        let now = app.now_playing().unwrap();
+        assert_eq!(
+            (now.uri.as_str(), now.loading, now.position_ms),
+            (b, true, 0)
+        );
+
+        // The song on another device says nothing of this one.
+        app.handle_backend_events(vec![pushed("speaker", b, true, 9_000)]);
+        assert!(app.now_playing().unwrap().loading);
+
+        app.handle_backend_events(vec![pushed("phone", b, true, 1_200)]);
+        let now = app.now_playing().unwrap();
+        assert_eq!(now.uri, b);
+        assert!(!now.loading, "started");
+        assert!(now.playing);
+        assert!(
+            (1_200..1_700).contains(&now.position_ms),
+            "{}",
+            now.position_ms
+        );
+        if let Some(pushed) = app
+            .intent_track
+            .as_mut()
+            .and_then(|intent| intent.pushed.as_mut())
+        {
+            pushed.at -= Duration::from_secs(2);
+        }
+        let position = app.now_playing().unwrap().position_ms;
+        assert!(
+            (3_200..3_700).contains(&position),
+            "the clock runs: {position}"
+        );
+
+        // Long past the usual wait, the Web API still names the song before.
+        if let Some(intent) = &mut app.intent_track {
+            intent.at -= PLAYBACK_HOLD;
+        }
+        for _ in 0..3 {
+            phone_answers(&mut app, a);
+            assert_eq!(app.now_playing().unwrap().uri, b, "no flick back");
+        }
+        // Agreement settles on the Web API's report.
+        phone_answers(&mut app, b);
+        assert!(app.intent_track.is_none());
+        assert_eq!(app.now_playing().unwrap().uri, b);
+        app.backend.shutdown();
+    }
+
+    /// A push that names another song for the phone takes the start back:
+    /// the song waits again, and once the hold is over the truth stands.
+    #[test]
+    fn a_push_for_another_song_leaves_the_choice_waiting() {
+        let mut app = headless_app();
+        let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+        phone_playing(&mut app, a);
+        app.track_cache.insert(
+            "b".into(),
+            Track {
+                id: Some("b".into()),
+                uri: b.into(),
+                duration_ms: 200_000,
+                ..Default::default()
+            },
+        );
+        app.expect_track(b.into(), 0);
+        app.handle_backend_events(vec![pushed("phone", b, true, 0)]);
+        assert!(!app.now_playing().unwrap().loading);
+        app.handle_backend_events(vec![pushed("phone", c, true, 0)]);
+        let now = app.now_playing().unwrap();
+        assert_eq!((now.uri.as_str(), now.loading), (b, true));
+        if let Some(intent) = &mut app.intent_track {
+            intent.at -= PLAYBACK_HOLD;
+        }
+        phone_answers(&mut app, c);
+        phone_answers(&mut app, c);
+        assert_eq!(app.now_playing().unwrap().uri, c);
+        app.backend.shutdown();
+    }
+
+    /// The "Playing on" badge names the device just chosen at once, and
+    /// goes back to what Spotify says when the switch fails.
+    #[test]
+    fn the_device_switched_to_is_named_at_once() {
+        let mut app = headless_app();
+        phone_playing(&mut app, "spotify:track:a");
+        app.devices = vec![
+            Device {
+                id: Some("phone".into()),
+                name: "Phone".into(),
+                kind: "Smartphone".into(),
+                ..Default::default()
+            },
+            Device {
+                id: Some("speaker".into()),
+                name: "Kitchen".into(),
+                kind: "Speaker".into(),
+                ..Default::default()
+            },
+        ];
+        let phone = Some((Some("Phone".into()), Some("Smartphone".into())));
+        let kitchen = Some((Some("Kitchen".into()), Some("Speaker".into())));
+        assert_eq!(app.playing_on(), phone);
+        app.transfer("speaker".into());
+        assert_eq!(app.playing_on(), kitchen, "before Spotify says so");
+        // Spotify's push names it: the truth from here on.
+        app.handle_backend_events(vec![pushed("speaker", "spotify:track:a", true, 0)]);
+        assert!(app.transfer_shown.is_none());
+
+        app.transfer("speaker".into());
+        app.handle_api(ApiResponse::Transferred {
+            device_id: "speaker".into(),
+            result: Err(crate::api::ApiError::RateLimited),
+        });
+        assert_eq!(app.playing_on(), phone, "not switched");
+
+        // Our own Soloist is this computer: no badge.
+        app.soloist_device_id = Some("own".into());
+        app.transfer("own".into());
+        assert_eq!(app.playing_on(), None);
+        app.backend.shutdown();
     }
 
     fn headless_app() -> App {

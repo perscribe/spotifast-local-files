@@ -1078,11 +1078,12 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         ));
     }
     ui.add_space(4.0);
-    let remote = now.is_some_and(|now| !now.local) && !app.targets_own_soloist();
+    let playing_on = app.playing_on();
+    let remote = playing_on.is_some();
     // Playing elsewhere, the button shows that device's own icon.
-    let icon = now
-        .filter(|_| remote)
-        .and_then(|now| now.device_kind.as_deref())
+    let icon = playing_on
+        .as_ref()
+        .and_then(|(_, kind)| kind.as_deref())
         .map_or(Icon::Speaker, super::devices::device_icon);
     let devices = theme::icon_button(
         ui,

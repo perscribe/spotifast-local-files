@@ -6,6 +6,8 @@ What changed in this modified version. Changes in Spotifast itself are in
 ## Unreleased
 
 - **Local Files** is spelled like Spotify's, with its own green folder tile instead of a computer icon.
+- A song chosen for your phone or another device starts its clock as soon as Spotify says it started there.
+- **Playing on** names the device you switch to at once.
 
 ## 1.0.0
 
