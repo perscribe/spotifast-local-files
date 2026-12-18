@@ -73,6 +73,8 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Dependency sources
         run: python3 .github/scripts/check-dependency-sources.py
+      - name: Reusable workflow calls can start
+        run: python3 .github/scripts/check-workflow-calls.py
       - name: No review evidence in the tree
         run: python3 .github/scripts/check-review-evidence.py
       - name: New settings need approval

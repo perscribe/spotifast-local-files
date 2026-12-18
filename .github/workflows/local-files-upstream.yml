@@ -110,7 +110,10 @@ jobs:
     name: Release
     needs: prepare
     if: needs.prepare.outputs.head != '' && needs.prepare.outputs.key == 'yes' && needs.prepare.outputs.auto == 'true'
+    # Everything the called jobs ask for, even those skipped for an update
+    # (the wait for CI reads Actions): GitHub will not start the run otherwise.
     permissions:
+      actions: read
       contents: write
     uses: ./.github/workflows/local-files-release.yml
     with:

@@ -30,6 +30,11 @@ import upstream  # noqa: E402
 _spec = importlib.util.spec_from_file_location("sync_repo_page", Path(__file__).resolve().parent / "sync-repo-page.py")
 sync_repo_page = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(sync_repo_page)
+_spec = importlib.util.spec_from_file_location(
+    "check_workflow_calls", Path(__file__).resolve().parents[2] / ".github" / "scripts" / "check-workflow-calls.py"
+)
+check_workflow_calls = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(check_workflow_calls)
 
 FORK = "perscribe/spotifast-local-files"
 WXS = (
@@ -789,6 +794,54 @@ class RepoPage(unittest.TestCase):
         self.assertEqual((topics, switch), (["rust"], None))
         self.assertEqual(lines[0], "topics: +rust, -old")
         self.assertIn("only for public", lines[1])
+
+
+class WorkflowCalls(unittest.TestCase):
+    """check-workflow-calls.py: a reusable call GitHub would refuse to start."""
+
+    CALLED = (
+        "on:\n  workflow_call:\n    inputs:\n      tag: {type: string, required: true}\n"
+        "    secrets:\n      KEY: {required: true}\n"
+        "permissions: {}\n"
+        "jobs:\n  wait:\n    runs-on: ubuntu-latest\n    permissions:\n      actions: read\n    steps: []\n"
+        "  publish:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps: []\n"
+    )
+
+    def problems(self, job):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        flows = Path(folder.name, ".github", "workflows")
+        flows.mkdir(parents=True)
+        (flows / "called.yml").write_text(self.CALLED, encoding="utf-8")
+        (flows / "caller.yml").write_text(
+            "on: workflow_dispatch\npermissions: {}\njobs:\n  go:\n" + job, encoding="utf-8"
+        )
+        return check_workflow_calls.check(Path(folder.name))
+
+    def test_the_real_workflows_can_start(self):
+        self.assertEqual(check_workflow_calls.check(), [])
+
+    def test_a_call_granting_less_than_a_called_job_asks_fails(self):
+        found = self.problems(
+            "    permissions:\n      contents: write\n    uses: ./.github/workflows/called.yml\n"
+            "    with: {tag: v1}\n    secrets: {KEY: x}\n"
+        )
+        self.assertEqual(len(found), 1)
+        self.assertIn("actions: read", found[0])
+
+    def test_missing_and_unknown_inputs_and_secrets_fail(self):
+        found = self.problems(
+            "    permissions:\n      actions: read\n      contents: write\n"
+            "    uses: ./.github/workflows/called.yml\n    with: {head: x}\n    secrets: {OTHER: x}\n"
+        )
+        self.assertEqual(len(found), 4, found)
+
+    def test_a_complete_call_passes(self):
+        found = self.problems(
+            "    permissions:\n      actions: read\n      contents: write\n"
+            "    uses: ./.github/workflows/called.yml\n    with: {tag: v1}\n    secrets: inherit\n"
+        )
+        self.assertEqual(found, [])
 
 
 if __name__ == "__main__":
