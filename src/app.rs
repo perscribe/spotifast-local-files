@@ -21352,13 +21352,10 @@ fn local_load(request: &PlayRequest, shuffle: bool) -> LoadSpec {
         && request.uris.len() == 1
         && request.uris[0].contains(":track:");
     if single_song {
-        // The song is a context of its own, which autoplay continues; it
-        // plays on with the listener's shuffle like any other.
         return LoadSpec {
             context_uri: Some(request.uris[0].clone()),
             position_ms: request.position_ms,
             play: true,
-            shuffle: shuffle.then_some(true),
             ..LoadSpec::default()
         };
     }
