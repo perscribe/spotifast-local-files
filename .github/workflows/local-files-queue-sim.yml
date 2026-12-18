@@ -1,0 +1,95 @@
+# Long runs of the queue simulator (src/app/queue_sim.rs), by hand. The tests
+# in CI play a few hundred sessions per mode; before a release this plays as
+# many as asked, split into shards that run at once. The test binary is built
+# once and every shard runs it.
+name: Queue simulator
+
+on:
+  workflow_dispatch:
+    inputs:
+      sessions:
+        description: Sessions per mode
+        default: '100000'
+      shards:
+        description: Shards per mode
+        default: '20'
+      undone:
+        description: Also check that nothing the listener chose is undone by itself
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build the tests
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CMAKE_GENERATOR: Ninja
+    outputs:
+      shards: ${{ steps.shards.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pinned Rust toolchain
+        run: rustup toolchain install
+      - name: GLEW for libprojectM
+        run: vcpkg install glew:x64-windows-static
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      # CI's all-features tests build the same; this only reads their cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-tests-all-features-msvc-${{ env.VCToolsVersion }}
+          save-if: false
+      - name: Build the library tests
+        shell: pwsh
+        run: |
+          $out = cargo test --locked --all-features --lib --no-run --message-format=json | ForEach-Object { $_ | ConvertFrom-Json }
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $exe = ($out | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable }).executable | Select-Object -Last 1
+          New-Item -ItemType Directory sim | Out-Null
+          Copy-Item $exe sim/spotifast-tests.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sim
+          path: sim/
+          retention-days: 3
+      - name: Shards
+        id: shards
+        env:
+          SHARDS: ${{ inputs.shards }}
+        shell: pwsh
+        run: |
+          $list = (0..([int]$env:SHARDS - 1)) -join ','
+          "list=[$list]" >> $env:GITHUB_OUTPUT
+
+  run:
+    name: ${{ matrix.mode }} ${{ matrix.shard }}
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [built-in, soloist, mixed]
+        shard: ${{ fromJSON(needs.build.outputs.shards) }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sim
+      - name: Play the sessions
+        env:
+          QUEUE_SIM_MODE: ${{ matrix.mode }}
+          QUEUE_SIM_SESSIONS: ${{ inputs.sessions }}
+          QUEUE_SIM_SHARDS: ${{ inputs.shards }}
+          QUEUE_SIM_SHARD: ${{ matrix.shard }}
+          QUEUE_SIM_UNDONE: ${{ inputs.undone && '1' || '0' }}
+          QUEUE_SIM_THREADS: '4'
+          QUEUE_SIM_FAILURES: '20'
+        run: ./spotifast-tests.exe 'queue_sim::' --test-threads 1
