@@ -14094,7 +14094,10 @@ impl App {
             }
             None => {}
         }
-        let expected_track = keys.iter().find(|key| key.contains(":track:")).cloned();
+        let expected_track = keys
+            .iter()
+            .find(|key| key.contains(":track:") || key.starts_with(LOCAL_URI_PREFIX))
+            .cloned();
         if let Some(uri) = expected_track {
             if let Some(context) = &request.context_uri {
                 self.cache_track_from_context(context, &uri);
@@ -22710,6 +22713,46 @@ mod tests {
             ),
             "{requests:?}"
         );
+        app.backend.shutdown();
+    }
+
+    /// A local file started in a mixed playlist on our Soloist is the
+    /// playing song at once, like any other start. Without it the player
+    /// bar fell back to Soloist's last report, a song from before, and then
+    /// to the song started before that.
+    #[test]
+    fn a_local_file_started_on_soloist_shows_as_playing_until_soloist_says_so() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.soloist_device_id = Some("own".into());
+        app.selected_device = Some("own".into());
+        let file = "spotify:local:Artist:Album:One:180";
+        app.track_cache.insert(
+            util::uri_id(file).unwrap().into(),
+            Track {
+                uri: file.into(),
+                name: "One".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            },
+        );
+        // Soloist still tells of a song from before the last start.
+        app.remote = Some(soloist_snapshot(Some("spotify:track:before"), false));
+        app.apply(
+            Action::PlayContext {
+                uri: "spotify:playlist:mixed".into(),
+                offset_uri: Some(file.into()),
+                offset_index: None,
+            },
+            &ctx,
+        );
+        assert_eq!(app.current_track_uri().as_deref(), Some(file));
+        assert_eq!(app.now_playing().map(|now| now.uri).as_deref(), Some(file));
+
+        // A report asked for before the play went out names the old song.
+        app.remote_poll_seq += 1;
+        app.reconcile_remote_track_intent(app.remote_poll_seq, Some("spotify:track:before"));
+        assert_eq!(app.current_track_uri().as_deref(), Some(file));
         app.backend.shutdown();
     }
 
