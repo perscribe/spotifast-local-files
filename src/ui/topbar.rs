@@ -83,6 +83,21 @@ struct TopbarFit {
     labels: bool,
 }
 
+/// How many of the two buttons before the settings, the mini player's and
+/// then MilkDrop's, give way so the field keeps its narrowest width in
+/// `room`, of which `controls` and the badges as `icons` take the rest.
+/// `spare` is how many of them the bar shows. The panels keep the page
+/// wide enough for every button (`least_width`), so only a window held
+/// under its minimum, by a tiling window manager or a fixed-size capture,
+/// gets here. Both keep their keyboard shortcuts.
+fn buttons_given_way(room: f32, controls: f32, icons: f32, spare: usize) -> usize {
+    (0..=spare)
+        .find(|&gone| {
+            room - controls + gone as f32 * (ICON_BUTTON_SIZE + ITEM_SPACING) - icons >= SEARCH_MIN
+        })
+        .unwrap_or(spare)
+}
+
 /// Divide the bar. The search field keeps the half it has always had, but
 /// never so much that the right end has to reach over it, and the badges
 /// fall back to their icons before the field shrinks past reading size.
@@ -342,8 +357,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 badge_width(device_galley.as_ref(), DEVICE_BADGE_PADDING, labels)
                     + badge_width(update_galley.as_ref(), UPDATE_BADGE_PADDING, labels)
             };
+            let visualizers = app.visualizers_available();
             let controls = RIGHT_CONTROLS_WIDTH
-                - if !app.visualizers_available() {
+                - if !visualizers {
                     ICON_BUTTON_SIZE + ITEM_SPACING
                 } else {
                     0.0
@@ -360,6 +376,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 };
 
             let search_room = (ui.available_width() - window_controls.topbar_width).max(0.0);
+            let given_way = buttons_given_way(
+                search_room,
+                controls,
+                badges(false),
+                1 + usize::from(visualizers),
+            );
+            let show_mini_player = given_way == 0;
+            let show_milkdrop = visualizers && given_way < 2;
+            let controls = controls - given_way as f32 * (ICON_BUTTON_SIZE + ITEM_SPACING);
             // What sits before the field: the page padding, the navigation
             // buttons, and any window buttons. The panels beside the page
             // keep room for it (`least_width`).
@@ -616,7 +641,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.actions.push(Action::Open(Page::Settings));
                 }
-                if app.visualizers_available()
+                if show_milkdrop
                     && theme::icon_button(
                         ui,
                         Icon::AudioLines,
@@ -636,18 +661,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.actions.push(Action::ToggleWinampMilkdrop);
                 }
-                if theme::icon_button(
-                    ui,
-                    Icon::Shrink,
-                    ICON_BUTTON_ICON,
-                    palette.secondary,
-                    palette.text,
-                    super::keys::platform_shortcut(
-                        &gettext(locale, "Mini player (Ctrl+M)"),
-                        &gettext(locale, "Mini player (Cmd+Shift+M)"),
-                    ),
-                )
-                .clicked()
+                if show_mini_player
+                    && theme::icon_button(
+                        ui,
+                        Icon::Shrink,
+                        ICON_BUTTON_ICON,
+                        palette.secondary,
+                        palette.text,
+                        super::keys::platform_shortcut(
+                            &gettext(locale, "Mini player (Ctrl+M)"),
+                            &gettext(locale, "Mini player (Cmd+Shift+M)"),
+                        ),
+                    )
+                    .clicked()
                 {
                     app.actions.push(Action::ToggleWinampWindow);
                 }
@@ -822,6 +848,37 @@ mod topbar_fit_tests {
             page_filter_width(NARROWEST_BAR, RIGHT_CONTROLS_WIDTH, SEARCH_MIN),
             0.0
         );
+    }
+
+    /// A page held under its least width, as at an 820 px window with the
+    /// sidebar and the Queue open, makes the mini player and then MilkDrop
+    /// buttons give way before the right end reaches over the field. A
+    /// page with room for the field keeps both.
+    #[test]
+    fn a_bar_under_its_least_width_gives_up_buttons_not_the_field() {
+        let step = ICON_BUTTON_SIZE + ITEM_SPACING;
+        let controls = RIGHT_CONTROLS_WIDTH;
+        assert_eq!(buttons_given_way(NARROWEST_BAR, controls, CHIP * 2.0, 2), 0);
+        assert_eq!(
+            buttons_given_way(controls + SEARCH_MIN, controls, 0.0, 2),
+            0
+        );
+        assert_eq!(
+            buttons_given_way(controls + SEARCH_MIN - 1.0, controls, 0.0, 2),
+            1
+        );
+        assert_eq!(
+            buttons_given_way(controls + SEARCH_MIN - step - 1.0, controls, 0.0, 2),
+            2
+        );
+        // The bar of the report: a 330 px page leaves 218 after the lead.
+        let room = 218.0;
+        let gone = buttons_given_way(room, controls, 0.0, 2);
+        assert_eq!(gone, 2);
+        let fit = topbar_fit(room, controls - gone as f32 * step, 0.0, 0.0);
+        assert!(controls - gone as f32 * step + fit.search <= room);
+        // Without MilkDrop only the mini player can go.
+        assert_eq!(buttons_given_way(10.0, controls - step, 0.0, 1), 1);
     }
 
     #[test]

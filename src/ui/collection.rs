@@ -360,8 +360,10 @@ pub fn actions_row(
 ) {
     let palette = app.palette;
     let locale = app.locale;
+    let mut filter = filter;
+    let mut wrapped = false;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
+        ui.spacing_mut().item_spacing.x = ACTIONS_SPACING;
         if let Some(uri) = &actions.play_uri {
             let context_here = app.playing_context_uri().as_deref() == Some(uri.as_str());
             let now_playing_here = context_here && app.believed_playing();
@@ -532,33 +534,94 @@ pub fn actions_row(
                 }
             });
         }
-        if let Some(filter) = filter {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let field = widgets::search_field(
-                    ui,
-                    &palette,
-                    locale,
-                    egui::Id::unique(("collection-filter", actions.name)),
-                    filter,
-                    // The same words as the top bar's field for this filter.
-                    &gettext(locale, "Search in playlist"),
-                    220.0,
-                );
-                // Ctrl+F, when the top bar had no room for its own field.
-                if std::mem::take(&mut app.filter_focus_requested) {
-                    field.request_focus();
-                }
-                if let Some(menu) = &actions.sort {
-                    sort_menu(app, ui, menu);
-                }
-            });
-        } else if let Some(menu) = &actions.sort {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                sort_menu(app, ui, menu);
-            });
+        // The filter and the sort menu end the row while they fit beside
+        // the buttons, which they may reach into the gap before. A page
+        // narrower than that gives them a row of their own, so they never
+        // run over the Play button or past the page's left edge.
+        let gap = ui.spacing().item_spacing.x;
+        let trailing = trailing_width(filter.is_some(), sort_width(app, ui, &actions));
+        wrapped = trailing > ui.available_width() + gap;
+        if !wrapped {
+            trailing_controls(app, ui, &actions, filter.as_deref_mut(), FILTER_WIDTH);
         }
     });
+    if wrapped {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = ACTIONS_SPACING;
+            let width = wrapped_filter_width(ui.available_width(), sort_width(app, ui, &actions));
+            trailing_controls(app, ui, &actions, filter, width);
+        });
+    }
     ui.add_space(14.0);
+}
+
+/// The filter field's width beside the Play button.
+const FILTER_WIDTH: f32 = 220.0;
+/// The narrowest the filter gets on a row of its own.
+const FILTER_MIN_WIDTH: f32 = 120.0;
+/// The gap between the controls of an actions row.
+const ACTIONS_SPACING: f32 = 18.0;
+
+/// How wide the filter and the sort menu are together at their usual size.
+fn trailing_width(filter: bool, sort: Option<f32>) -> f32 {
+    match (filter, sort) {
+        (true, Some(sort)) => FILTER_WIDTH + ACTIONS_SPACING + sort,
+        (true, None) => FILTER_WIDTH,
+        (false, Some(sort)) => sort,
+        (false, None) => 0.0,
+    }
+}
+
+/// The filter's width on a row of its own `room` wide, beside a sort menu
+/// `sort` wide: its usual width while that fits, and less, down to a width
+/// that still reads, when it does not.
+fn wrapped_filter_width(room: f32, sort: Option<f32>) -> f32 {
+    let beside = sort.map_or(0.0, |sort| sort + ACTIONS_SPACING);
+    (room - beside).clamp(FILTER_MIN_WIDTH, FILTER_WIDTH)
+}
+
+fn sort_width(app: &App, ui: &egui::Ui, actions: &Actions<'_>) -> Option<f32> {
+    actions
+        .sort
+        .as_ref()
+        .map(|menu| sort_button_width(ui, &sort_choices(app, menu).2))
+}
+
+/// The filter and the sort menu at the right end of an actions row.
+fn trailing_controls(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    actions: &Actions<'_>,
+    filter: Option<&mut String>,
+    filter_width: f32,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    if let Some(filter) = filter {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let field = widgets::search_field(
+                ui,
+                &palette,
+                locale,
+                egui::Id::unique(("collection-filter", actions.name)),
+                filter,
+                // The same words as the top bar's field for this filter.
+                &gettext(locale, "Search in playlist"),
+                filter_width,
+            );
+            // Ctrl+F, when the top bar had no room for its own field.
+            if std::mem::take(&mut app.filter_focus_requested) {
+                field.request_focus();
+            }
+            if let Some(menu) = &actions.sort {
+                sort_menu(app, ui, menu);
+            }
+        });
+    } else if let Some(menu) = &actions.sort {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            sort_menu(app, ui, menu);
+        });
+    }
 }
 
 /// The sort a sort menu choice makes from `sort`: a column keeps the
@@ -602,11 +665,20 @@ fn choose_table_sort(app: &mut App, page: &Page, sort: Option<TableSort>) {
     }
 }
 
-/// The sort menu beside a song table's filter: what the list is ordered
-/// by, and in which direction.
-fn sort_menu(app: &mut App, ui: &mut egui::Ui, menu: &SortMenu) {
+/// The sort button's chevron and label sizes.
+const SORT_ICON: f32 = 15.0;
+const SORT_TEXT: f32 = 13.0;
+
+/// What a sort menu offers, the column it sorts by now, and the label its
+/// button shows for that.
+type SortChoices = (
+    Vec<(Option<SortColumn>, Cow<'static, str>)>,
+    Option<SortColumn>,
+    Cow<'static, str>,
+);
+
+fn sort_choices(app: &App, menu: &SortMenu) -> SortChoices {
     let locale = app.locale;
-    let palette = app.palette;
     let sort = app.table_sorts.get(&menu.page).copied();
     let mut columns = vec![
         (None, gettext(locale, "Custom order")),
@@ -635,12 +707,38 @@ fn sort_menu(app: &mut App, ui: &mut egui::Ui, menu: &SortMenu) {
                 |(_, label)| label.clone(),
             ),
     };
+    (columns, column, label)
+}
+
+/// How wide the sort button showing `label` is: the button's padding on
+/// both sides of its chevron, the gap after it, and the label.
+fn sort_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let text = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_owned(),
+            theme::medium(SORT_TEXT),
+            egui::Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+    let spacing = ui.spacing();
+    2.0 * spacing.button_padding.x + SORT_ICON + spacing.icon_spacing + text
+}
+
+/// The sort menu beside a song table's filter: what the list is ordered
+/// by, and in which direction.
+fn sort_menu(app: &mut App, ui: &mut egui::Ui, menu: &SortMenu) {
+    let locale = app.locale;
+    let palette = app.palette;
+    let sort = app.table_sorts.get(&menu.page).copied();
+    let (columns, column, label) = sort_choices(app, menu);
     let ascending = sort.is_none_or(|sort| sort.ascending);
     let response = ui
         .add(
             egui::Button::image_and_text(
-                Icon::ChevronDown.image(palette.text, 15.0),
-                egui::RichText::new(label.as_ref()).font(theme::medium(13.0)),
+                Icon::ChevronDown.image(palette.text, SORT_ICON),
+                egui::RichText::new(label.as_ref()).font(theme::medium(SORT_TEXT)),
             )
             .fill(palette.surface)
             .corner_radius(12)
@@ -5552,6 +5650,97 @@ mod tests {
             next_sort(by(SortColumn::Artist, true), SortColumn::Title),
             by(SortColumn::Title, true)
         );
+    }
+
+    /// The filter and the sort menu end the actions row while they fit,
+    /// and take a row of their own on a page too narrow for them, so they
+    /// never run over the Play button or past the page's left edge, as at
+    /// an 820 px window with the sidebar and the Queue open.
+    #[test]
+    fn a_narrow_page_gives_the_filter_and_sort_menu_their_own_row() {
+        assert_eq!(trailing_width(true, Some(120.0)), 358.0);
+        assert_eq!(trailing_width(false, Some(120.0)), 120.0);
+        assert_eq!(trailing_width(true, None), FILTER_WIDTH);
+        assert_eq!(wrapped_filter_width(600.0, Some(120.0)), FILTER_WIDTH);
+        assert_eq!(wrapped_filter_width(282.0, Some(122.0)), 142.0);
+        assert_eq!(wrapped_filter_width(100.0, Some(122.0)), FILTER_MIN_WIDTH);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        let mut app = test_app();
+        let mut bounds = |width: f32| {
+            let mut tree = None;
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut filter = String::new();
+                        actions_row(
+                            &mut app,
+                            ui,
+                            Actions {
+                                play_uri: Some(crate::local_library::URI.into()),
+                                view: None,
+                                saved: None,
+                                saved_icons: (Icon::Heart, Icon::HeartFilled),
+                                saved_tooltips: Default::default(),
+                                owned_playlist: None,
+                                reload: None,
+                                name: "Local Files",
+                                save_radio: None,
+                                plays_shown_rows: true,
+                                sort: Some(SortMenu {
+                                    page: Page::LocalFiles,
+                                    album: true,
+                                    added: false,
+                                }),
+                            },
+                            Some(&mut filter),
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+                tree = output.platform_output.accesskit_update;
+            }
+            let tree = tree.expect("screen-reader tree");
+            let rect = |label: &str| {
+                let bounds = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .and_then(|(_, node)| node.bounds())
+                    .unwrap_or_else(|| panic!("{label} has bounds"));
+                egui::Rect::from_min_max(
+                    egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                    egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                )
+            };
+            (
+                rect("More"),
+                rect("Custom order"),
+                rect("Search in playlist"),
+            )
+        };
+
+        // #then a page with room keeps one row, as it always had
+        let (more, sort, field) = bounds(542.0);
+        assert!(sort.min.y < more.max.y, "one row: {more:?} {sort:?}");
+        assert!(sort.min.x > more.max.x, "{more:?} {sort:?}");
+        assert!(sort.max.x <= field.min.x, "{sort:?} {field:?}");
+
+        // #then a narrow page moves them under the buttons, inside the page
+        let (more, sort, field) = bounds(282.0);
+        assert!(sort.min.y >= more.max.y, "own row: {more:?} {sort:?}");
+        assert!(sort.min.x >= 0.0, "inside the page: {sort:?}");
+        assert!(field.max.x <= 282.0 + 0.5, "{field:?}");
+        assert!(sort.max.x <= field.min.x, "{sort:?} {field:?}");
     }
 
     /// The sort menu shows and changes the very sort the headings use, so
