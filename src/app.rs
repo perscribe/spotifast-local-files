@@ -543,6 +543,15 @@ struct PendingQueueAdd {
     write: Option<(u64, usize)>,
 }
 
+/// A song taken out of Playing next before Spotify took its addition.
+struct WithdrawnQueueAdd {
+    /// The write that carries it, and its place there.
+    write: (u64, usize),
+    uri: String,
+    /// Its addition landed, and its removal is on its way.
+    removing: bool,
+}
+
 /// A command for our Soloist that waits for the additions ahead of it.
 struct HeldCommand {
     at: Instant,
@@ -920,6 +929,14 @@ pub struct App {
     /// answer that still lists one under Next up, where the playlist has no
     /// such song, was read before it left.
     queue_left: Vec<(String, Instant)>,
+    /// Songs taken out of Playing next while Spotify still held back their
+    /// addition: the write, the song's place in it, the song, and whether its
+    /// removal has been sent since the addition landed.
+    queue_adds_withdrawn: Vec<WithdrawnQueueAdd>,
+    /// Writes still unanswered when the mixed queue started. They went to
+    /// Spotify's own queue, which may hold them back for minutes; the mixed
+    /// queue takes its own at once.
+    writes_before_mixed: HashSet<u64>,
     /// What the window's title bar says, as last set.
     window_title: String,
 
@@ -1819,6 +1836,8 @@ impl App {
             previous_pressed_at: None,
             queue_removed: None,
             queue_left: Vec::new(),
+            queue_adds_withdrawn: Vec::new(),
+            writes_before_mixed: HashSet::new(),
             window_title: String::new(),
             library: Library::default(),
             liked_songs: crate::liked::LikedSongs::default(),
@@ -4193,6 +4212,13 @@ impl App {
     fn on_mixed_playback(&mut self, active: bool) {
         let was = std::mem::replace(&mut self.mixed_playback, active);
         if !active {
+            self.writes_before_mixed.clear();
+            self.queue_adds_withdrawn.clear();
+        } else if !was {
+            let writes = self.pending_queue_batches.keys();
+            self.writes_before_mixed.extend(writes.copied());
+        }
+        if !active {
             if was {
                 let pending = self.pending_queue_adds.iter();
                 let sent: Vec<usize> = pending
@@ -4803,6 +4829,8 @@ impl App {
         self.queue_reorder_pending = None;
         self.queue_removed = None;
         self.queue_left.clear();
+        self.queue_adds_withdrawn.clear();
+        self.writes_before_mixed.clear();
         self.devices.clear();
         self.control_devices_stale = true;
         self.devices_fetched_at = None;
@@ -9493,6 +9521,15 @@ impl App {
                 {
                     if self.cancel_waiting_add(manual) {
                         unsent.push(*index);
+                    } else if let Some(write) = self.write_on_its_way(manual) {
+                        // Spotify holds the addition back: the song is not
+                        // there to take out yet. It goes once it lands.
+                        self.queue_adds_withdrawn.push(WithdrawnQueueAdd {
+                            write,
+                            uri: uri.clone(),
+                            removing: false,
+                        });
+                        unsent.push(*index);
                     }
                     self.remove_manual_queue_row(manual);
                 }
@@ -9985,6 +10022,25 @@ impl App {
                 .iter()
                 .any(|item| left(item.uri()) && self.not_in_context(item.uri()))
             {
+                return true;
+            }
+        }
+        // A song taken out while Spotify held its addition back lands later
+        // all the same, and goes again: an answer meanwhile that has one
+        // more copy queued by hand than the rows on show tells of it.
+        if let Some(by_hand) = self.mixed_by_hand {
+            let listed = &fetched.queue[..by_hand.min(fetched.queue.len())];
+            let extra = self.queue_adds_withdrawn.iter().any(|withdrawn| {
+                let uri = withdrawn.uri.as_str();
+                let copies = listed.iter().filter(|item| item.uri() == uri).count();
+                copies
+                    > self
+                        .manual_queue
+                        .iter()
+                        .filter(|queued| *queued == uri)
+                        .count()
+            });
+            if extra {
                 return true;
             }
         }
@@ -12639,6 +12695,8 @@ impl App {
                 }
                 // Either way the backend's queue is the truth now.
                 self.queue_removed = None;
+                self.queue_adds_withdrawn
+                    .retain(|withdrawn| !withdrawn.removing);
                 self.refresh_queue(true);
             }
             ApiResponse::QueueMoved { result } => {
@@ -12670,6 +12728,7 @@ impl App {
                 result,
             } => {
                 let target = self.pending_queue_batches.remove(&request);
+                let before_mixed = self.writes_before_mixed.remove(&request);
                 // Answered, whichever device is chosen by now.
                 for held in &mut self.skips_after_adds {
                     held.taken
@@ -12677,6 +12736,9 @@ impl App {
                 }
                 if result.is_err() {
                     self.remove_failed_queue_adds(request, added);
+                }
+                if before_mixed {
+                    self.remove_withdrawn_queue_adds(request, added);
                 }
                 for taken in &mut self.rows_taken {
                     for addition in &mut taken.adds {
@@ -13345,6 +13407,66 @@ impl App {
             self.pending_queue_batches.insert(*request, target);
         }
         self.backend.api(request);
+    }
+
+    /// The write still unanswered that carries the queued song at `row`, when
+    /// it went to Spotify's own queue before the mixed queue started.
+    fn write_on_its_way(&self, row: usize) -> Option<(u64, usize)> {
+        let mut pending = self.pending_queue_adds.iter();
+        let addition = pending.find(|addition| addition.manual_index == row)?;
+        addition
+            .write
+            .filter(|(write, _)| self.writes_before_mixed.contains(write))
+    }
+
+    /// Takes out the songs removed while their addition was held back, now
+    /// that `request` has landed the first `added` of its songs.
+    fn remove_withdrawn_queue_adds(&mut self, request: u64, added: usize) {
+        let mut landed = Vec::new();
+        self.queue_adds_withdrawn.retain_mut(|withdrawn| {
+            let (write, at) = withdrawn.write;
+            if write != request || withdrawn.removing {
+                return true;
+            }
+            if at >= added {
+                // Spotify turned it away: there is nothing to take out.
+                return false;
+            }
+            withdrawn.removing = true;
+            landed.push(withdrawn.uri.clone());
+            true
+        });
+        if landed.is_empty() {
+            return;
+        }
+        if !self.mixed_queue_editable() {
+            // Only the mixed queue on our Soloist lets a row go.
+            self.queue_adds_withdrawn
+                .retain(|withdrawn| !withdrawn.removing);
+            return;
+        }
+        // They land after every song queued by hand. Rows that wait higher
+        // up are found there too.
+        let (held, _) = self.rows_held();
+        let end = held + self.manual_queue.len();
+        let rows: Vec<(usize, String)> = landed
+            .iter()
+            .enumerate()
+            .map(|(at, uri)| (end + at, uri.clone()))
+            .collect();
+        let mut removed: std::collections::HashSet<String> = landed.into_iter().collect();
+        if let Some((earlier, at)) = self.queue_removed.take()
+            && at.elapsed() < PLAYBACK_HOLD
+        {
+            removed.extend(earlier);
+        }
+        self.queue_removed = Some((removed, Instant::now()));
+        self.queue_seq += 1;
+        self.backend.api(ApiRequest::RemoveFromQueue {
+            by_hand: end + rows.len(),
+            rows,
+            device_id: self.soloist_device_id.clone(),
+        });
     }
 
     /// Takes the queued song at `row` out of the additions still waiting
@@ -29652,6 +29774,80 @@ mod tests {
         assert_eq!(rows_shown(&app), moved);
         answer_queue(&mut app, playing, &[two, ctx]);
         assert_eq!(rows_shown(&app), moved, "the rebuild was not done");
+        app.backend.shutdown();
+    }
+
+    /// Spotify held back the addition of x, and the mixed queue started
+    /// meanwhile. x was taken out before it landed, so the removal could not
+    /// find it, and it came back when the addition landed.
+    #[test]
+    fn a_song_removed_before_its_held_back_addition_lands_goes_when_it_does() {
+        let (current, mine, x, next) = (
+            "spotify:track:current",
+            "spotify:track:mine",
+            "spotify:track:x",
+            "spotify:track:next",
+        );
+        let mut app = headless_app();
+        app.local_ready = false;
+        app.selected_device = Some("soloist".into());
+        app.soloist_device_id = Some("soloist".into());
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                item: Some(queued_song(current)),
+                is_playing: true,
+                device: Some(Device {
+                    id: Some("soloist".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.manual_queue = vec![mine.into(), x.into()];
+        app.pending_queue_adds = vec![PendingQueueAdd {
+            item: queued_song(x),
+            at: Instant::now(),
+            manual_index: 1,
+            write: Some((7, 0)),
+        }];
+        let target = app.target();
+        app.pending_queue_batches.insert(7, target);
+        app.on_mixed_playback(true);
+        app.backend.take_queue_requests();
+        app.queue = loaded_queue(current, &[mine, x, next]);
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::RemoveFromQueue {
+                rows: vec![(1, x.into())],
+            },
+            &ctx,
+        );
+        assert_eq!(rows_shown(&app), [mine, next]);
+        assert!(
+            app.backend.take_queue_requests().is_empty(),
+            "the player has no x to take out yet"
+        );
+        app.handle_api(ApiResponse::QueueBatchAdded {
+            request: 7,
+            added: 1,
+            result: Ok(()),
+        });
+        assert!(
+            app.backend
+                .take_queue_requests()
+                .iter()
+                .any(|request| matches!(
+                    request,
+                    ApiRequest::RemoveFromQueue { rows, .. } if rows.iter().any(|(_, uri)| uri == x)
+                ))
+        );
+        answer_mixed_queue(&mut app, current, &[mine, x, next], 2);
+        assert_eq!(rows_shown(&app), [mine, next], "x stays out");
+        app.handle_api(ApiResponse::QueueRemoved { result: Ok(()) });
+        answer_mixed_queue(&mut app, current, &[mine, next], 1);
+        assert_eq!(rows_shown(&app), [mine, next]);
+        assert_eq!(app.manual_queue, [mine]);
         app.backend.shutdown();
     }
 
