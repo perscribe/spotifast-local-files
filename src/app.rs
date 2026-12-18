@@ -1187,6 +1187,9 @@ pub struct App {
     shuffle_set_at: Option<Instant>,
     /// When repeat was last chosen here; a lagging report is not a change.
     repeat_set_at: Option<Instant>,
+    /// Whether the shuffle and the repeat were told again to a device that
+    /// reported others right after they were sent, so it is told once.
+    modes_resent: [bool; 2],
     /// When tracks recently came up unavailable, to spot a key-service
     /// cascade and reconnect once instead of skipping through an album.
     unavailable_at: Vec<Instant>,
@@ -1951,6 +1954,7 @@ impl App {
             repeat_wanted: RepeatMode::from_api(&session.repeat),
             shuffle_set_at: None,
             repeat_set_at: None,
+            modes_resent: [false; 2],
             unavailable_at: Vec::new(),
             last_unavailable_reconnect: None,
             premium_notice_shown: false,
@@ -4855,6 +4859,15 @@ impl App {
         {
             // Accept shuffle changes made by another client.
             self.shuffle_wanted = state.shuffle;
+        }
+        if state.repeat != self.local.repeat
+            && self
+                .repeat_set_at
+                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+        {
+            // And repeat changes, which the engine plays from then on.
+            self.repeat_wanted = state.repeat;
+            self.session_dirty = true;
         }
         if state.playback != self.local.playback {
             self.optimistic_playing = None;
@@ -10618,7 +10631,11 @@ impl App {
                             self.transfer_shown = None;
                         }
                         let current_modes = self.remote.as_ref().map(modes);
-                        self.reconcile_remote_modes(previous_modes, current_modes);
+                        let same_song = previous_uri.as_deref()
+                            == self.remote.as_ref().and_then(|remote| {
+                                remote.state.item.as_ref().map(|item| item.uri())
+                            });
+                        self.reconcile_remote_modes(previous_modes, current_modes, same_song);
                         if self.mixed_playback
                             && let Some(context) = self
                                 .remote
@@ -13986,6 +14003,7 @@ impl App {
         // can report the account's shuffle from before for a while; that
         // is the player catching up, never the listener changing it.
         self.shuffle_set_at = Some(Instant::now());
+        self.modes_resent = [false; 2];
         let shuffle = shuffle_first || self.shuffle_wanted;
         if request.offset_uri.is_none()
             && request.offset_position.is_none()
@@ -14888,6 +14906,7 @@ impl App {
         }
         self.shuffle_wanted = shuffle;
         self.shuffle_set_at = Some(Instant::now());
+        self.modes_resent[0] = false;
         self.session_dirty = true;
         if let Some(assumed) = &mut self.assumed_context {
             assumed.shuffle = Some(shuffle);
@@ -14922,7 +14941,12 @@ impl App {
     /// The repeat mode local playback follows: the engine's once it has a
     /// song, until then the one the last run saved.
     fn local_repeat(&self) -> RepeatMode {
-        if self.local.track.is_some() {
+        // Until the engine reports a repeat chosen just now, a load carries
+        // the chosen one rather than the engine's mode from before.
+        let settled = self
+            .repeat_set_at
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(5));
+        if self.local.track.is_some() && settled {
             self.local.repeat
         } else {
             self.repeat_wanted
@@ -14974,6 +14998,7 @@ impl App {
             Target::Local => {
                 self.local.repeat = mode;
                 self.repeat_wanted = mode;
+                self.repeat_set_at = Some(Instant::now());
                 self.session_dirty = true;
                 self.backend.player(PlayerCommand::Repeat(mode));
             }
@@ -14982,6 +15007,7 @@ impl App {
                 // Soloist keep the listener's choice.
                 self.repeat_wanted = mode;
                 self.repeat_set_at = Some(Instant::now());
+                self.modes_resent[1] = false;
                 self.session_dirty = true;
                 if let Some(remote) = self.remote.as_mut() {
                     remote.state.repeat_state = mode.api_name().to_string();
@@ -15647,6 +15673,7 @@ impl App {
         &mut self,
         previous: Option<RemoteModes>,
         current: Option<RemoteModes>,
+        same_song: bool,
     ) {
         let Some((shuffle, repeat, device)) = current else {
             return;
@@ -15656,21 +15683,6 @@ impl App {
         let same_device = previous
             .as_ref()
             .is_some_and(|(_, _, previous)| *previous == device);
-        if same_device {
-            let (previous_shuffle, previous_repeat, _) = previous.expect("checked above");
-            if previous_shuffle != shuffle && settled(self.shuffle_set_at) {
-                self.shuffle_wanted = shuffle;
-                self.session_dirty = true;
-            }
-            if previous_repeat != repeat && settled(self.repeat_set_at) {
-                self.repeat_wanted = repeat;
-                self.session_dirty = true;
-            }
-            return;
-        }
-        if device.is_none() || device != self.soloist_device_id || self.mixed_playback {
-            return;
-        }
         let mode = |action, flag, repeat: RepeatMode| ApiRequest::Remote {
             action,
             device_id: device.clone(),
@@ -15680,6 +15692,51 @@ impl App {
             flag,
             repeat: repeat.api_name().to_string(),
         };
+        if same_device {
+            let (previous_shuffle, previous_repeat, _) = previous.expect("checked above");
+            // A shuffle that changes with the song came with a play, which
+            // starts a context with the account's remembered shuffle; only
+            // a change on the same song is the listener's on that device.
+            // Repeat does change with the song: a skip ends repeat-one.
+            if previous_shuffle != shuffle && settled(self.shuffle_set_at) && same_song {
+                self.shuffle_wanted = shuffle;
+                self.session_dirty = true;
+            }
+            if previous_repeat != repeat && settled(self.repeat_set_at) {
+                self.repeat_wanted = repeat;
+                self.session_dirty = true;
+            }
+            // Right after a start or a choice the device can report the
+            // modes from before, or a new context the account's remembered
+            // shuffle. Ignoring that alone left it playing them: tell it the
+            // listener's once more.
+            if device.is_none() || self.mixed_playback {
+                return;
+            }
+            if shuffle != self.shuffle_wanted
+                && (!settled(self.shuffle_set_at) || !same_song)
+                && !self.modes_resent[0]
+            {
+                self.modes_resent[0] = true;
+                self.shuffle_set_at = Some(Instant::now());
+                self.backend.api(mode(
+                    RemoteAction::Shuffle,
+                    self.shuffle_wanted,
+                    RepeatMode::Off,
+                ));
+            }
+            if repeat != self.repeat_wanted && !settled(self.repeat_set_at) && !self.modes_resent[1]
+            {
+                self.modes_resent[1] = true;
+                self.repeat_set_at = Some(Instant::now());
+                self.backend
+                    .api(mode(RemoteAction::Repeat, false, self.repeat_wanted));
+            }
+            return;
+        }
+        if device.is_none() || device != self.soloist_device_id || self.mixed_playback {
+            return;
+        }
         if shuffle != self.shuffle_wanted {
             self.shuffle_set_at = Some(Instant::now());
             if let Some(remote) = self.remote.as_mut() {
@@ -21044,10 +21101,13 @@ fn local_load(request: &PlayRequest, shuffle: bool) -> LoadSpec {
         && request.uris.len() == 1
         && request.uris[0].contains(":track:");
     if single_song {
+        // The song is a context of its own, which autoplay continues; it
+        // plays on with the listener's shuffle like any other.
         return LoadSpec {
             context_uri: Some(request.uris[0].clone()),
             position_ms: request.position_ms,
             play: true,
+            shuffle: shuffle.then_some(true),
             ..LoadSpec::default()
         };
     }

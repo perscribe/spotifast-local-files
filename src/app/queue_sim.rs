@@ -3655,7 +3655,6 @@ fn shuffle_survives_a_start_in_another_playlist_on_the_built_in_player() {
 }
 
 #[test]
-#[ignore = "Soloist plays the remembered Shuffle, and the app neither sends its own again nor keeps showing it"]
 fn shuffle_survives_a_start_in_another_playlist_on_soloist() {
     shuffle_survives_a_start_in_another_playlist(Mode::Soloist);
 }
