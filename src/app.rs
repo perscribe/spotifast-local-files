@@ -268,6 +268,9 @@ struct TrackIntent {
     /// Set when a Connect push says the song started on the device it was
     /// chosen for: its clock runs from there.
     pushed: Option<PushedStart>,
+    /// When a queue read last named this song as the one playing: Spotify
+    /// has it, so a player state still naming the song before is lagging.
+    queue_named: Option<Instant>,
 }
 
 /// Where a Connect push found a chosen song on another device, and when.
@@ -2849,6 +2852,7 @@ impl App {
             at: Instant::now(),
             confirmation,
             pushed: None,
+            queue_named: None,
         });
     }
 
@@ -2929,6 +2933,22 @@ impl App {
     /// first later answer may still describe the old track, so a mismatch is
     /// held and checked once more. Agreement, or two later mismatches, settles
     /// on the reported state. Mismatches count once the command is answered.
+    /// A queue read naming the song a start chose as the one playing: the
+    /// device has it, whatever a slower player state still says.
+    fn note_queue_names_intent(&mut self, fetched: &crate::api::models::Queue) {
+        let named = fetched.currently_playing.as_ref().is_some_and(|item| {
+            self.intent_track
+                .as_ref()
+                .is_some_and(|intent| self.same_recording(item.uri(), &intent.uri))
+        });
+        if named
+            && let Some(intent) = &mut self.intent_track
+            && matches!(intent.confirmation, TrackConfirmation::Remote { .. })
+        {
+            intent.queue_named = Some(Instant::now());
+        }
+    }
+
     fn reconcile_remote_track_intent(&mut self, poll: u64, reported: Option<&str>) {
         let unanswered = self.start_unanswered();
         let held = self.skips_after_adds.iter().any(HeldCommand::skips);
@@ -2950,7 +2970,10 @@ impl App {
             // Spotify's own push said it started, an answer naming another
             // song is the Web API lagging behind.
             let waited = intent.at.elapsed() >= REMOTE_REVERT_AFTER
-                && !intent.pushed.as_ref().is_some_and(PushedStart::fresh);
+                && !intent.pushed.as_ref().is_some_and(PushedStart::fresh)
+                && !intent
+                    .queue_named
+                    .is_some_and(|at| at.elapsed() < PUSHED_START_HOLD);
             if arrived || (*mismatches > 0 && waited) {
                 settled = true;
             } else {
@@ -10853,6 +10876,7 @@ impl App {
                         let rows = fetched.queue.iter().map(|row| row.uri().to_string());
                         (Instant::now(), item.uri().to_string(), rows.collect())
                     });
+                    self.note_queue_names_intent(fetched);
                 }
                 // Partial reads and read failures must preserve optimistic
                 // additions while Spotify is still accepting their writes.
@@ -39392,6 +39416,43 @@ mod tests {
             seq: app.remote_poll_seq,
             result: Ok(Some(phone_snapshot(song).state)),
         });
+    }
+
+    /// A start the queue already shows as playing, while the player state
+    /// still names the song before: the state is lagging, so the chosen
+    /// song stays however many times it says so.
+    #[test]
+    fn a_queue_read_naming_the_started_song_outweighs_a_lagging_state() {
+        let mut app = headless_app();
+        phone_playing(&mut app, "spotify:track:a");
+        app.start_play(
+            PlayRequest {
+                uris: vec!["spotify:track:b".into()],
+                ..Default::default()
+            },
+            false,
+        );
+        app.note_start_answered();
+        if let Some(intent) = &mut app.intent_track {
+            intent.at -= REMOTE_REVERT_AFTER;
+        }
+        app.handle_api(ApiResponse::Queue {
+            seq: app.queue_seq,
+            result: Ok(Queue {
+                currently_playing: Some(queued_song("spotify:track:b")),
+                queue: Vec::new(),
+            }),
+        });
+        for _ in 0..4 {
+            phone_answers(&mut app, "spotify:track:a");
+            assert_eq!(
+                app.current_track_uri().as_deref(),
+                Some("spotify:track:b"),
+                "no flick back"
+            );
+        }
+        phone_answers(&mut app, "spotify:track:b");
+        assert!(app.intent_track.is_none(), "settled once the state agrees");
     }
 
     /// Shuffle on, a song started in another playlist on the phone: the
