@@ -278,6 +278,10 @@ struct TrackIntent {
     /// When a queue read last named this song as the one playing: Spotify
     /// has it, so a player state still naming the song before is lagging.
     queue_named: Option<Instant>,
+    /// Next went on from it to a song the app could not name. It stays on
+    /// show until the first answer asked after Next's, which says where Next
+    /// went; a later copy of it starting is no arrival.
+    left: bool,
 }
 
 /// Where a Connect push found a chosen song on another device, and when.
@@ -3040,6 +3044,7 @@ impl App {
             confirmation,
             pushed: None,
             queue_named: None,
+            left: false,
         });
     }
 
@@ -3141,7 +3146,8 @@ impl App {
         let held = self.skips_after_adds.iter().any(HeldCommand::skips);
         let arrived = !held
             && self.intent_track.as_ref().is_some_and(|intent| {
-                reported.is_some_and(|reported| self.same_recording(reported, &intent.uri))
+                !intent.left
+                    && reported.is_some_and(|reported| self.same_recording(reported, &intent.uri))
             });
         let mut settled = false;
         let mut recheck = false;
@@ -3161,7 +3167,10 @@ impl App {
                 && !intent
                     .queue_named
                     .is_some_and(|at| at.elapsed() < PUSHED_START_HOLD);
-            if arrived || (*mismatches > 0 && waited) {
+            // Asked after the Next that left it was answered: it tells
+            // where Next went.
+            let left = intent.left && !unanswered;
+            if arrived || left || (*mismatches > 0 && waited) {
                 settled = true;
             } else {
                 *after_poll = poll;
@@ -9427,8 +9436,16 @@ impl App {
         let adds: Vec<_> = adds.cloned().collect();
         let heard = (!matches!(target, Target::Remote(None)) || self.remote_fresh().is_some())
             && !self.saved_rows_elsewhere();
-        if heard {
-            self.pop_queue_head();
+        let named = heard && self.pop_queue_head();
+        if !named
+            && matches!(target, Target::Remote(_))
+            && let Some(intent) = &mut self.intent_track
+        {
+            // Next leaves the song shown for one the app cannot name. Still
+            // waited for, its song would take a queued copy of it starting
+            // later for the start, and every answer naming the song Next
+            // went to for one from before.
+            intent.left = true;
         }
         let waiting = self.manual_queue.len();
         let rows = self.queue.get().map_or(waiting, |queue| queue.queue.len());
@@ -10094,7 +10111,8 @@ impl App {
     }
 
     /// Shows the head of Next up as playing before the engine confirms it.
-    fn pop_queue_head(&mut self) {
+    /// Returns whether it named the song Next goes to.
+    fn pop_queue_head(&mut self) -> bool {
         // A restored or stale queue has no trustworthy relationship to the
         // current player state. It can stay visible while the live queue is
         // fetched, but must not be used to guess where Next will land.
@@ -10108,8 +10126,9 @@ impl App {
                 self.consume_manual_queue_head(&uri);
                 self.note_queue_start(Some(uri.clone()));
                 self.expect_track(uri, 0);
+                return true;
             }
-            return;
+            return false;
         };
         // Right after a start only the queued songs are sure to be next.
         let anchored = match &queue.currently_playing {
@@ -10119,7 +10138,7 @@ impl App {
             }
         };
         if !anchored || queue.queue.is_empty() {
-            return;
+            return false;
         }
         let item = queue.queue.remove(0);
         let uri = item.uri().to_string();
@@ -10139,6 +10158,7 @@ impl App {
         self.consume_manual_queue_head(&uri);
         self.note_queue_start(Some(uri.clone()));
         self.expect_track(uri, 0);
+        true
     }
 
     /// Notes that the list on show already stands after this start.

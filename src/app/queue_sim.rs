@@ -3844,6 +3844,14 @@ fn a_song_queued_after_previous_to_an_unknown_song_starts() {
     replay(Mode::Soloist, 36095, 4);
 }
 
+/// Next pressed with no list loaded, so the app could not name the song
+/// it goes to, then a copy of the started song queued and the song's end.
+/// The start's own song must not stand in for that copy.
+#[test]
+fn next_to_an_unknown_song_lets_a_queued_copy_of_the_start_play() {
+    replay(Mode::Soloist, 37745, 11);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.
