@@ -3104,7 +3104,9 @@ impl<'a> Session<'a> {
         };
         for (uri, _) in &songs {
             let song = known(uri);
-            if self.app.can_queue(song) {
+            // Another app's song comes back as well, but every check leaves
+            // those out of what was queued here.
+            if self.app.can_queue(song) && !GUESTS.contains(&song) {
                 self.wanted.push(song);
                 self.added_at.insert(song, self.now);
             }
