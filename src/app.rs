@@ -340,6 +340,16 @@ struct QueueStart {
     uri: Option<String>,
 }
 
+/// Previous sent to a device where the app could not name the song it
+/// goes back to. The first read asked after its answer says where it went.
+struct PreviousUnknown {
+    /// The song shown when Previous was pressed.
+    from: String,
+    /// The queue and playback reads last asked when Previous was answered:
+    /// a later one tells of after it.
+    answered: Option<(u64, u64)>,
+}
+
 /// The row a song was started from, so a list holding that song more than
 /// once marks only the copy that was chosen.
 struct PlayedRow {
@@ -1237,6 +1247,7 @@ pub struct App {
     /// The song a start chose with no song before it in the player's list:
     /// shuffled, or from the top. Previous while it plays restarts it.
     fresh_start: Option<String>,
+    previous_unknown: Option<PreviousUnknown>,
     /// The songs found in the local files folder, as the `spotify:local:`
     /// URIs a playlist lists them by; `None` until the folder is read.
     pub local_files: Option<(
@@ -2052,6 +2063,7 @@ impl App {
             intent_track: None,
             played_row: None,
             fresh_start: None,
+            previous_unknown: None,
             local_files: None,
             local_file_rows: Arc::new(Vec::new()),
             local_files_revision: 0,
@@ -2964,6 +2976,38 @@ impl App {
                 self.playlist_track_at(&played.context, played.index.checked_sub(1)?)
             }
         }
+    }
+
+    /// A queue read asked after an answered Previous whose song was unknown
+    /// names where it went. Another song than the one left is the player's
+    /// song now, a new play: what is reported next is weighed against it,
+    /// so a queued song that follows takes its row. The read ends the wait
+    /// either way.
+    fn take_previous_landing(&mut self, seq: u64, fetched: &Queue) {
+        let Some((asked, _)) = self
+            .previous_unknown
+            .as_ref()
+            .and_then(|previous| previous.answered)
+        else {
+            return;
+        };
+        if seq <= asked {
+            return;
+        }
+        let from = self.previous_unknown.take().map(|previous| previous.from);
+        let Some(landed) = fetched.currently_playing.clone() else {
+            return;
+        };
+        if from.as_deref() == Some(landed.uri()) || self.intent_track.is_some() {
+            return;
+        }
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        remote.state.item = Some(landed);
+        remote.state.progress_ms = Some(0);
+        remote.received_at = Instant::now();
+        self.on_now_playing_changed();
     }
 
     /// Shows a user-requested track until the responsible playback surface
@@ -11013,6 +11057,15 @@ impl App {
                     return;
                 }
                 self.remote_poll_pending = false;
+                // From after Previous: it tells where Previous went itself.
+                if self
+                    .previous_unknown
+                    .as_ref()
+                    .and_then(|previous| previous.answered)
+                    .is_some_and(|(_, poll)| seq > poll)
+                {
+                    self.previous_unknown = None;
+                }
                 match result {
                     Ok(mut state) => {
                         if let Some(pushed) = &self.pushed_remote_volume
@@ -11222,6 +11275,7 @@ impl App {
                     return;
                 }
                 if let Ok(fetched) = &mut result {
+                    self.take_previous_landing(seq, fetched);
                     self.follow_relinked_rows(fetched);
                     self.drop_queue_padding(fetched);
                     self.last_queue_read = fetched.currently_playing.as_ref().map(|item| {
@@ -12925,6 +12979,12 @@ impl App {
             ApiResponse::Remote { action, result } => {
                 if changes_song(action) {
                     self.note_start_answered();
+                }
+                if action == RemoteAction::Previous
+                    && let Some(previous) = &mut self.previous_unknown
+                    && previous.answered.is_none()
+                {
+                    previous.answered = Some((self.queue_seq, self.remote_poll_seq));
                 }
                 if let RemoteAction::Volume { request } = action {
                     let Some(pending) = &mut self.pending_remote_volume else {
@@ -18870,10 +18930,26 @@ impl App {
                     || position.is_some_and(|position| {
                         position + PREVIOUS_SURELY_BEFORE <= RESTART_BEFORE_PREVIOUS
                     });
-                if let Some(to) = back.filter(|_| surely_back) {
+                let shown = self.current_track_uri();
+                match back.filter(|_| surely_back) {
                     // Shown at once, and held like a skip's song until the
                     // player says it started.
-                    self.expect_track(to, 0);
+                    Some(to) => {
+                        self.previous_unknown = None;
+                        self.expect_track(to, 0);
+                    }
+                    None => {
+                        self.previous_unknown = shown
+                            .filter(|_| {
+                                steps_back
+                                    && !self.mixed_playback
+                                    && matches!(self.target(), Target::Remote(_))
+                            })
+                            .map(|from| PreviousUnknown {
+                                from,
+                                answered: None,
+                            });
+                    }
                 }
                 match self.target() {
                     Target::Local => {

@@ -3835,6 +3835,15 @@ fn previous_right_after_a_start_keeps_the_started_song() {
     replay(Mode::Soloist, 42247, 18);
 }
 
+/// Previous on an album whose songs the app has not loaded, so it cannot
+/// name the song before, then a song queued and the song's end. A queue
+/// read from after Previous names where it went, and the queued copy that
+/// follows is taken as the one that started.
+#[test]
+fn a_song_queued_after_previous_to_an_unknown_song_starts() {
+    replay(Mode::Soloist, 36095, 4);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.
