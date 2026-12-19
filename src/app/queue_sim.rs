@@ -3553,9 +3553,11 @@ fn answer(response: &ApiResponse) -> String {
         } => {
             let current = state.item.as_ref();
             format!(
-                "State {seq}: {} playing {}",
+                "State {seq}: {} playing {}, shuffle {}, repeat {}",
                 current.map_or("-", |item| short(item.uri())),
-                state.is_playing
+                state.is_playing,
+                state.shuffle_state,
+                state.repeat_state
             )
         }
         other => brief(other),
