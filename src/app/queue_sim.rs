@@ -3752,6 +3752,14 @@ fn a_queue_read_naming_the_started_song_keeps_its_playlist_on_soloist() {
     replay_undone(Mode::Soloist, 282, 3);
 }
 
+/// Next and Previous wait behind songs being added, and Spotify names the
+/// song an earlier Next started only after they are answered. That is the
+/// same play, and the copy of it still queued stays in line.
+#[test]
+fn a_song_a_skip_started_named_late_leaves_its_queued_copy() {
+    replay(Mode::Soloist, 6847, 6);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.

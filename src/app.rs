@@ -5610,6 +5610,7 @@ impl App {
             }
         }
         let same_uri = self.last_now_playing_uri.as_deref() == Some(now.uri.as_str());
+        let mut skipped_here = false;
         if !same_uri {
             // The same song can start by itself while a jump is on its way.
             let unanswered = self.start_unanswered();
@@ -5624,6 +5625,7 @@ impl App {
                     .position(|taken| taken.jump && unanswered)
                     .unwrap_or(started + 1);
                 self.rows_taken.drain(..made);
+                skipped_here = made > started;
             }
         }
         let new_occurrence =
@@ -5643,6 +5645,12 @@ impl App {
         {
             // From before the newest choice. Taken for a start of its own, it
             // would take a queued copy of that song out of line.
+            if skipped_here {
+                // An earlier skip here started it and already took its row.
+                // Named again once the newest choice is answered, it is the
+                // same play, not a queued copy starting.
+                self.last_now_playing_uri = Some(now.uri.clone());
+            }
             return;
         }
         if !now.local
