@@ -3752,6 +3752,14 @@ fn a_queue_read_naming_the_started_song_keeps_its_playlist_on_soloist() {
     replay_undone(Mode::Soloist, 282, 3);
 }
 
+/// A song ends as a later copy of the next queued song is clicked, while
+/// the songs are still being added. The earlier copy started by itself,
+/// so the jump has not come true and still goes out.
+#[test]
+fn an_earlier_copy_starting_is_not_the_clicked_one() {
+    replay(Mode::Soloist, 41947, 5);
+}
+
 /// Next and Previous wait behind songs being added, and Spotify names the
 /// song an earlier Next started only after they are answered. That is the
 /// same play, and the copy of it still queued stays in line.

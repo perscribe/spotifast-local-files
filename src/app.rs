@@ -13855,6 +13855,22 @@ impl App {
         if before.is_none_or(|before| self.same_recording(before.uri(), uri)) {
             return false;
         }
+        // An earlier copy of the clicked song, among the rows it passed,
+        // can start by itself: then the rows after that copy still wait.
+        // The clicked row is the last one taken.
+        if let Some(jump) = jump {
+            let rows_taken = jump.queued.iter().chain(&jump.next);
+            let taken: Vec<&str> = rows_taken.map(PlayableItem::uri).collect();
+            let copies = taken.iter().enumerate().rev().skip(1);
+            let earlier = copies.filter(|(_, row)| self.same_recording(row, uri));
+            for (copy, _) in earlier {
+                let rest = &taken[copy + 1..];
+                if rows.len() >= rest.len() && rest.iter().zip(rows).all(|(row, read)| row == read)
+                {
+                    return false;
+                }
+            }
+        }
         let queued = &shown.queue[..self.queued_rows_len()];
         *at > held.at
             && self.same_recording(playing, uri)
