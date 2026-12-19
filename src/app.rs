@@ -16347,6 +16347,27 @@ impl App {
             }
             return;
         }
+        if previous.is_none()
+            && device.is_some()
+            && device != self.soloist_device_id
+            && device != self.local_device_id
+            && device != self.selected_device
+            && !self.mixed_playback
+        {
+            // The first word since the app opened is of another device,
+            // which nothing here started or moved playback to: it plays
+            // modes of its own, and with nothing chosen here since, they
+            // are what is shown.
+            if self.shuffle_set_at.is_none() && shuffle != self.shuffle_wanted {
+                self.shuffle_wanted = shuffle;
+                self.session_dirty = true;
+            }
+            if self.repeat_set_at.is_none() && repeat != self.repeat_wanted {
+                self.repeat_wanted = repeat;
+                self.session_dirty = true;
+            }
+            return;
+        }
         if device.is_none() || device != self.soloist_device_id || self.mixed_playback {
             return;
         }
@@ -23525,6 +23546,42 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// Opened with Shuffle on saved, the first word is of a phone playing
+    /// unshuffled with Repeat on, which nothing here started or changed:
+    /// the app shows the phone's modes rather than the saved ones, and does
+    /// not tell the phone to take those. A choice made here since is kept.
+    #[test]
+    fn a_phone_found_on_opening_shows_its_own_modes() {
+        for chosen in [false, true] {
+            let mut app = headless_app();
+            app.soloist_device_id = Some("own".into());
+            app.shuffle_wanted = true;
+            app.repeat_wanted = RepeatMode::Off;
+            if chosen {
+                app.shuffle_set_at = Some(Instant::now() - Duration::from_secs(30));
+                app.repeat_set_at = Some(Instant::now() - Duration::from_secs(30));
+            }
+            let mut phone = phone_snapshot("spotify:track:a");
+            phone.state.repeat_state = "context".into();
+            app.remote_poll_seq += 1;
+            app.remote_poll_pending = true;
+            app.handle_api(ApiResponse::PlaybackState {
+                seq: app.remote_poll_seq,
+                result: Ok(Some(phone.state)),
+            });
+            let now = app.now_playing().expect("the phone's song");
+            if chosen {
+                assert!(app.shuffle_wanted && now.shuffle);
+                assert_eq!(app.repeat_wanted, RepeatMode::Off);
+            } else {
+                assert!(!app.shuffle_wanted && !now.shuffle);
+                assert_eq!(app.repeat_wanted, RepeatMode::Context);
+                assert_eq!(now.repeat, RepeatMode::Context);
+            }
+            assert!(app.backend.take_remote_shuffle_requests().is_empty());
+            app.backend.shutdown();
+        }
+    }
     /// Playback taken to another device and back to our Soloist arrives with
     /// one song, since Spotify never held the mixed playlist. That playlist
     /// carries on from the song and its place.
