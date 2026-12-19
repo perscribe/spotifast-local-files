@@ -1234,6 +1234,9 @@ pub struct App {
     intent_track: Option<TrackIntent>,
     /// The row the current song was started from, while it still plays.
     played_row: Option<PlayedRow>,
+    /// The song a start chose with no song before it in the player's list:
+    /// shuffled, or from the top. Previous while it plays restarts it.
+    fresh_start: Option<String>,
     /// The songs found in the local files folder, as the `spotify:local:`
     /// URIs a playlist lists them by; `None` until the folder is read.
     pub local_files: Option<(
@@ -2048,6 +2051,7 @@ impl App {
             optimistic_playing: None,
             intent_track: None,
             played_row: None,
+            fresh_start: None,
             local_files: None,
             local_file_rows: Arc::new(Vec::new()),
             local_files_revision: 0,
@@ -2943,6 +2947,11 @@ impl App {
                     .map(|item| item.uri().to_string())
             }
             Target::Remote(_) => {
+                // A start dealt from the top or shuffled leaves nothing
+                // before its first song: Previous starts that one again.
+                if self.fresh_start.as_deref() == Some(shown.as_str()) {
+                    return Some(shown);
+                }
                 let played = self.played_row.as_ref()?;
                 let shuffled = self.shuffle_wanted
                     || self
@@ -6093,6 +6102,13 @@ impl App {
             .is_some_and(|played| self.current_track_uri().as_ref() != Some(&played.uri))
         {
             self.played_row = None;
+        }
+        if self
+            .fresh_start
+            .as_ref()
+            .is_some_and(|first| self.current_track_uri().as_ref() != Some(first))
+        {
+            self.fresh_start = None;
         }
         self.maybe_suggest_personal_app();
         let rate_limits = self.backend.activity().shared_rate_limits();
@@ -14644,6 +14660,9 @@ impl App {
         self.shuffle_set_at = Some(Instant::now());
         self.modes_resent = [false; 2];
         let shuffle = shuffle_first || self.shuffle_wanted;
+        let from_top = request.offset_uri.is_none()
+            && request.offset_position.is_none_or(|position| position == 0)
+            && request.uris.is_empty();
         if request.offset_uri.is_none()
             && request.offset_position.is_none()
             && request.uris.is_empty()
@@ -14717,6 +14736,9 @@ impl App {
             .iter()
             .find(|key| key.contains(":track:") || key.starts_with(LOCAL_URI_PREFIX))
             .cloned();
+        self.fresh_start = expected_track
+            .clone()
+            .filter(|_| request.context_uri.is_some() && (shuffle || from_top));
         if let Some(uri) = expected_track {
             if let Some(context) = &request.context_uri {
                 self.cache_track_from_context(context, &uri);
@@ -18790,6 +18812,8 @@ impl App {
             }
             Action::Previous => {
                 let back = self.previous_song();
+                // How far into the song on show, read before its intent goes.
+                let position = self.now_playing().map(|now| now.position_ms);
                 self.resume_load = None;
                 // Next names its expected destination so the row moves before
                 // the engine does. Previous has no forward queue row to name;
@@ -18813,15 +18837,13 @@ impl App {
                     .is_some_and(|at| at.elapsed() < PREVIOUS_AGAIN);
                 self.previous_pressed_at = Some(Instant::now());
                 let steps_back = pressed_again
-                    || self
-                        .now_playing()
-                        .is_some_and(|now| now.position_ms <= RESTART_BEFORE_PREVIOUS);
+                    || position.is_some_and(|position| position <= RESTART_BEFORE_PREVIOUS);
                 if steps_back {
                     self.note_queue_start(None);
                 }
                 let surely_back = pressed_again
-                    || self.now_playing().is_some_and(|now| {
-                        now.position_ms + PREVIOUS_SURELY_BEFORE <= RESTART_BEFORE_PREVIOUS
+                    || position.is_some_and(|position| {
+                        position + PREVIOUS_SURELY_BEFORE <= RESTART_BEFORE_PREVIOUS
                     });
                 if let Some(to) = back.filter(|_| surely_back) {
                     // Shown at once, and held like a skip's song until the

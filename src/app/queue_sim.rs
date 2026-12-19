@@ -3827,6 +3827,14 @@ fn play_next_puts_the_saved_songs_behind_the_new_one() {
     replay(Mode::BuiltIn, 22956, 14);
 }
 
+/// Previous pressed while a play from the top of a playlist was still on
+/// its way: nothing comes before that song, so it starts again and stays
+/// shown, rather than the song from before the play coming back.
+#[test]
+fn previous_right_after_a_start_keeps_the_started_song() {
+    replay(Mode::Soloist, 42247, 18);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.
