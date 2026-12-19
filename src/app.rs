@@ -1281,6 +1281,9 @@ pub struct App {
     /// Whether the shuffle and the repeat were told again to a device that
     /// reported others right after they were sent, so it is told once.
     modes_resent: [bool; 2],
+    /// The device's Shuffle, Repeat and id from before its answers started
+    /// to lag behind a song chosen here.
+    modes_before_lag: Option<Option<RemoteModes>>,
     /// When tracks recently came up unavailable, to spot a key-service
     /// cascade and reconnect once instead of skipping through an album.
     unavailable_at: Vec<Instant>,
@@ -2061,6 +2064,7 @@ impl App {
             shuffle_set_at: None,
             repeat_set_at: None,
             modes_resent: [false; 2],
+            modes_before_lag: None,
             unavailable_at: Vec::new(),
             last_unavailable_reconnect: None,
             premium_notice_shown: false,
@@ -10983,6 +10987,15 @@ impl App {
                             )
                         };
                         let previous_modes = self.remote.as_ref().map(modes);
+                        let context = |remote: &RemoteSnapshot| {
+                            remote
+                                .state
+                                .context
+                                .as_ref()
+                                .map(|context| context.uri.clone())
+                                .filter(|uri| !uri.is_empty())
+                        };
+                        let previous_context = self.remote.as_ref().and_then(context);
                         let previous_device = previous_modes
                             .as_ref()
                             .and_then(|(_, _, device)| device.clone());
@@ -11003,7 +11016,34 @@ impl App {
                             == self.remote.as_ref().and_then(|remote| {
                                 remote.state.item.as_ref().map(|item| item.uri())
                             });
-                        self.reconcile_remote_modes(previous_modes, current_modes, same_song);
+                        // A skip within a playlist is no new play either.
+                        let same_context = previous_context.is_some()
+                            && previous_context == self.remote.as_ref().and_then(context);
+                        // While a song chosen here is not yet the one Spotify
+                        // names, its answer still tells of the moment before
+                        // the choice, modes included.
+                        let lagging = self.intent_track.as_ref().is_some_and(|intent| {
+                            self.remote.as_ref().is_some_and(|remote| {
+                                remote.state.item.as_ref().map(|item| item.uri())
+                                    != Some(intent.uri.as_str())
+                            })
+                        });
+                        // What it says once it has caught up is weighed against
+                        // the modes from before it lagged: a change made on
+                        // the device meanwhile is still seen as one.
+                        let previous_modes = if lagging {
+                            self.modes_before_lag
+                                .get_or_insert_with(|| previous_modes.clone())
+                                .clone()
+                        } else {
+                            self.modes_before_lag.take().unwrap_or(previous_modes)
+                        };
+                        self.reconcile_remote_modes(
+                            previous_modes,
+                            current_modes,
+                            same_song || same_context,
+                            lagging,
+                        );
                         if self.mixed_playback
                             && let Some(context) = self
                                 .remote
@@ -16401,7 +16441,8 @@ impl App {
         &mut self,
         previous: Option<RemoteModes>,
         current: Option<RemoteModes>,
-        same_song: bool,
+        same_play: bool,
+        lagging: bool,
     ) {
         let Some((shuffle, repeat, device)) = current else {
             return;
@@ -16422,15 +16463,18 @@ impl App {
         };
         if same_device {
             let (previous_shuffle, previous_repeat, _) = previous.expect("checked above");
-            // A shuffle that changes with the song came with a play, which
-            // starts a context with the account's remembered shuffle; only
-            // a change on the same song is the listener's on that device.
+            // A shuffle that changes with the song and the playlist came
+            // with a play, which starts a context with the account's
+            // remembered shuffle; a change on the same song, or with a skip
+            // in the same playlist, is the listener's on that device.
             // Repeat does change with the song: a skip ends repeat-one.
-            if previous_shuffle != shuffle && settled(self.shuffle_set_at) && same_song {
+            // An answer from before a song chosen here is no choice at all.
+            if previous_shuffle != shuffle && settled(self.shuffle_set_at) && same_play && !lagging
+            {
                 self.shuffle_wanted = shuffle;
                 self.session_dirty = true;
             }
-            if previous_repeat != repeat && settled(self.repeat_set_at) {
+            if previous_repeat != repeat && settled(self.repeat_set_at) && !lagging {
                 self.repeat_wanted = repeat;
                 self.session_dirty = true;
             }
@@ -16442,7 +16486,7 @@ impl App {
                 return;
             }
             if shuffle != self.shuffle_wanted
-                && (!settled(self.shuffle_set_at) || !same_song)
+                && (!settled(self.shuffle_set_at) || !same_play)
                 && !self.modes_resent[0]
             {
                 self.modes_resent[0] = true;
@@ -16459,6 +16503,26 @@ impl App {
                 self.repeat_set_at = Some(Instant::now());
                 self.backend
                     .api(mode(RemoteAction::Repeat, false, self.repeat_wanted));
+            }
+            return;
+        }
+        if previous.is_some()
+            && device.is_some()
+            && device == self.selected_device
+            && device != self.soloist_device_id
+            && device != self.local_device_id
+            && !self.mixed_playback
+            && !lagging
+        {
+            // Playback moved here to the device chosen, which carries the
+            // modes over: whatever differs was changed on that device.
+            if shuffle != self.shuffle_wanted && settled(self.shuffle_set_at) {
+                self.shuffle_wanted = shuffle;
+                self.session_dirty = true;
+            }
+            if repeat != self.repeat_wanted && settled(self.repeat_set_at) {
+                self.repeat_wanted = repeat;
+                self.session_dirty = true;
             }
             return;
         }
@@ -23590,6 +23654,126 @@ mod tests {
             });
         }
         assert!(app.shuffle_wanted, "a change made on that device is taken");
+        app.backend.shutdown();
+    }
+
+    /// Shuffle turned off on the playing device arrives with the next song
+    /// of the same playlist when Next or the song's end came first. That is
+    /// still the listener's choice on that device, not a new play's
+    /// remembered mode: it is taken, not reverted.
+    #[test]
+    fn shuffle_changed_on_the_device_with_a_skip_in_the_playlist_is_taken() {
+        let mut app = headless_app();
+        let state = |song: &str, context: &str, shuffle| {
+            let mut snapshot = soloist_snapshot(Some(song), shuffle);
+            snapshot.state.context = Some(crate::api::models::Context {
+                uri: context.into(),
+                ..Default::default()
+            });
+            Ok(Some(snapshot.state))
+        };
+        app.soloist_device_id = Some("own".into());
+        app.shuffle_wanted = true;
+        let seq = app.remote_poll_seq;
+        let pl = "spotify:playlist:pl";
+        for (song, context, shuffle) in [
+            ("spotify:track:a", pl, true),
+            ("spotify:track:b", pl, false),
+        ] {
+            app.handle_api(ApiResponse::PlaybackState {
+                seq,
+                result: state(song, context, shuffle),
+            });
+        }
+        assert!(
+            !app.shuffle_wanted,
+            "taken with a skip in the same playlist"
+        );
+
+        app.shuffle_wanted = true;
+        let other = "spotify:playlist:other";
+        for (song, context, shuffle) in [
+            ("spotify:track:b", pl, true),
+            ("spotify:track:c", other, false),
+        ] {
+            app.handle_api(ApiResponse::PlaybackState {
+                seq,
+                result: state(song, context, shuffle),
+            });
+        }
+        assert!(
+            app.shuffle_wanted,
+            "a new playlist's remembered mode is not"
+        );
+        app.backend.shutdown();
+    }
+
+    /// Just after a play started here, Spotify can still tell of the song
+    /// before it, with the Shuffle and Repeat the account remembers. Those
+    /// answers are from before the choice: their modes are not taken as a
+    /// change made on the device.
+    #[test]
+    fn an_answer_from_before_a_play_changes_no_mode() {
+        let mut app = headless_app();
+        app.soloist_device_id = Some("own".into());
+        app.shuffle_wanted = true;
+        app.repeat_wanted = RepeatMode::Context;
+        let seq = app.remote_poll_seq;
+        let state = |shuffle, repeat: RepeatMode| {
+            let mut snapshot = soloist_snapshot(Some("spotify:track:before"), shuffle);
+            snapshot.state.repeat_state = repeat.api_name().into();
+            Ok(Some(snapshot.state))
+        };
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: state(true, RepeatMode::Context),
+        });
+        app.expect_track("spotify:track:chosen".into(), 0);
+        app.shuffle_set_at = Some(Instant::now() - Duration::from_secs(6));
+        app.repeat_set_at = Some(Instant::now() - Duration::from_secs(6));
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: state(false, RepeatMode::Off),
+        });
+        assert!(app.shuffle_wanted, "Shuffle stays as chosen");
+        assert_eq!(app.repeat_wanted, RepeatMode::Context, "and Repeat");
+
+        // Repeat changed on a phone just before: the answer that has caught
+        // up still tells of it, and it is taken then.
+        let mut caught_up = soloist_snapshot(Some("spotify:track:chosen"), true);
+        caught_up.state.repeat_state = RepeatMode::Off.api_name().into();
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: Ok(Some(caught_up.state)),
+        });
+        assert_eq!(app.repeat_wanted, RepeatMode::Off, "the phone's Repeat");
+        app.backend.shutdown();
+    }
+
+    /// Playback moved here to a phone carries Shuffle and Repeat over, so
+    /// a mode the phone first reports differently was changed on it: the
+    /// app shows what the phone plays.
+    #[test]
+    fn a_mode_changed_on_the_device_moved_to_is_shown() {
+        let mut app = headless_app();
+        app.soloist_device_id = Some("own".into());
+        app.shuffle_wanted = false;
+        let seq = app.remote_poll_seq;
+        let state = |device: &str, shuffle| {
+            let mut snapshot = soloist_snapshot(Some("spotify:track:song"), shuffle);
+            snapshot.state.device.as_mut().unwrap().id = Some(device.into());
+            Ok(Some(snapshot.state))
+        };
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: state("own", false),
+        });
+        app.selected_device = Some("phone".into());
+        app.handle_api(ApiResponse::PlaybackState {
+            seq,
+            result: state("phone", true),
+        });
+        assert!(app.shuffle_wanted, "the phone's Shuffle is shown");
         app.backend.shutdown();
     }
 
