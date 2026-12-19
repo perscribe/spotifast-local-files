@@ -533,12 +533,6 @@ fn clock_ms() -> f64 {
         .map_or(0.0, |since| since.as_millis() as f64)
 }
 
-/// Forwards cluster pushes that change another device's playback, so the
-/// interface shows them at once instead of on its next poll: a new volume
-/// as it is, a seek or anything else as a reason to poll. Spotify pushes no
-/// cluster back for this device's own announcement, so the first push often
-/// is the next change on another device, and it counts as one: at most one
-/// extra poll per connect.
 /// Keeps [`LocalState::step_back`] with librespot's list of the songs
 /// before the playing one, for as long as its Spirc runs.
 async fn watch_step_back(
@@ -561,6 +555,12 @@ async fn watch_step_back(
     }
 }
 
+/// Forwards cluster pushes that change another device's playback, so the
+/// interface shows them at once instead of on its next poll: a new volume
+/// as it is, a seek or anything else as a reason to poll. Spotify pushes no
+/// cluster back for this device's own announcement, so the first push often
+/// is the next change on another device, and it counts as one: at most one
+/// extra poll per connect.
 async fn watch_cluster(
     mut updates: BoxedStreamResult<ClusterUpdate>,
     own_device: String,
