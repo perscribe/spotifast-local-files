@@ -3811,6 +3811,14 @@ fn a_song_a_skip_started_named_late_leaves_its_queued_copy() {
     replay(Mode::Soloist, 6847, 6);
 }
 
+/// A song ends as Next goes to this computer's player, and Next then
+/// starts a queued copy of the song that played before. That is a new play
+/// of the copy, not a late word of the old one.
+#[test]
+fn a_queued_copy_of_the_song_a_next_passed_leaves_when_it_plays() {
+    replay(Mode::BuiltIn, 33785, 7);
+}
+
 /// A song ends as a jump to a later queued row goes to this computer's
 /// player. The player takes a row the jump removes and plays it, the
 /// removal misses, and a later copy of that song still waits.
