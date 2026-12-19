@@ -1329,6 +1329,9 @@ pub struct App {
     /// A requested start whose effect on the manual queue is already applied.
     /// Context loads keep it; explicit skips consume their rows immediately.
     queue_start_pending: Option<QueueStart>,
+    /// The queued rows a jump on this computer removes ahead of its song,
+    /// in order, until a song starts.
+    local_jump_rows: Vec<String>,
     /// The song this computer's player last took out of its own queue to
     /// load, until a song starts.
     queue_head_loading: Option<String>,
@@ -2100,6 +2103,7 @@ impl App {
             last_now_playing_uri: None,
             last_now_playing_sequence: 0,
             queue_start_pending: None,
+            local_jump_rows: Vec::new(),
             queue_head_loading: None,
             playlist_busy: false,
             quit_requested: false,
@@ -4993,6 +4997,7 @@ impl App {
         self.local_transfer_sequence = None;
         self.queue_start_pending = None;
         self.queue_head_loading = None;
+        self.local_jump_rows.clear();
         self.pending_album_queues.clear();
         self.pending_playlist_fetches.clear();
         self.new_playlist_context = None;
@@ -5786,7 +5791,23 @@ impl App {
         // A new track is a new resume point.
         self.session_dirty = true;
         let late = self.reported_late(&now.uri);
-        let start = if late {
+        // A song ended as a jump here was on its way, and the player took a
+        // row the jump removes, the rows before it removed already: the jump
+        // took that row, its removal will miss, and its song is still to come.
+        let jump_row = (now.local && self.local.from_queue == Some(true))
+            .then(|| self.local_jump_rows.iter().position(|row| *row == now.uri))
+            .flatten()
+            .filter(|_| {
+                self.queue_start_pending
+                    .as_ref()
+                    .is_some_and(|start| start.uri.as_deref() != Some(now.uri.as_str()))
+            });
+        if let Some(row) = jump_row {
+            self.local_jump_rows.drain(..=row);
+        } else if now.local {
+            self.local_jump_rows.clear();
+        }
+        let start = if late || jump_row.is_some() {
             None
         } else {
             self.queue_start_pending.take()
@@ -5815,6 +5836,7 @@ impl App {
                     addition.manual_index == 0 && addition.behind.as_deref() == Some(&now.uri)
                 }));
         let queue_already_updated = late
+            || jump_row.is_some()
             || start.is_some_and(|start| {
                 // A start that changed no song, such as the same one again,
                 // must not speak for the song that follows it.
@@ -9376,6 +9398,7 @@ impl App {
                 // row played each song in between. The engine drops the
                 // rows above the chosen one from its own queue instead, and
                 // one skip starts the chosen song.
+                self.local_jump_rows.clone_from(&skipped);
                 for uri in skipped {
                     self.backend
                         .player(PlayerCommand::RemoveNextTrack { index: 0, uri });
@@ -10163,6 +10186,7 @@ impl App {
 
     /// Notes that the list on show already stands after this start.
     fn note_queue_start(&mut self, uri: Option<String>) {
+        self.local_jump_rows.clear();
         self.queue_start_pending = Some(QueueStart {
             target: self.target(),
             at: Instant::now(),

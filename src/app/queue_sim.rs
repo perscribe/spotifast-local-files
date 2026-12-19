@@ -3811,6 +3811,15 @@ fn a_song_a_skip_started_named_late_leaves_its_queued_copy() {
     replay(Mode::Soloist, 6847, 6);
 }
 
+/// A song ends as a jump to a later queued row goes to this computer's
+/// player. The player takes a row the jump removes and plays it, the
+/// removal misses, and a later copy of that song still waits.
+#[test]
+fn a_row_a_jump_removes_that_plays_as_a_song_ends_takes_no_other() {
+    replay(Mode::BuiltIn, 51310, 10);
+    replay(Mode::BuiltIn, 30527, 20);
+}
+
 /// A song ends as another start goes to this computer's player. The player
 /// takes the next queued song to load it, and the start replaces it before
 /// it plays: that song has left the queue all the same.
