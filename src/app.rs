@@ -14293,6 +14293,15 @@ impl App {
                     } else {
                         self.playlist_start(id)
                     };
+            } else if context.starts_with("spotify:album:")
+                && let Some(first) = self
+                    .context_track_uris(context)
+                    .and_then(|uris| uris.into_iter().next())
+            {
+                // An album from its start: naming the first loaded song shows
+                // it playing at once, as a playlist does, instead of no song
+                // until the player says which.
+                request.offset_uri = Some(first);
             }
         }
         let mut keys: Vec<String> = Vec::new();
@@ -39416,6 +39425,42 @@ mod tests {
             seq: app.remote_poll_seq,
             result: Ok(Some(phone_snapshot(song).state)),
         });
+    }
+
+    /// An album started from its header plays its first song: the play
+    /// names it, so the player bar shows it at once instead of no song
+    /// until the device reports one, and a report from before can't show.
+    #[test]
+    fn an_album_started_from_its_header_shows_its_first_song_at_once() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        phone_playing(&mut app, "spotify:track:before");
+        let page = app.album_pages.entry("album".into()).or_default();
+        page.tracks.loaded_once = true;
+        page.tracks.items = ["spotify:track:one", "spotify:track:two"]
+            .iter()
+            .map(|uri| Track {
+                uri: (*uri).into(),
+                ..Default::default()
+            })
+            .collect();
+        app.apply(
+            Action::PlayContext {
+                uri: "spotify:album:album".into(),
+                offset_uri: None,
+                offset_index: None,
+            },
+            &ctx,
+        );
+        assert_eq!(
+            app.current_track_uri().as_deref(),
+            Some("spotify:track:one")
+        );
+        let sent = app.backend.take_remote_play_requests();
+        assert_eq!(
+            sent_play(&sent[0]).offset_uri.as_deref(),
+            Some("spotify:track:one")
+        );
     }
 
     /// A start the queue already shows as playing, while the player state
