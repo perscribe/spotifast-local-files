@@ -15595,7 +15595,11 @@ impl App {
             None if self.target() == Target::Local => self.local_repeat(),
             None => return,
         };
-        if mode == RepeatMode::Track {
+        // A device's report from before repeat-one was chosen here can still
+        // be the one on show: the listener's choice counts.
+        let chosen =
+            matches!(self.target(), Target::Remote(_)) && self.repeat_wanted == RepeatMode::Track;
+        if mode == RepeatMode::Track || chosen {
             self.set_repeat(RepeatMode::Context);
         }
     }
@@ -23664,6 +23668,27 @@ mod tests {
         assert_eq!(app.repeat_wanted, RepeatMode::Off);
         app.backend.shutdown();
     }
+
+    /// Repeat one chosen on Soloist, and a poll from before it still on
+    /// show, then Next: the skip leaves repeat-one as it does on Spotify,
+    /// for Repeat all, rather than keeping a repeat-one Spotify dropped.
+    #[test]
+    fn next_leaves_repeat_one_chosen_before_the_device_reported_it() {
+        let (ctx, mut app) = listening_on_soloist("next-leaves-repeat-one");
+        app.selected_device = Some("own".into());
+        app.remote = Some(soloist_snapshot(Some("spotify:track:a"), false));
+        app.apply(Action::SetRepeat(RepeatMode::Track), &ctx);
+        assert_eq!(app.repeat_wanted, RepeatMode::Track);
+        // A poll sent before the choice answers with Off.
+        if let Some(remote) = app.remote.as_mut() {
+            remote.state.repeat_state = "off".into();
+        }
+        app.frame_now = None;
+        app.apply(Action::Next, &ctx);
+        assert_eq!(app.repeat_wanted, RepeatMode::Context);
+        app.backend.shutdown();
+    }
+
     /// Playback taken to another device and back to our Soloist arrives with
     /// one song, since Spotify never held the mixed playlist. That playlist
     /// carries on from the song and its place.
