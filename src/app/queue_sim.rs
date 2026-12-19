@@ -3647,6 +3647,35 @@ fn replay(mode: Mode, seed: u64, steps: usize) {
     }
 }
 
+/// Replays the first `steps` of a seed's session with the never-undone
+/// checks on, whatever `QUEUE_SIM_UNDONE` says.
+fn replay_undone(mode: Mode, seed: u64, steps: usize) {
+    let script = script(seed, true);
+    let root = std::env::temp_dir().join(format!(
+        "spotifast-queue-sim-undone-{mode:?}-{seed}-{}",
+        std::process::id()
+    ));
+    let ctx = egui::Context::default();
+    let mut session = Session::new(mode, &root, &ctx);
+    session.log = Some(Vec::new());
+    session.undone = true;
+    let outcome = session.run(&script[..steps]);
+    session.app.backend.shutdown();
+    let log = session.log.take().unwrap_or_default();
+    drop(session);
+    let _ = std::fs::remove_dir_all(&root);
+    if let Err(error) = outcome {
+        panic!("{mode:?}, seed {seed}: {error}\nlog:\n{}", log.join("\n"));
+    }
+}
+
+/// Soloist's state reads say nothing plays while a queue read names the
+/// started song as playing: the song stays shown, and its playlist with it.
+#[test]
+fn a_queue_read_naming_the_started_song_keeps_its_playlist_on_soloist() {
+    replay_undone(Mode::Soloist, 282, 3);
+}
+
 /// With one playlist row on show, Shuffle changes no order the app can
 /// compare, and a song is queued that the reshuffled playlist also holds.
 /// The playlist's new rows ahead of it are not songs queued elsewhere.

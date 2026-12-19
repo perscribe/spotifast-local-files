@@ -2697,7 +2697,21 @@ impl App {
                         crate::link::canonical_context_uri(&context.uri) != assumed.uri
                     })
             });
-            if held || self.remote_lags_local() || (!contradicted && self.believed_playing()) {
+            // A queue read that names the started song as playing shows the
+            // start took, as it keeps the song shown: its context goes with it.
+            let queue_named = !contradicted
+                && self.intent_track.as_ref().is_some_and(|intent| {
+                    // The same start: it names the song, then the context.
+                    assumed.at.saturating_duration_since(intent.at) < Duration::from_secs(1)
+                        && intent
+                            .queue_named
+                            .is_some_and(|at| at.elapsed() < PUSHED_START_HOLD)
+                });
+            if held
+                || queue_named
+                || self.remote_lags_local()
+                || (!contradicted && self.believed_playing())
+            {
                 return (!assumed.uri.is_empty()).then(|| assumed.uri.clone());
             }
         }
