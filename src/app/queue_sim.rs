@@ -3626,6 +3626,35 @@ fn the_mixed_queue_keeps_every_promise_about_the_queue() {
     listen(Mode::Mixed, "mixed");
 }
 
+/// Plays the first `steps` steps of a random session, which once failed.
+fn replay(mode: Mode, seed: u64, steps: usize) {
+    let script = script(seed, false);
+    let root = std::env::temp_dir().join(format!(
+        "spotifast-queue-sim-replay-{mode:?}-{seed}-{}",
+        std::process::id()
+    ));
+    let outcome = play(
+        mode,
+        &script[..steps],
+        &root,
+        &egui::Context::default(),
+        true,
+        false,
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    if let Err((error, log)) = outcome {
+        panic!("{mode:?}, seed {seed}: {error}\nlog:\n{}", log.join("\n"));
+    }
+}
+
+/// With one playlist row on show, Shuffle changes no order the app can
+/// compare, and a song is queued that the reshuffled playlist also holds.
+/// The playlist's new rows ahead of it are not songs queued elsewhere.
+#[test]
+fn a_shuffle_of_one_row_on_show_still_deals_new_rows() {
+    replay(Mode::BuiltIn, 42949, 6);
+}
+
 /// Shuffle is on when a song of another playlist starts. Spotify answers
 /// late, with the moment before the play and with the Shuffle it remembers
 /// for the account, which is off. Seen once as Shuffle going off by itself

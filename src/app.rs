@@ -364,6 +364,7 @@ enum TrackConfirmation {
 #[derive(Clone, Debug)]
 struct QueueShufflePending {
     current_uri: Option<String>,
+    /// The playlist's rows before the shuffle, when it reorders them.
     context_uris: Vec<String>,
     at: Instant,
 }
@@ -10100,6 +10101,7 @@ impl App {
         // An unchanged context order right after toggling shuffle means the
         // reordered queue has not landed yet.
         if let Some(pending) = &self.queue_shuffle_pending
+            && !pending.context_uris.is_empty()
             && pending.at.elapsed() < PLAYBACK_HOLD
             && fetched.currently_playing.as_ref().map(|item| item.uri())
                 == pending.current_uri.as_deref()
@@ -15197,15 +15199,15 @@ impl App {
                 .iter()
                 .map(|item| item.uri().to_string())
                 .collect();
-            if context_uris.len() > 1 && context_uris.iter().any(|uri| uri != &context_uris[0]) {
-                self.queue_shuffle_pending = Some(QueueShufflePending {
-                    current_uri: self.current_track_uri(),
-                    context_uris,
-                    at: Instant::now(),
-                });
-            } else {
-                self.queue_shuffle_pending = None;
-            }
+            // Rows a shuffle cannot reorder say nothing about whether an
+            // answer has caught up. The next one still deals new rows.
+            let comparable =
+                context_uris.len() > 1 && context_uris.iter().any(|uri| uri != &context_uris[0]);
+            self.queue_shuffle_pending = Some(QueueShufflePending {
+                current_uri: self.current_track_uri(),
+                context_uris: if comparable { context_uris } else { Vec::new() },
+                at: Instant::now(),
+            });
         }
     }
 
