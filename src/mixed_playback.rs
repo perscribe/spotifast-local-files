@@ -474,6 +474,7 @@ impl Controller {
                     ticket: session.ticket,
                     line: session.queue.line(),
                     songs: Arc::clone(&session.songs),
+                    previous: session.queue.previous_item().cloned().map(Box::new),
                 }),
             }),
             // The top row started by itself before the click arrived. Another

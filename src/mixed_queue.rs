@@ -192,14 +192,12 @@ impl<T> Queue<T> {
     }
 
     pub fn previous(&mut self) -> bool {
-        let previous = self.history.pop_back().or_else(|| {
-            // A playlist can start at any occurrence, before history exists.
-            let current = self.order.iter().position(|index| *index == self.current)?;
-            current.checked_sub(1).map(|index| self.order[index])
-        });
-        let Some(previous) = previous else {
+        let Some(previous) = self.previous_slot() else {
             return false;
         };
+        if self.history.back() == Some(&previous) {
+            self.history.pop_back();
+        }
         if self.cursor > 0 && self.order.get(self.cursor) == Some(&self.current) {
             // Leaving a context song moves the cursor back, so it plays next
             // from the context itself. Holding it in front instead left it
@@ -219,6 +217,21 @@ impl<T> Queue<T> {
         self.current = previous;
         self.settle_line();
         true
+    }
+
+    /// Where [`previous`](Self::previous) steps back to: the last song
+    /// heard, or before any, the context occurrence ahead of this one.
+    fn previous_slot(&self) -> Option<usize> {
+        self.history.back().copied().or_else(|| {
+            // A playlist can start at any occurrence, before history exists.
+            let current = self.order.iter().position(|index| *index == self.current)?;
+            current.checked_sub(1).map(|index| self.order[index])
+        })
+    }
+
+    /// The song [`previous`](Self::previous) would step back to.
+    pub fn previous_item(&self) -> Option<&T> {
+        self.items.get(self.previous_slot()?)?.as_ref()
     }
 
     fn settle_line(&mut self) {

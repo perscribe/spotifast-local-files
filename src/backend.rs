@@ -195,6 +195,8 @@ pub struct MixedLine {
     pub ticket: u64,
     pub line: crate::mixed_queue::Line,
     pub songs: Arc<[PlayableItem]>,
+    /// The song Previous steps back to from the playing one.
+    pub previous: Option<Box<PlayableItem>>,
 }
 
 #[derive(Clone, Debug)]

@@ -144,7 +144,12 @@ not consume a queue row or restore an older queue saved on this computer.
    heading after a quick change. A mixed queue says which rows are yours.
 
 4. **Next removes the top row right away.** The app doesn't wait for
-   Spotify to confirm it.
+   Spotify to confirm it. Previous early in a song shows the song before
+   right away where the app knows it: this computer's player keeps a list
+   of the songs before, the mixed queue says where it steps back to, and a
+   song started from a row of a loaded playlist, unshuffled, has the row
+   above it. Otherwise, and close to the three seconds after which
+   Previous restarts the song instead, the song shown waits for the player.
 
 5. **Playing a row from the queue skips to it.** The rows above it are
    skipped and removed, as if you had pressed Next down to it. The rows

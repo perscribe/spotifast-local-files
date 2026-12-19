@@ -82,6 +82,12 @@ const RESTART_BEFORE_PREVIOUS: u32 = 3_000;
 /// A second Previous this soon after one finds the song restarted, though
 /// the player may not have said so yet, and steps back.
 const PREVIOUS_AGAIN: Duration = Duration::from_millis(2_500);
+/// How far inside [`RESTART_BEFORE_PREVIOUS`] the shown position must be
+/// for Previous to show the earlier song at once. The position on show runs
+/// on this computer's clock, the player's on its own, so right at the line
+/// the player may restart the song instead: there the song shown waits for
+/// the player, as before.
+const PREVIOUS_SURELY_BEFORE: u32 = 500;
 /// How long a device's reported shuffle is trusted for a play sent to it.
 const SHUFFLE_KNOWN_FOR: Duration = Duration::from_secs(20);
 /// How long a song chosen for another device stays on show while Spotify
@@ -2902,6 +2908,45 @@ impl App {
             && !matches!(item, PlayableItem::Track(track)
                 if track.is_local || track.is_playable == Some(false)))
         .then(|| item.uri().to_string())
+    }
+
+    /// The song Previous steps back to from the song on show, where the app
+    /// knows it rather than guesses: this computer's player keeps a list of
+    /// the songs before, the mixed queue says where it steps back to, and a
+    /// song started from a row of a loaded playlist, unshuffled, has the row
+    /// above it before it. Otherwise None, and Previous waits for the player.
+    fn previous_song(&self) -> Option<String> {
+        let shown = self.current_track_uri()?;
+        match self.target() {
+            Target::Local => {
+                let back = self.local.step_back.as_ref()?;
+                let playing = self.local.track.as_ref()?;
+                (back.from == shown && playing.uri == shown && !self.local.loading)
+                    .then(|| back.to.clone())
+            }
+            Target::Remote(_) if self.mixed_playback => {
+                let line = self.mixed_line.as_ref()?;
+                if line.current != shown || !self.mixed_rows_on_show(&line.current, &line.rows) {
+                    return None;
+                }
+                line.line
+                    .previous
+                    .as_ref()
+                    .map(|item| item.uri().to_string())
+            }
+            Target::Remote(_) => {
+                let played = self.played_row.as_ref()?;
+                let shuffled = self.shuffle_wanted
+                    || self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|remote| remote.state.shuffle_state);
+                if played.view || played.uri != shown || shuffled {
+                    return None;
+                }
+                self.playlist_track_at(&played.context, played.index.checked_sub(1)?)
+            }
+        }
     }
 
     /// Shows a user-requested track until the responsible playback surface
@@ -15512,6 +15557,8 @@ impl App {
                 ticket,
                 line: dealt,
                 songs,
+                // Read again with the order the queue took.
+                previous: None,
             },
             current,
             rows: uris,
@@ -18614,6 +18661,7 @@ impl App {
                 }
             }
             Action::Previous => {
+                let back = self.previous_song();
                 self.resume_load = None;
                 // Next names its expected destination so the row moves before
                 // the engine does. Previous has no forward queue row to name;
@@ -18642,6 +18690,15 @@ impl App {
                         .is_some_and(|now| now.position_ms <= RESTART_BEFORE_PREVIOUS);
                 if steps_back {
                     self.note_queue_start(None);
+                }
+                let surely_back = pressed_again
+                    || self.now_playing().is_some_and(|now| {
+                        now.position_ms + PREVIOUS_SURELY_BEFORE <= RESTART_BEFORE_PREVIOUS
+                    });
+                if let Some(to) = back.filter(|_| surely_back) {
+                    // Shown at once, and held like a skip's song until the
+                    // player says it started.
+                    self.expect_track(to, 0);
                 }
                 match self.target() {
                     Target::Local => {
@@ -29790,6 +29847,7 @@ mod tests {
                 ticket: 7,
                 line: line.line(),
                 songs: songs.to_vec().into(),
+                previous: line.previous_item().cloned().map(Box::new),
             }),
         });
     }
@@ -30029,6 +30087,124 @@ mod tests {
             app.current_track_uri().as_deref() == Some(x) && rows_shown(app) == [b, c]
         });
         assert_eq!(frames, Some(1), "Soloist, Next");
+        app.backend.shutdown();
+    }
+
+    /// Previous early in a song shows the song before in the very next
+    /// frame where the app knows it: this computer's player lists it, and a
+    /// late report of the song left does not bring that one back. Further
+    /// into the song Previous only restarts it, and nothing else shows.
+    #[test]
+    fn previous_shows_the_earlier_song_on_this_computer_at_once() {
+        let ctx = egui::Context::default();
+        let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+        let mut app = playing_here(b, &[c]);
+        app.local_ready = true;
+        app.local.connected = true;
+        let mut state = app.local.clone();
+        state.step_back = Some(crate::player::StepBack {
+            from: b.into(),
+            to: a.into(),
+        });
+        app.handle_local(state);
+        let frames = frames_until(&mut app, &ctx, Action::Previous, |app| {
+            app.current_track_uri().as_deref() == Some(a)
+        });
+        assert_eq!(frames, Some(1), "built-in, Previous");
+        let late = app.local.clone();
+        app.handle_local(late);
+        app.refresh_frame_now();
+        assert_eq!(app.current_track_uri().as_deref(), Some(a), "held");
+        app.backend.shutdown();
+
+        let mut app = playing_here(b, &[c]);
+        app.local_ready = true;
+        app.local.connected = true;
+        let mut state = app.local.clone();
+        state.step_back = Some(crate::player::StepBack {
+            from: b.into(),
+            to: a.into(),
+        });
+        state.position_ms = 20_000;
+        app.handle_local(state);
+        let frames = frames_until(&mut app, &ctx, Action::Previous, |app| {
+            app.current_track_uri().as_deref() != Some(b)
+        });
+        assert_eq!(frames, None, "a restart shows no other song");
+        app.backend.shutdown();
+    }
+
+    /// On Soloist, a song started from a row of a loaded playlist played in
+    /// order steps back to the row above it, shown in the next frame. With
+    /// Shuffle on the order is Spotify's, unknown here: the song waits.
+    #[test]
+    fn previous_shows_the_row_above_on_soloist_at_once() {
+        let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+        for shuffle in [false, true] {
+            let (ctx, mut app) = listening_on_soloist("previous-soloist");
+            let mut remote = soloist_snapshot(Some(b), shuffle);
+            remote.state.is_playing = true;
+            app.remote = Some(remote);
+            app.shuffle_wanted = shuffle;
+            app.queue = loaded_queue(b, &[c]);
+            let row = |uri: &str| crate::api::models::PlaylistItem {
+                item: Some(PlayableItem::Track(Track {
+                    uri: uri.into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            app.playlist_pages.insert(
+                "pl".into(),
+                PlaylistPage {
+                    items: PagedList {
+                        items: vec![row(a), row(b), row(c)],
+                        total: Some(3),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            app.played_row = Some(PlayedRow {
+                context: "spotify:playlist:pl".into(),
+                view: false,
+                index: 1,
+                uri: b.into(),
+            });
+            let frames = frames_until(&mut app, &ctx, Action::Previous, |app| {
+                app.current_track_uri().as_deref() == Some(a)
+            });
+            let expected = if shuffle { None } else { Some(1) };
+            assert_eq!(frames, expected, "Soloist, shuffle {shuffle}");
+            app.backend.shutdown();
+        }
+    }
+
+    /// On the mixed queue, Previous shows the song its line steps back to,
+    /// a local file or a Spotify song, in the next frame.
+    #[test]
+    fn previous_shows_the_mixed_queues_earlier_song_at_once() {
+        let one = "spotify:local:Artist:Album:One:180";
+        let (a, b) = ("spotify:track:a", "spotify:track:b");
+        let songs = [one, a, b];
+        let (ctx, mut app, mut line) = mixed_line_session("previous-mixed", &songs, &[]);
+        let items: Vec<PlayableItem> = songs
+            .iter()
+            .map(|uri| crate::mixed_playback::item_from_uri(uri))
+            .collect();
+        line.advance(false);
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = Loadable::Loaded(Queue {
+            currently_playing: Some(line.current().clone()),
+            queue: line.upcoming().cloned().collect(),
+        });
+        answer_mixed_line(&mut app, &line, &items);
+        let frames = frames_until(&mut app, &ctx, Action::Previous, |app| {
+            app.current_track_uri().as_deref() == Some(one)
+        });
+        assert_eq!(frames, Some(1), "mixed, Previous");
         app.backend.shutdown();
     }
 

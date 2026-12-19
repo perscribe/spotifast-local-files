@@ -2029,6 +2029,10 @@ impl<'a> Session<'a> {
                             ticket: mixed.ticket,
                             line: mixed.line.line(),
                             songs: std::sync::Arc::clone(&mixed.songs),
+                            previous: mixed
+                                .line
+                                .previous_item()
+                                .map(|row| Box::new(answered(row.song))),
                         }),
                     },
                     result => ApiResponse::Queue { seq, result },
@@ -2246,6 +2250,18 @@ impl<'a> Session<'a> {
         self.heard.repeat = told.repeat;
         self.heard.position_ms = self.player.position(self.now);
         self.heard.position_at = None;
+        // librespot's list of the songs before, as its state reports it.
+        let spotify = &self.player.spotify;
+        self.heard.step_back =
+            spotify
+                .current
+                .zip(spotify.behind.last())
+                .and_then(|(current, last)| {
+                    (last.from != From::Lap).then(|| crate::player::StepBack {
+                        from: current.song.into(),
+                        to: last.song.into(),
+                    })
+                });
         if self.loading.is_none() && self.heard.playback != Playback::Stopped {
             self.heard.playback = if self.player.playing {
                 self.heard.position_at = Some(Instant::now());

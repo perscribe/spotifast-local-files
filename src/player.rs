@@ -210,6 +210,30 @@ pub struct LocalState {
     /// `Paused` that brings the position counts as a seek for media
     /// controls, which would otherwise count on past the end (#587).
     pub replay_pending: bool,
+    /// Where Previous goes from the playing song, as librespot's own list
+    /// of the songs before it says, so the step back shows at once.
+    pub step_back: Option<StepBack>,
+}
+
+/// The song librespot steps back to from `from`, the song it has playing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepBack {
+    pub from: String,
+    pub to: String,
+}
+
+impl StepBack {
+    /// None with no song before, and where a step back would go round a
+    /// repeated context: what librespot does there is not this list's.
+    fn of(state: &PlayerState) -> Option<Self> {
+        let last = state.prev_tracks.last()?;
+        let from = state.track.uri.clone();
+        let round = last.uid.starts_with("delimiter");
+        (!from.is_empty() && !last.uri.is_empty() && !round).then(|| Self {
+            from,
+            to: last.uri.clone(),
+        })
+    }
 }
 
 /// What local playback was doing when its session ended, so the engine
@@ -515,6 +539,28 @@ fn clock_ms() -> f64 {
 /// cluster back for this device's own announcement, so the first push often
 /// is the next change on another device, and it counts as one: at most one
 /// extra poll per connect.
+/// Keeps [`LocalState::step_back`] with librespot's list of the songs
+/// before the playing one, for as long as its Spirc runs.
+async fn watch_step_back(
+    mut player: tokio::sync::watch::Receiver<Option<PlayerState>>,
+    state: Arc<Mutex<LocalState>>,
+    notify: Notify,
+) {
+    while player.changed().await.is_ok() {
+        let back = player.borrow_and_update().as_ref().and_then(StepBack::of);
+        let snapshot = {
+            let mut current = lock(&state);
+            (current.step_back != back).then(|| {
+                current.step_back = back;
+                current.clone()
+            })
+        };
+        if let Some(snapshot) = snapshot {
+            notify(EngineEvent::State(snapshot));
+        }
+    }
+}
+
 async fn watch_cluster(
     mut updates: BoxedStreamResult<ClusterUpdate>,
     own_device: String,
@@ -779,6 +825,11 @@ impl Engine {
         )
         .await
         .context("unable to connect to Spotify")?;
+        tokio::spawn(watch_step_back(
+            spirc.watch_player_state(),
+            Arc::clone(&state),
+            Arc::clone(&notify),
+        ));
         if carrying {
             // Before Spirc's task runs, so everything it loads comes through
             // the new session. The song already playing keeps fetching the
