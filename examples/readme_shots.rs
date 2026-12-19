@@ -270,6 +270,73 @@ mod shots {
         app.local.playback = Playback::Playing;
     }
 
+    /// The Now Playing panel open on the playing song, with invented words
+    /// to follow; or on the local song `local`, played from its file, whose
+    /// cover comes from the file and which has no words.
+    fn now_playing(app: &mut App, local: Option<&str>) {
+        app.show_queue_panel = false;
+        app.show_now_playing_panel = true;
+        let mut lyrics = None;
+        if let Some(title) = local {
+            let row = app
+                .local_file_rows
+                .iter()
+                .find_map(|(item, _, _)| match item {
+                    PlayableItem::Track(track) if track.name == title => Some(track.clone()),
+                    _ => None,
+                });
+            let track = row.expect("a listed local song");
+            app.local.track = Some(LocalTrack {
+                uri: track.uri.clone(),
+                title: track.name.clone(),
+                artists: track.artists.clone(),
+                album: track
+                    .album
+                    .as_ref()
+                    .map(|album| album.name.clone())
+                    .unwrap_or_default(),
+                art_url: None,
+                art_small_url: None,
+                duration_ms: track.duration_ms,
+                is_episode: false,
+            });
+            app.local.position_ms = 42_000;
+            if let Some(remote) = &mut app.remote {
+                remote.state.item = Some(PlayableItem::Track(track.clone()));
+            }
+            if let Loadable::Loaded(queue) = &mut app.queue {
+                queue.currently_playing = Some(PlayableItem::Track(track));
+            }
+        } else {
+            let lines = [
+                "Harbour lights are coming on",
+                "One by one along the quay",
+                "Every boat that's out tonight",
+                "Has a window left for me",
+                "Slow weather on the water",
+                "Rain that doesn't want to fall",
+                "I could wait here till the morning",
+                "I could wait here after all",
+                "Ropes are singing on the mooring",
+                "Gulls asleep along the wall",
+            ];
+            lyrics = Some(spotifast::lyrics::Lyrics {
+                lines: lines
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| spotifast::lyrics::Line {
+                        at_ms: Some(48_000 + 6_000 * index as u32),
+                        text: (*text).to_string(),
+                    })
+                    .collect(),
+                synced: true,
+                instrumental: false,
+            });
+        }
+        app.lyrics_uri = app.now_playing().map(|now| now.uri);
+        app.lyrics = Loadable::Loaded(lyrics);
+    }
+
     /// The pointer a picture asks for, moved by this and not by the mouse.
     enum Pointer {
         Click(egui::Pos2),
@@ -427,6 +494,13 @@ mod shots {
         spotifast::demo::populate(&mut app);
         fill(&mut app, &profile.join("Music"));
         app.show_queue_panel = extras.split(',').any(|extra| extra == "queue");
+        for extra in extras.split(',') {
+            match extra {
+                "now-playing" => now_playing(&mut app, None),
+                "now-playing-local" => now_playing(&mut app, Some("Attic Window")),
+                _ => {}
+            }
+        }
         app.open(Page::decode(page).expect("a page"));
 
         spotifast::window::set_fixed_size(true);
