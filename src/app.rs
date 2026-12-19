@@ -13163,10 +13163,19 @@ impl App {
                             RemoteAction::Next => taken.rposition(|taken| !taken.jump),
                             _ => None,
                         };
+                        let chosen = refused.map(|refused| self.rows_taken[refused].chosen.clone());
                         if let Some(refused) = refused {
                             self.return_jump(refused);
                             self.refresh_queue(true);
                         }
+                        // A refused Next undoes only the song it led to. A
+                        // start answered before it, though sent after, keeps
+                        // its own.
+                        let led_to = |intent: &TrackIntent| {
+                            action != RemoteAction::Next
+                                || intent.left
+                                || chosen.as_deref() == Some(intent.uri.as_str())
+                        };
                         if !replaced {
                             self.optimistic_playing = None;
                         }
@@ -13179,6 +13188,7 @@ impl App {
                             && !replaced
                             && self.intent_track.as_ref().is_some_and(|intent| {
                                 matches!(intent.confirmation, TrackConfirmation::Remote { .. })
+                                    && led_to(intent)
                             })
                         {
                             self.intent_track = None;

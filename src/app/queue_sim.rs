@@ -3878,6 +3878,13 @@ fn skips_that_ran_before_their_songs_were_added_give_them_back() {
     replay(Mode::Soloist, 12514, 7);
 }
 
+/// A Next is refused after a start sent later was already answered: the
+/// start's song stays, and the song from before does not come back.
+#[test]
+fn a_refused_next_answered_after_a_later_start_keeps_the_start() {
+    replay_undone(Mode::Soloist, 1890, 17);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.
