@@ -3648,6 +3648,14 @@ fn a_refused_jump_gives_its_rows_back_after_a_next_started_its_song() {
     replay(Mode::Soloist, 47829, 6);
 }
 
+/// Shuffle goes off, and an answer shows the new order before Spotify says
+/// it is done. Its word deals nothing new, so songs queued later behind
+/// another app's song are still found behind it.
+#[test]
+fn a_late_word_of_a_shuffle_already_seen_deals_nothing_new() {
+    replay(Mode::Soloist, 25608, 12);
+}
+
 /// Shuffle is on when a song of another playlist starts. Spotify answers
 /// late, with the moment before the play and with the Shuffle it remembers
 /// for the account, which is off. Seen once as Shuffle going off by itself

@@ -924,6 +924,9 @@ pub struct App {
     queue_cleared: Option<(std::collections::HashSet<String>, Instant)>,
     /// Upcoming context order before shuffle was toggled, used to detect lagging responses.
     queue_shuffle_pending: Option<QueueShufflePending>,
+    /// An answer has shown the rows the last shuffle dealt. Spotify's late
+    /// word that it shuffled then deals nothing new.
+    queue_shuffle_dealt: bool,
     /// When a local reorder or positional insert last landed, used to
     /// reject a fetch whose queued rows still show the pre-move order.
     queue_reorder_pending: Option<Instant>,
@@ -1845,6 +1848,7 @@ impl App {
             mixed_by_hand: None,
             queue_cleared: None,
             queue_shuffle_pending: None,
+            queue_shuffle_dealt: false,
             queue_reorder_pending: None,
             previous_pressed_at: None,
             queue_removed: None,
@@ -10980,7 +10984,9 @@ impl App {
                         .is_some_and(|queue| queue.currently_playing.is_none());
                 if result.is_ok() {
                     self.queue_cleared = None;
-                    self.queue_shuffle_pending = None;
+                    if self.queue_shuffle_pending.take().is_some() {
+                        self.queue_shuffle_dealt = true;
+                    }
                     // This computer's player takes a rebuilt queue one song
                     // at a time, and an answer that agrees may still be from
                     // before the clear: one read in between, arriving late,
@@ -12679,7 +12685,7 @@ impl App {
                             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
                             if let Some(pending) = &mut self.queue_shuffle_pending {
                                 pending.at = Instant::now();
-                            } else {
+                            } else if !self.queue_shuffle_dealt {
                                 self.note_shuffle_pending();
                             }
                         }
@@ -15229,6 +15235,7 @@ impl App {
     }
 
     fn note_shuffle_pending(&mut self) {
+        self.queue_shuffle_dealt = false;
         if let Loadable::Loaded(queue) = &self.queue {
             let at = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
             let context_uris: Vec<String> = queue.queue[at..]
