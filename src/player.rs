@@ -205,6 +205,9 @@ pub struct LocalState {
     /// names another song by then. A song queued by hand can also be the
     /// playlist's next one, and only this tells which copy plays.
     pub from_queue: Option<bool>,
+    /// The song loading came from the queue, as librespot's state names it.
+    /// It has left the queue then, even if another song starts instead.
+    pub loading_from_queue: bool,
     /// Another play of the same track started, and its start position has
     /// not arrived yet. The track looks unchanged, so the `Playing` or
     /// `Paused` that brings the position counts as a seek for media
@@ -1756,9 +1759,18 @@ async fn run_events(
                         }
                         _ => None,
                     };
+                    let loading = match &event {
+                        PlayerEvent::Loading { track_id, .. } => {
+                            Some(lock(&watch).started_from_queue(&track_id.to_uri()) == Some(true))
+                        }
+                        _ => None,
+                    };
                     let mut changed = apply_event(&mut current, event);
                     if let Some(from_queue) = started {
                         changed |= set(&mut current.from_queue, from_queue);
+                    }
+                    if let Some(from_queue) = loading {
+                        changed |= set(&mut current.loading_from_queue, from_queue);
                     }
                     (changed.then(|| current.clone()), false)
                 }

@@ -1311,6 +1311,9 @@ pub struct App {
     /// A requested start whose effect on the manual queue is already applied.
     /// Context loads keep it; explicit skips consume their rows immediately.
     queue_start_pending: Option<QueueStart>,
+    /// The song this computer's player last took out of its own queue to
+    /// load, until a song starts.
+    queue_head_loading: Option<String>,
     pub playlist_busy: bool,
     pub quit_requested: bool,
     /// Wheel step, Linux touchpad scale and glide, and the axis a gesture
@@ -2077,6 +2080,7 @@ impl App {
             last_now_playing_uri: None,
             last_now_playing_sequence: 0,
             queue_start_pending: None,
+            queue_head_loading: None,
             playlist_busy: false,
             quit_requested: false,
             scrolling: fastframe_scroll::Scrolling::default(),
@@ -4926,6 +4930,7 @@ impl App {
         self.settled_remote_volume = None;
         self.local_transfer_sequence = None;
         self.queue_start_pending = None;
+        self.queue_head_loading = None;
         self.pending_album_queues.clear();
         self.pending_playlist_fetches.clear();
         self.new_playlist_context = None;
@@ -5097,6 +5102,7 @@ impl App {
         }
         let track_changed =
             state.track != self.local.track || state.track_sequence != self.local.track_sequence;
+        self.note_queue_head_loading(&state);
         let reconnected = state.connected && !self.local.connected;
         if self.local_shuffle_sent == Some(state.shuffle) {
             // The engine dealt the order just chosen: show it now.
@@ -5240,6 +5246,8 @@ impl App {
             self.local.volume = volume;
         }
         if track_changed {
+            let started = self.local.track.as_ref().map(|track| track.uri.clone());
+            self.take_queue_head_replaced(started.as_deref());
             self.on_now_playing_changed();
         }
         if reconnected {
@@ -10146,6 +10154,44 @@ impl App {
         }
         if self.manual_queue.is_empty() {
             self.keep_saved_rows();
+        }
+    }
+
+    /// This computer's player loads the next queued song by itself, as a
+    /// song ends, taking it out of its queue.
+    fn note_queue_head_loading(&mut self, state: &LocalState) {
+        if let Some(uri) = state.loading_uri.as_deref()
+            && state.loading_from_queue
+            && self.local.loading_uri.as_deref() != Some(uri)
+        {
+            self.queue_head_loading = Some(uri.to_string());
+        }
+    }
+
+    /// A start sent here landed just as a song ended, after the player took
+    /// the next queued song to load it: the start replaced that song, which
+    /// left the player's queue all the same. Previous puts it back instead.
+    fn take_queue_head_replaced(&mut self, started: Option<&str>) {
+        let Some(loading) = self.queue_head_loading.take() else {
+            return;
+        };
+        let own_start = self
+            .queue_start_pending
+            .as_ref()
+            .is_some_and(|start| started.is_some() && start.uri.as_deref() == started);
+        if !own_start
+            || started == Some(loading.as_str())
+            || !matches!(self.target(), Target::Local)
+            || self.manual_queue.first() != Some(&loading)
+        {
+            return;
+        }
+        self.consume_manual_queue_head(&loading);
+        let row = self.queue.get().and_then(|queue| queue.queue.first());
+        if row.is_some_and(|row| row.uri() == loading)
+            && let Loadable::Loaded(queue) = &mut self.queue
+        {
+            queue.queue.remove(0);
         }
     }
 

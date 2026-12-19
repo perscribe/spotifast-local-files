@@ -2230,6 +2230,8 @@ impl<'a> Session<'a> {
         self.player.at(position, self.now);
         self.heard.loading = true;
         self.heard.loading_uri = self.player.told().current.map(String::from);
+        let current = self.player.spotify.current;
+        self.heard.loading_from_queue = current.is_some_and(|slot| slot.from == From::Hand);
         if self.heard.playback == Playback::Stopped {
             self.heard.playback = Playback::Loading;
         }
@@ -3805,6 +3807,14 @@ fn an_earlier_copy_starting_is_not_the_clicked_one() {
 #[test]
 fn a_song_a_skip_started_named_late_leaves_its_queued_copy() {
     replay(Mode::Soloist, 6847, 6);
+}
+
+/// A song ends as another start goes to this computer's player. The player
+/// takes the next queued song to load it, and the start replaces it before
+/// it plays: that song has left the queue all the same.
+#[test]
+fn a_queued_song_loaded_as_a_start_lands_leaves_the_queue() {
+    replay(Mode::BuiltIn, 29176, 6);
 }
 
 /// Play next while the songs saved at close still wait to come back. They
