@@ -101,7 +101,11 @@ clients. Spotifast uses its session for:
   every copy.
 - **Removing a local song.** The Web API answers `Invalid base62 id` to a local
   song's URI, so a removal with one in it is made by the playlist service too.
-- **Lyrics** when Spotify has them.
+- **Lyrics** when Spotify has them. Most are timed line by line. Some
+  songs have Spotify's syllable-synced lyrics, which time the words too,
+  and those light up word by word. Spotify does not document that answer and
+  none has been checked against a real one yet, so its word timing is read
+  carefully and a line it does not fit stays timed as a whole.
 - **Artist popular tracks.** The account's market-specific ranking and batched
   track details, with the Web API as fallback when the session cannot
   supply them. This uses librespot's existing metadata support.
@@ -226,6 +230,9 @@ librespot provides:
   beside it or in its tags (ID3 `USLT` or a `LYRICS` comment), before
   asking LRCLIB
   ([issue #1001](https://github.com/crmne/spotifast/issues/1001)).
+  Enhanced LRC, from a file or LRCLIB, times each word with `<mm:ss.xx>`
+  stamps inside the line, and those light up word by word. ID3's
+  synchronised `SYLT` frame is not read: the tag reader skips it.
 
 Spotify Premium is required. librespot cannot play audio with a free account.
 

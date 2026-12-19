@@ -122,6 +122,171 @@ fn scaled(galley: std::sync::Arc<egui::Galley>, scale: f32) -> std::sync::Arc<eg
     shape.galley
 }
 
+/// How far the song has got through the timed words of a line: for each
+/// letter of its text that is not a space, in order, how much of it is sung,
+/// from 0 to 1.
+pub(crate) struct Sweep {
+    letters: Vec<f32>,
+    /// A word is being sung, so the picture changes every frame.
+    pub(crate) moving: bool,
+    /// When the next word starts, while none is being sung.
+    pub(crate) next_ms: Option<u32>,
+}
+
+/// Where the song at `position_ms` is in `line`'s timed words, or `None`
+/// for a line timed only as a whole. `line_end_ms` is when the next line
+/// starts. Each word is swept across its letters as it is sung, and a
+/// letter between timed words (a comma) goes with the word before it.
+pub(crate) fn sweep(
+    line: &crate::lyrics::Line,
+    position_ms: u32,
+    line_end_ms: Option<u32>,
+) -> Option<Sweep> {
+    if line.words.is_empty() {
+        return None;
+    }
+    let sung: Vec<f32> = (0..line.words.len())
+        .map(|index| line.word_sung(index, position_ms, line_end_ms))
+        .collect();
+    let mut letters = Vec::with_capacity(line.text.len());
+    let mut word = 0;
+    // How much of the current word's letters came before this one.
+    let mut letter_in_word = 0;
+    let mut before = 0.0;
+    for (at, character) in line.text.char_indices() {
+        if character.is_whitespace() {
+            continue;
+        }
+        while word < line.words.len() && line.words[word].end <= at {
+            before = if sung[word] >= 1.0 { 1.0 } else { 0.0 };
+            word += 1;
+            letter_in_word = 0;
+        }
+        let Some(timed) = line.words.get(word).filter(|timed| timed.start <= at) else {
+            letters.push(before);
+            continue;
+        };
+        let count = line.text[timed.start..timed.end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .count() as f32;
+        letters.push((sung[word] * count - letter_in_word as f32).clamp(0.0, 1.0));
+        letter_in_word += 1;
+    }
+    let moving = sung.iter().any(|sung| *sung > 0.0 && *sung < 1.0);
+    let next_ms = line
+        .words
+        .iter()
+        .map(|word| word.at_ms)
+        .find(|at| *at > position_ms);
+    Some(Sweep {
+        letters,
+        moving,
+        next_ms,
+    })
+}
+
+/// Colours the letters of `galley`, laid out from the line `sweep` was
+/// made for, by how much of each is sung: sung ones in `sung`, the rest in
+/// `rest`, and the one being sung shaded from one to the other across its
+/// width, in the direction it reads. Wrapping and right-to-left rows are
+/// followed through each glyph's place in the laid-out text, so this works
+/// on any galley from `crate::bidi::layout`, scaled or not.
+pub(crate) fn paint_sweep(
+    galley: &mut std::sync::Arc<egui::Galley>,
+    sweep: &Sweep,
+    sung: Color32,
+    rest: Color32,
+) {
+    // The laid-out text can differ from the line's in its spaces only:
+    // `crate::bidi::layout` rebuilds right-to-left text row by row. So a
+    // glyph is found by which letter that is not a space it draws.
+    let laid_out = galley.job.text.clone();
+    let letter_at: Vec<usize> = laid_out
+        .char_indices()
+        .filter(|(_, c)| !c.is_whitespace())
+        .map(|(at, _)| at)
+        .collect();
+    let galley = std::sync::Arc::make_mut(galley);
+    for placed in &mut galley.rows {
+        let row = std::sync::Arc::make_mut(&mut placed.row);
+        let ends: Vec<usize> = row
+            .glyphs
+            .iter()
+            .skip(1)
+            .map(|glyph| glyph.first_vertex as usize)
+            .chain(std::iter::once(row.visuals.glyph_vertex_range.end))
+            .collect();
+        for (glyph, end) in row.glyphs.iter().zip(ends) {
+            if glyph.is_color {
+                continue;
+            }
+            let Ok(letter) = letter_at.binary_search(&(glyph.cluster as usize)) else {
+                continue;
+            };
+            let amount = sweep.letters.get(letter).copied().unwrap_or(0.0);
+            let vertices = &mut row.visuals.mesh.vertices[glyph.first_vertex as usize..end];
+            if vertices.is_empty() {
+                continue;
+            }
+            let (left, right) = vertices.iter().fold((f32::MAX, f32::MIN), |(l, r), v| {
+                (l.min(v.pos.x), r.max(v.pos.x))
+            });
+            for vertex in vertices {
+                // How far into the letter this corner is, in reading order.
+                let across = if right > left {
+                    (vertex.pos.x - left) / (right - left)
+                } else {
+                    0.0
+                };
+                let across = if glyph.rtl { 1.0 - across } else { across };
+                // The sung edge runs across the letter as `amount` grows: a
+                // corner it has passed is sung, with a soft edge between.
+                let t = (amount * 2.0 - across).clamp(0.0, 1.0);
+                vertex.color = blend(rest, sung, t);
+            }
+        }
+    }
+}
+
+/// A lyric line laid out `wrap` wide for drawing. With timed words and the
+/// song's place in it, `singing` as the position and when the line ends,
+/// its words are swept: sung in `sung`, the rest in `rest`. Otherwise it
+/// is all `rest`. Returns the sweep too, for [`repaint_sweep`].
+pub(crate) fn line_galley(
+    painter: &egui::Painter,
+    line: &crate::lyrics::Line,
+    text: &str,
+    font: egui::FontId,
+    wrap: f32,
+    colors: (Color32, Color32),
+    singing: Option<(u32, Option<u32>)>,
+) -> (std::sync::Arc<egui::Galley>, Option<Sweep>) {
+    let (rest, sung) = colors;
+    let mut galley = crate::bidi::layout(painter, text, font, rest, wrap, usize::MAX, None);
+    let sweep =
+        singing.and_then(|(position_ms, line_end_ms)| sweep(line, position_ms, line_end_ms));
+    if let Some(sweep) = &sweep {
+        paint_sweep(&mut galley, sweep, sung, rest);
+    }
+    (galley, sweep)
+}
+
+/// Asks for the frames a sweep needs: every one while a word is being sung,
+/// and none between words until the next starts. Only while playing.
+pub(crate) fn repaint_sweep(ctx: &egui::Context, sweep: &Sweep, position_ms: u32, playing: bool) {
+    if !playing {
+        return;
+    }
+    if sweep.moving {
+        ctx.request_repaint();
+    } else if let Some(next) = sweep.next_ms {
+        ctx.request_repaint_after(std::time::Duration::from_millis(u64::from(
+            next.saturating_sub(position_ms),
+        )));
+    }
+}
+
 pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let fit = super::yielding_panel(
@@ -336,6 +501,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, preview: bool) {
             let mut sung_center = None;
             let mut sung_height = 0.0;
             let mut last_bottom = 0.0;
+            let mut swept = None;
             for (index, line) in lyrics.lines.iter().enumerate() {
                 let is_active = active == Some(index);
                 let lit = ui.ctx().animate_bool_with_time(
@@ -360,7 +526,21 @@ fn contents(app: &mut App, ui: &mut egui::Ui, preview: bool) {
                 } else {
                     Sense::hover()
                 };
-                let response = if crate::bidi::is_rtl(text) {
+                // A line with timed words is swept through them while it is
+                // sung, the words still to come in the text colour.
+                let response = if is_active && lyrics.synced && !line.words.is_empty() {
+                    let (galley, sweep) = line_galley(
+                        ui.painter(),
+                        line,
+                        text,
+                        font,
+                        ui.available_width(),
+                        (blend(quiet, palette.text, lit), color),
+                        Some((now.position_ms, lyrics.line_end_ms(index))),
+                    );
+                    swept = sweep;
+                    ui.add(egui::Label::new(galley).sense(sense))
+                } else if crate::bidi::is_rtl(text) {
                     let galley = crate::bidi::layout(
                         ui.painter(),
                         text,
@@ -419,6 +599,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, preview: bool) {
                 sung_height,
                 content_below_sung_line(sung_center, last_bottom, LINE_GAP),
             ));
+            if let Some(sweep) = &swept {
+                repaint_sweep(ui.ctx(), sweep, now.position_ms, now.playing);
+            }
         },
     );
     crate::autoscroll::lyrics(ui, scroll.id);
@@ -1082,6 +1265,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             let mut sung_center = None;
             let mut sung_height = 0.0;
             let mut last_bottom = 0.0;
+            let mut swept = None;
             for (index, line) in lyrics.lines.iter().enumerate() {
                 let is_active = active == Some(index);
                 let lit = ui.ctx().animate_bool_with_time(
@@ -1113,8 +1297,23 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 // Untimed words have nowhere to jump to, but a click on them
                 // is still on a line, so it must not reach the backdrop.
                 let sense = Sense::click();
-                let galley =
-                    crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None);
+                // A line with timed words is swept through them while it is
+                // sung, the words still to come in white.
+                let galley = if is_active && lyrics.synced && !line.words.is_empty() {
+                    let (galley, sweep) = line_galley(
+                        ui.painter(),
+                        line,
+                        text,
+                        font,
+                        wrap,
+                        (blend(quiet, palette.text, lit), color),
+                        Some((now.position_ms, lyrics.line_end_ms(index))),
+                    );
+                    swept = sweep;
+                    galley
+                } else {
+                    crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None)
+                };
                 let galley = scaled(galley, scale);
                 let center = ui.cursor().top() + galley.size().y * 0.5;
                 let edge = ((center - viewport.top()).min(viewport.bottom() - center)
@@ -1168,6 +1367,9 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 sung_height,
                 content_below_sung_line(sung_center, last_bottom, FULLSCREEN_LINE_GAP),
             ));
+            if let Some(sweep) = &swept {
+                repaint_sweep(ui.ctx(), sweep, now.position_ms, now.playing);
+            }
         });
     // Scrolling by hand means the reader wants to look elsewhere; the
     // Follow button in the header picks the song back up.
@@ -1346,6 +1548,151 @@ mod tests {
             for scale in [0.935, 1.05, 1.075] {
                 let scaled = super::scaled(laid_out.clone(), scale);
                 assert!(letters_in_place(&scaled), "scaled by {scale}");
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    /// A line of `text` whose words, split at spaces, start every 500 ms
+    /// from one second in, as enhanced LRC times them.
+    fn timed_line(text: &str) -> crate::lyrics::Line {
+        let mut lrc = String::from("[00:01.00]");
+        for (index, word) in text.split(' ').enumerate() {
+            let at = 1_000 + 500 * index;
+            lrc.push_str(&format!(
+                "<00:{:02}.{:02}>{word} ",
+                at / 1_000,
+                at % 1_000 / 10
+            ));
+        }
+        crate::lyrics::parse_lrc(&lrc).remove(0)
+    }
+
+    #[test]
+    fn a_word_is_swept_letter_by_letter_as_it_is_sung() {
+        let line = timed_line("Never gonna");
+        let sweep = super::sweep(&line, 1_250, None).unwrap();
+        assert_eq!(
+            sweep.letters,
+            [1.0, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert!(sweep.moving);
+        let done = super::sweep(&line, 1_500, None).unwrap();
+        assert_eq!(done.letters[..5], [1.0; 5]);
+        assert_eq!(done.letters[5], 0.0);
+        assert_eq!(done.next_ms, None);
+        // Before the first word nothing moves, and the next frame needed is
+        // when it starts.
+        let waiting = super::sweep(&line, 900, None).unwrap();
+        assert!(!waiting.moving);
+        assert_eq!(waiting.next_ms, Some(1_000));
+        assert!(waiting.letters.iter().all(|letter| *letter == 0.0));
+        // A line timed as a whole has no sweep.
+        let whole = crate::lyrics::Line {
+            at_ms: Some(1_000),
+            text: "Never gonna".into(),
+            words: Vec::new(),
+        };
+        assert!(super::sweep(&whole, 1_250, None).is_none());
+    }
+
+    /// The colour of every vertex of each glyph `galley` draws, by the
+    /// character it draws.
+    fn glyph_colors(galley: &egui::Galley) -> Vec<(char, Vec<egui::Color32>)> {
+        let mut found = Vec::new();
+        for placed in &galley.rows {
+            let row = &placed.row;
+            for (index, glyph) in row.glyphs.iter().enumerate() {
+                let end = row
+                    .glyphs
+                    .get(index + 1)
+                    .map_or(row.visuals.glyph_vertex_range.end, |next| {
+                        next.first_vertex as usize
+                    });
+                let colors = row.visuals.mesh.vertices[glyph.first_vertex as usize..end]
+                    .iter()
+                    .map(|vertex| vertex.color)
+                    .collect::<Vec<_>>();
+                if !colors.is_empty() {
+                    found.push((glyph.chr, colors));
+                }
+            }
+        }
+        found
+    }
+
+    /// Sung letters take the sung colour and the rest keep theirs, whichever
+    /// way the line reads and however it wraps, and the letter being sung is
+    /// shaded across.
+    #[test]
+    fn sung_letters_are_coloured_in_either_direction() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let sung = egui::Color32::GREEN;
+        let rest = egui::Color32::WHITE;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (text, first_word, wrap) in [
+                // Each first word has letters of its own.
+                ("Night bus rocks", "Night", f32::INFINITY),
+                (
+                    "\u{5e9}\u{5dc}\u{5d5}\u{5de}\u{5d9} \u{5d2}\u{5d3} \u{5d1}\u{5ea}",
+                    "\u{5e9}\u{5dc}\u{5d5}\u{5de}\u{5d9}",
+                    60.0,
+                ),
+            ] {
+                let line = timed_line(text);
+                // The first word sung, the rest to come.
+                let (galley, sweep) = super::line_galley(
+                    ui.painter(),
+                    &line,
+                    &line.text,
+                    crate::theme::bold(19.0),
+                    wrap,
+                    (rest, sung),
+                    Some((1_500, None)),
+                );
+                assert!(sweep.is_some());
+                if wrap.is_finite() {
+                    assert!(galley.rows.len() > 1, "{text} wraps");
+                }
+                for placed in &galley.rows {
+                    for glyph in &placed.row.glyphs {
+                        let at = glyph.cluster as usize;
+                        assert_eq!(galley.job.text[at..].chars().next(), Some(glyph.chr));
+                    }
+                }
+                let colors = glyph_colors(&galley);
+                assert_eq!(
+                    colors.len(),
+                    text.chars().filter(|c| !c.is_whitespace()).count()
+                );
+                for (chr, colors) in colors {
+                    let want = if first_word.contains(chr) { sung } else { rest };
+                    assert!(colors.iter().all(|color| *color == want), "{chr}");
+                }
+                // Half way through the first word's third letter.
+                let (galley, _) = super::line_galley(
+                    ui.painter(),
+                    &line,
+                    &line.text,
+                    crate::theme::bold(19.0),
+                    wrap,
+                    (rest, sung),
+                    Some((1_250, None)),
+                );
+                let third = first_word.chars().nth(2).unwrap();
+                let shaded = glyph_colors(&galley)
+                    .into_iter()
+                    .find(|(chr, _)| *chr == third)
+                    .unwrap()
+                    .1;
+                assert!(
+                    shaded.contains(&sung) && shaded.contains(&rest),
+                    "{shaded:?}"
+                );
             }
         });
         output.textures_delta.clear();

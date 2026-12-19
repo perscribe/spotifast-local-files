@@ -896,7 +896,13 @@ The [Now Playing view](#now-playing-view) shows a few lines of them too.
 A local file from a playlist shows the words in a `.lrc` file of the same name
 beside it, or in its own tags, and the cover in its tags; otherwise lyrics come
 from LRCLIB by its artist, title, album and length.
-Synced lyrics follow the playing line automatically. Scroll to pause following,
+Synced lyrics follow the playing line automatically. Lyrics that time each
+word light it up as it is sung, sweeping across in the accent colour, with
+the words still to come in the text colour. They are Spotify's
+syllable-synced lyrics and enhanced LRC, whose `<mm:ss.xx>` stamps time the
+words inside a line, from a `.lrc` file, a file's tags or LRCLIB. Lyrics
+timed only by the line light up the whole line, as before: Spotifast never
+guesses when a word is sung. Scroll to pause following,
 choose **Follow** to resume it, or choose a line to jump to that part of the song.
 Scrolling to the end of synced lyrics removes the empty room once the lines
 below the sung line fill the view. Near the end, just enough room remains for

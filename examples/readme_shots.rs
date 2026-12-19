@@ -327,6 +327,7 @@ mod shots {
                     .map(|(index, text)| spotifast::lyrics::Line {
                         at_ms: Some(48_000 + 6_000 * index as u32),
                         text: (*text).to_string(),
+                        ..Default::default()
                     })
                     .collect(),
                 synced: true,

@@ -871,12 +871,26 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
         (118_000, "Still the night is wide and the road is long"),
         (124_500, "And there's nowhere I would rather be"),
     ];
+    // One line times its words, as enhanced LRC does, so the sweep through
+    // them shows: at the demo's 1:23 it is half way through "road".
+    let timed = crate::lyrics::parse_lrc(
+        "[01:19.00]<01:19.00>But <01:19.40>the <01:19.80>night <01:20.40>is \
+         <01:20.80>wide <01:21.60>and <01:22.20>the <01:22.60>road <01:23.40>is \
+         <01:23.90>long<01:25.00>",
+    );
     crate::lyrics::Lyrics {
         lines: lines
             .iter()
-            .map(|(at_ms, text)| crate::lyrics::Line {
-                at_ms: Some(*at_ms),
-                text: (*text).to_string(),
+            .map(|(at_ms, text)| {
+                timed
+                    .iter()
+                    .find(|line| line.at_ms == Some(*at_ms))
+                    .cloned()
+                    .unwrap_or_else(|| crate::lyrics::Line {
+                        at_ms: Some(*at_ms),
+                        text: (*text).to_string(),
+                        words: Vec::new(),
+                    })
             })
             .collect(),
         synced: true,
