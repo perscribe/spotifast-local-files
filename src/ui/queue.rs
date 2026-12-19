@@ -617,19 +617,33 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     // row on it belongs to Next up, which plays from the context and is never
     // rewritten. The player bar's Queue button still takes the drop.
     if queue_len > queued_len {
-        theme::text(
-            ui,
-            gettext(
-                app.locale,
-                // Translators: Upcoming songs from the current playlist or album, after manually queued songs.
-                "Next up",
-            ),
-            theme::semibold(14.0),
-            palette.text,
-        );
+        // The player deals the order Shuffle just chose, which only it
+        // knows: until it is read, the rows show as passing, never as an
+        // order that then jumps to another.
+        let settling = app.next_up_settling();
+        ui.horizontal(|ui| {
+            theme::text(
+                ui,
+                gettext(
+                    app.locale,
+                    // Translators: Upcoming songs from the current playlist or album, after manually queued songs.
+                    "Next up",
+                ),
+                theme::semibold(14.0),
+                palette.text,
+            );
+            if settling {
+                ui.add(egui::Spinner::new().size(12.0).color(palette.secondary));
+            }
+        });
         ui.add_space(4.0);
-        widgets::virtual_rows(ui, queue_len - queued_len, row_height, |ui, index| {
-            queue_row(app, ui, queued_len + index, compact, 0.0);
+        ui.scope(|ui| {
+            if settling {
+                ui.multiply_opacity(0.4);
+            }
+            widgets::virtual_rows(ui, queue_len - queued_len, row_height, |ui, index| {
+                queue_row(app, ui, queued_len + index, compact, 0.0);
+            });
         });
     }
 }

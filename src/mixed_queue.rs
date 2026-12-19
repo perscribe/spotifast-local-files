@@ -221,24 +221,8 @@ impl<T> Queue<T> {
         true
     }
 
-    /// Keeps every occurrence in one place. A context song that plays again
-    /// after Previous leaves the rows ahead, and one that waits in front is
-    /// not also dealt into them.
     fn settle_line(&mut self) {
-        let ahead = self.cursor + 1;
-        if let Some(at) = self
-            .order
-            .iter()
-            .skip(ahead)
-            .position(|index| *index == self.current)
-        {
-            let playing = self.order.remove(ahead + at);
-            self.order.insert(self.cursor, playing);
-        }
-        let waiting = &self.order[ahead.min(self.order.len())..];
-        let current = self.current;
-        self.manual
-            .retain(|index| *index != current && !waiting.contains(index));
+        settle(&mut self.order, self.cursor, self.current, &mut self.manual);
     }
 
     /// Deals the context's remaining rows again, and only those: songs heard
@@ -251,23 +235,23 @@ impl<T> Queue<T> {
     /// The caller supplies a permutation, making shuffle deterministic in tests.
     /// The current occurrence stays first; manually queued songs retain priority.
     pub fn reorder(&mut self, order: Vec<usize>) -> bool {
-        let mut sorted = order.clone();
-        sorted.sort_unstable();
-        let mut expected = self.order.clone();
-        expected.sort_unstable();
-        if sorted != expected {
-            return false;
-        }
-        // A manually queued item is outside the context permutation. Keep
-        // the last context occurrence as the resume point in that case.
-        let anchor = self.anchor();
-        let Some(cursor) = order.iter().position(|index| *index == anchor) else {
+        let Some(line) = self.line().reordered(order) else {
             return false;
         };
-        self.order = order;
-        self.cursor = cursor;
-        self.settle_line();
+        self.order = line.order;
+        self.cursor = line.cursor;
+        self.manual = line.manual;
         true
+    }
+
+    /// Where every occurrence waits, without the songs.
+    pub fn line(&self) -> Line {
+        Line {
+            order: self.order.clone(),
+            cursor: self.cursor,
+            current: self.current,
+            manual: self.manual.clone(),
+        }
     }
 
     /// Moves the context occurrences matching `wanted`, in that order, to
@@ -345,14 +329,12 @@ impl<T> Queue<T> {
 
     /// The context occurrence a reorder keeps in front: the current song, or
     /// while a queued song plays, the last context song heard.
+    #[cfg(test)]
     pub fn anchor(&self) -> usize {
-        if self.order.contains(&self.current) {
-            self.current
-        } else {
-            self.order[self.cursor]
-        }
+        anchor(&self.order, self.cursor, self.current)
     }
 
+    #[cfg(test)]
     pub fn context_order(&self) -> Vec<usize> {
         self.order.clone()
     }
@@ -360,6 +342,107 @@ impl<T> Queue<T> {
     #[cfg(test)]
     pub fn current_index(&self) -> usize {
         self.current
+    }
+}
+
+fn anchor(order: &[usize], cursor: usize, current: usize) -> usize {
+    if order.contains(&current) {
+        current
+    } else {
+        order[cursor]
+    }
+}
+
+/// Keeps every occurrence in one place. A context song that plays again
+/// after Previous leaves the rows ahead, and one that waits in front is not
+/// also dealt into them.
+fn settle(order: &mut Vec<usize>, cursor: usize, current: usize, manual: &mut VecDeque<usize>) {
+    let ahead = cursor + 1;
+    if let Some(at) = order.iter().skip(ahead).position(|index| *index == current) {
+        let playing = order.remove(ahead + at);
+        order.insert(cursor, playing);
+    }
+    let waiting = &order[ahead.min(order.len())..];
+    manual.retain(|index| *index != current && !waiting.contains(index));
+}
+
+/// Where the occurrences of a [`Queue`] wait, without the songs. It is all
+/// an order change needs, so the app works out the line a Shuffle leads to
+/// and shows it at once, and the player is then told that very order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Line {
+    /// The context's occurrences in the order they play.
+    pub order: Vec<usize>,
+    /// Where in `order` the context has got to.
+    pub cursor: usize,
+    /// The occurrence playing.
+    pub current: usize,
+    /// Occurrences waiting in front of the context: those queued by hand.
+    pub manual: VecDeque<usize>,
+}
+
+impl Line {
+    /// The occurrences ahead, in the order they play.
+    pub fn upcoming(&self) -> impl Iterator<Item = usize> + '_ {
+        self.manual
+            .iter()
+            .chain(self.order.iter().skip(self.cursor + 1))
+            .copied()
+    }
+
+    /// The line `order` leads to: the occurrence playing, or while a queued
+    /// song plays the last context song heard, stays where the line is, and
+    /// songs queued by hand stay first. `None` unless `order` holds exactly
+    /// the context's occurrences.
+    pub fn reordered(&self, order: Vec<usize>) -> Option<Line> {
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        let mut expected = self.order.clone();
+        expected.sort_unstable();
+        if sorted != expected || self.order.is_empty() {
+            return None;
+        }
+        let anchor = anchor(&self.order, self.cursor, self.current);
+        let cursor = order.iter().position(|index| *index == anchor)?;
+        let mut line = Line {
+            order,
+            cursor,
+            current: self.current,
+            manual: self.manual.clone(),
+        };
+        settle(&mut line.order, line.cursor, line.current, &mut line.manual);
+        Some(line)
+    }
+
+    /// The order Shuffle turning on deals: the whole context, dealt by
+    /// `deal`, with the song it leaves from first, so the rest lie ahead.
+    pub fn shuffled(&self, deal: impl FnOnce(&mut [usize])) -> Vec<usize> {
+        let mut order = self.unshuffled();
+        if order.is_empty() {
+            return order;
+        }
+        deal(&mut order);
+        let anchor = anchor(&self.order, self.cursor, self.current);
+        if let Some(at) = order.iter().position(|index| *index == anchor) {
+            order.swap(0, at);
+        }
+        order
+    }
+
+    /// The context's own order, which Shuffle turning off goes back to.
+    pub fn unshuffled(&self) -> Vec<usize> {
+        let mut order = self.order.clone();
+        order.sort_unstable();
+        order
+    }
+
+    /// The order Shuffle queue deals: only the rows still ahead, so a song
+    /// heard already does not come back.
+    pub fn dealt_ahead(&self, deal: impl FnOnce(&mut [usize])) -> Vec<usize> {
+        let mut order = self.order.clone();
+        let ahead = (self.cursor + 1).min(order.len());
+        deal(&mut order[ahead..]);
+        order
     }
 }
 

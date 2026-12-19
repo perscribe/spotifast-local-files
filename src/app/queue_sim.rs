@@ -607,6 +607,9 @@ struct Row {
 /// The mixed queue as its controller runs it.
 struct MixedPlayer {
     line: Line<Row>,
+    /// Which start this is, and its playlist as the queue started.
+    ticket: u64,
+    songs: std::sync::Arc<[PlayableItem]>,
     context: Option<Song>,
     shuffle: bool,
     finished: bool,
@@ -614,15 +617,12 @@ struct MixedPlayer {
 
 impl MixedPlayer {
     fn set_shuffle(&mut self, on: bool, dice: &mut Dice) {
-        let mut order = self.line.context_order();
-        order.sort_unstable();
-        if on {
-            dice.deal(&mut order);
-            let anchor = self.line.anchor();
-            if let Some(at) = order.iter().position(|index| *index == anchor) {
-                order.swap(0, at);
-            }
-        }
+        let line = self.line.line();
+        let order = if on {
+            line.shuffled(|order| dice.deal(order))
+        } else {
+            line.unshuffled()
+        };
         if self.line.reorder(order) {
             self.shuffle = on;
         }
@@ -1634,6 +1634,7 @@ impl<'a> Session<'a> {
                 ApiRequest::Remote { .. }
                 | ApiRequest::ShufflePlay { .. }
                 | ApiRequest::Reshuffle { .. }
+                | ApiRequest::MixedOrder { .. }
                 | ApiRequest::QueueJump { .. }
                 | ApiRequest::Transfer { .. }
                 | ApiRequest::RemoveFromQueue { .. }
@@ -2024,6 +2025,11 @@ impl<'a> Session<'a> {
                         seq,
                         by_hand: told.hand().len(),
                         queue,
+                        line: self.player.mixed.as_ref().map(|mixed| MixedLine {
+                            ticket: mixed.ticket,
+                            line: mixed.line.line(),
+                            songs: std::sync::Arc::clone(&mixed.songs),
+                        }),
                     },
                     result => ApiResponse::Queue { seq, result },
                 };
@@ -2365,6 +2371,33 @@ impl<'a> Session<'a> {
                     result: Ok(()),
                 }
             }
+            ApiRequest::MixedOrder {
+                ticket,
+                order,
+                shuffle,
+                ahead,
+                ..
+            } => {
+                let dice = &mut self.dice;
+                let result = match &mut self.player.mixed {
+                    Some(mixed) => {
+                        if ticket == mixed.ticket && mixed.line.reorder(order) {
+                            mixed.shuffle = shuffle;
+                        } else if ahead {
+                            mixed.line.deal_ahead(|rows| dice.deal(rows));
+                            mixed.shuffle = true;
+                        } else {
+                            mixed.set_shuffle(shuffle, dice);
+                        }
+                        Ok(())
+                    }
+                    None => Err(ApiError::Network("No mixed queue plays.".into())),
+                };
+                ApiResponse::Remote {
+                    action: RemoteAction::Shuffle,
+                    result,
+                }
+            }
             ApiRequest::Reshuffle { .. } => {
                 let dice = &mut self.dice;
                 match &mut self.player.mixed {
@@ -2503,8 +2536,11 @@ impl<'a> Session<'a> {
             };
             queued.into_iter().for_each(|row| line.add(row));
             let shuffle = shuffle.unwrap_or(false);
+            let ticket = self.order;
             let mut mixed = MixedPlayer {
                 line,
+                ticket,
+                songs: songs.iter().map(|song| answered(song)).collect(),
                 context,
                 shuffle,
                 finished: false,
@@ -2737,7 +2773,22 @@ impl<'a> Session<'a> {
             Act::ToggleShuffle => {
                 self.gone.clear();
                 self.unsure = true;
+                let line = self
+                    .app
+                    .mixed_line
+                    .as_ref()
+                    .map(|shown| shown.line.line.clone());
+                let pending = self.app.mixed_order_pending;
                 self.apply(Action::ToggleShuffle);
+                if self.undone {
+                    // Whether this press dealt an order here: a new line, or
+                    // one sent that happens to keep the order on show.
+                    let dealt = self.app.mixed_line.as_ref().map(|shown| &shown.line.line);
+                    let sent = !pending && self.app.mixed_order_pending;
+                    self.shuffle_shown_at_once(
+                        dealt.is_some() && (sent || dealt != line.as_ref()),
+                    )?;
+                }
             }
             Act::ShuffleQueue => {
                 if self.app.can_shuffle_queue() {
@@ -3013,6 +3064,72 @@ impl<'a> Session<'a> {
 
     fn apply(&mut self, action: Action) {
         self.app.apply(action, self.ctx);
+    }
+
+    /// Right after Shuffle is pressed, in the same frame, the button shows
+    /// the choice and Next up the order that will play: worked out here
+    /// for the mixed queue, and for a player that deals its own order,
+    /// rows shown as passing until it is read.
+    fn shuffle_shown_at_once(&mut self, dealt_here: bool) -> Outcome {
+        let chosen = self.app.shuffle_wanted;
+        if let Some(now) = self.app.now_playing()
+            && now.shuffle != chosen
+        {
+            return Err(format!(
+                "the Shuffle button still shows {} after it was turned {}",
+                on_off(now.shuffle),
+                on_off(chosen)
+            ));
+        }
+        let Some(rows) = self.shown() else {
+            return Ok(());
+        };
+        if self.app.next_up_settling() {
+            return Ok(());
+        }
+        if dealt_here {
+            let (Some(shown), Some(mixed)) = (&self.app.mixed_line, &self.player.mixed) else {
+                return Ok(());
+            };
+            // Judged when the line the app worked from is still the
+            // player's: then the rows on show are what will play.
+            let dealt = &shown.line.line;
+            let line = mixed.line.line();
+            if shown.line.ticket != mixed.ticket
+                || line.reordered(dealt.order.clone()).as_ref() != Some(dealt)
+            {
+                return Ok(());
+            }
+            let plays: Vec<Song> = dealt
+                .upcoming()
+                .take(LISTED)
+                .filter_map(|index| mixed.line.item(index).map(|row| row.song))
+                .collect();
+            let listed = rows.iter().take(LISTED).copied().collect::<Vec<_>>();
+            if listed != plays {
+                return Err(format!(
+                    "Shuffle turned {} shows {} at once, the mixed queue plays {}",
+                    on_off(chosen),
+                    shorts(&listed),
+                    shorts(&plays)
+                ));
+            }
+            return Ok(());
+        }
+        let ahead = &rows[self.app.queued_rows_len().min(rows.len())..];
+        let orders = ahead.iter().collect::<HashSet<_>>().len() > 1;
+        if orders
+            && self.app.now_playing().is_some()
+            && !self.app.resume_only()
+            && !self.app.queue_remembered
+        {
+            return Err(format!(
+                "Shuffle turned {} left Next up showing {} as settled",
+                on_off(chosen),
+                shorts(ahead)
+            ));
+        }
+        Ok(())
     }
 
     /// Whether the rows on show are those of a playlist played before.

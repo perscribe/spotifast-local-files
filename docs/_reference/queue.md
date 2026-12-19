@@ -180,8 +180,19 @@ not consume a queue row or restore an older queue saved on this computer.
 
 8. **Changes appear immediately.** Spotifast updates the queue before Spotify
    confirms the change. For local playback, it updates its own player directly.
-   Toggling shuffle rechecks the queue so the new playback order appears
-   promptly without waiting for the song to finish.
+
+   Shuffle shows on its button in the frame it is pressed. A mixed queue
+   (one holding local files) is Spotifast's own, so the app works out the
+   new order itself, shows it in Next up in that same frame, and tells the
+   queue to play exactly that order: no answer from before can bring the
+   old order back. Turning Shuffle off brings back the playlist's order
+   after the playing song. Songs you queued stay first and unchanged.
+
+   This computer's player, an ordinary playlist on Soloist and a phone deal
+   their own shuffled order, which nobody can know beforehand. There Next up
+   shows its rows faded, with a spinner, until the player's order is read:
+   at once from this computer's player, a moment later from Spotify. The
+   list never shows an order as settled that then jumps to another.
 
 9. **Closing the app keeps the queue.** Spotifast saves it locally. When you
    resume the last song, it restores your queued songs and playlist position,
@@ -259,8 +270,8 @@ counts once, and the notification reports only the rows actually added.
 14. **Shuffle queue reshuffles what comes next.** The round shuffle button at
     the bottom of the queue panel gives *Next up* a new random order at once,
     while the song keeps playing. Shuffle turns on, the player deals its
-    fresh order, and the queue is read again to show it. Songs you queued
-    yourself stay first.
+    fresh order, and the queue is read again to show it, as Shuffle does
+    (rule 8). Songs you queued yourself stay first.
 
     A mixed queue shuffles only the songs still ahead, so a song already
     heard does not come back. The built-in player and an ordinary playlist

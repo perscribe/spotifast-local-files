@@ -17,7 +17,7 @@ use crate::api::models::{
 };
 use crate::backend::{
     ApiRequest, ApiResponse, AuthStatus, Backend, Command, Event, LocalPlayback, LyricsRequest,
-    PLAYLIST_PAGE_SIZE, PlaylistCacheRows, RecentsFor, RemoteAction, Waker,
+    MixedLine, PLAYLIST_PAGE_SIZE, PlaylistCacheRows, RecentsFor, RemoteAction, Waker,
 };
 use crate::i18n::{Locale, gettext, ngettext};
 use crate::model::QueueTab;
@@ -359,6 +359,27 @@ struct PlaylistDetailChanges {
 enum TrackConfirmation {
     Local,
     Remote { after_poll: u64, mismatches: u8 },
+}
+
+/// The mixed queue's line from the answer whose rows are on show, and
+/// those rows. While the screen still shows them, a Shuffle works out its
+/// order from the line and shows it at once.
+#[derive(Clone, Debug)]
+struct MixedShown {
+    line: MixedLine,
+    current: String,
+    rows: Vec<String>,
+    /// Whether the answer listed fewer rows than wait.
+    cut: bool,
+}
+
+/// What a Shuffle does to the mixed queue's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MixedDeal {
+    /// Shuffle turned on or off.
+    Shuffle(bool),
+    /// Shuffle queue: only the rows ahead, dealt again.
+    Ahead,
 }
 
 /// Upcoming context order before shuffle was toggled, used to detect lagging responses.
@@ -917,6 +938,14 @@ pub struct App {
     /// How many rows of the mixed queue's answer being handled were queued by
     /// hand. Spotify's own answers do not tell.
     mixed_by_hand: Option<usize>,
+    /// The mixed queue's line behind the rows on show.
+    mixed_line: Option<MixedShown>,
+    /// An order shown at once was sent to the mixed queue, which has yet to
+    /// answer: every read until then tells of the order before it.
+    mixed_order_pending: bool,
+    /// The Shuffle last sent to this computer's player, until it reports it:
+    /// its new order can be read then, not a guessed while later.
+    local_shuffle_sent: Option<bool>,
     /// Rows that left the top since the last accepted answer. One that still
     /// leads with them was read before they started.
     queue_started: Option<(Vec<String>, Instant)>,
@@ -1846,6 +1875,9 @@ impl App {
             queue_stale_retries: 0,
             queue_started: None,
             mixed_by_hand: None,
+            mixed_line: None,
+            mixed_order_pending: false,
+            local_shuffle_sent: None,
             queue_cleared: None,
             queue_shuffle_pending: None,
             queue_shuffle_dealt: false,
@@ -4269,6 +4301,8 @@ impl App {
         if !active {
             self.writes_before_mixed.clear();
             self.queue_adds_withdrawn.clear();
+            self.mixed_line = None;
+            self.mixed_order_pending = false;
         } else if !was {
             let writes = self.pending_queue_batches.keys();
             self.writes_before_mixed.extend(writes.copied());
@@ -4881,6 +4915,8 @@ impl App {
         self.saved_writes.clear();
         self.queue = Loadable::NotLoaded;
         self.queue_shuffle_pending = None;
+        self.mixed_line = None;
+        self.mixed_order_pending = false;
         self.queue_reorder_pending = None;
         self.queue_removed = None;
         self.queue_left.clear();
@@ -4971,6 +5007,13 @@ impl App {
         let track_changed =
             state.track != self.local.track || state.track_sequence != self.local.track_sequence;
         let reconnected = state.connected && !self.local.connected;
+        if self.local_shuffle_sent == Some(state.shuffle) {
+            // The engine dealt the order just chosen: show it now.
+            self.local_shuffle_sent = None;
+            if self.queue_shuffle_pending.is_some() {
+                self.queue_recheck_at = Some(Instant::now());
+            }
+        }
         if state.shuffle != self.local.shuffle
             && self
                 .shuffle_set_at
@@ -10012,6 +10055,11 @@ impl App {
 
     /// Whether a fetched queue predates the latest local change.
     fn queue_fetch_is_stale(&self, fetched: &Queue) -> bool {
+        // An order shown at once is on its way to the mixed queue: a read
+        // until it answers tells of the order before.
+        if self.mixed_order_pending && self.mixed_by_hand.is_some() {
+            return true;
+        }
         if self.queue_stale_retries >= QUEUE_STALE_RETRIES {
             return false;
         }
@@ -10910,16 +10958,40 @@ impl App {
                 seq,
                 by_hand,
                 queue,
+                line,
             } => {
                 if !self.mixed_playback {
                     // Not announced yet, or over already.
                     self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
                     return;
                 }
+                let current = queue
+                    .currently_playing
+                    .as_ref()
+                    .map(|item| item.uri().to_string());
+                let rows: Vec<String> = queue
+                    .queue
+                    .iter()
+                    .map(|item| item.uri().to_string())
+                    .collect();
                 self.mixed_by_hand = Some(by_hand);
                 let result = Ok(queue);
                 self.handle_api(ApiResponse::Queue { seq, result });
                 self.mixed_by_hand = None;
+                // The line stands for the rows on show only while they are
+                // this answer's. Otherwise the last one that was stays, and
+                // whether it still holds is checked when it is used.
+                if let (Some(line), Some(current)) = (line, current)
+                    && self.mixed_rows_on_show(&current, &rows)
+                {
+                    let cut = rows.len() < line.line.upcoming().count();
+                    self.mixed_line = Some(MixedShown {
+                        line,
+                        current,
+                        rows,
+                        cut,
+                    });
+                }
             }
             ApiResponse::Queue { seq, mut result } => {
                 if seq != self.queue_seq {
@@ -12647,6 +12719,11 @@ impl App {
                 if matches!(action, RemoteAction::Play | RemoteAction::Pause) {
                     self.clear_play_pending();
                 }
+                if action == RemoteAction::Shuffle && result.is_err() && self.mixed_order_pending {
+                    // The order on show was not taken: read what plays.
+                    self.mixed_order_pending = false;
+                    self.refresh_queue(true);
+                }
                 match result {
                     Ok(()) => {
                         // While the mixed queue still runs, this answers an
@@ -12681,7 +12758,12 @@ impl App {
                         }
                         self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
                         self.remote_command_at = Some(Instant::now());
-                        if action == RemoteAction::Shuffle {
+                        if action == RemoteAction::Shuffle && self.mixed_order_pending {
+                            // The mixed queue took the order on show: read
+                            // it from now on.
+                            self.mixed_order_pending = false;
+                            self.refresh_queue(true);
+                        } else if action == RemoteAction::Shuffle {
                             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
                             if let Some(pending) = &mut self.queue_shuffle_pending {
                                 pending.at = Instant::now();
@@ -15254,6 +15336,118 @@ impl App {
         }
     }
 
+    /// Whether the queue on show is the mixed queue's answer: this song
+    /// playing, these rows ahead, with no change of the listener's to them
+    /// still on its way.
+    fn mixed_rows_on_show(&self, current: &str, rows: &[String]) -> bool {
+        let settled = self.pending_queue_adds.is_empty()
+            && self.queue_removed.is_none()
+            && self.queue_reorder_pending.is_none();
+        settled
+            && self.queue.get().is_some_and(|queue| {
+                queue
+                    .currently_playing
+                    .as_ref()
+                    .is_some_and(|item| item.uri() == current)
+                    && queue
+                        .queue
+                        .iter()
+                        .map(|item| item.uri())
+                        .eq(rows.iter().map(String::as_str))
+            })
+    }
+
+    /// Works out the order `deal` gives the mixed queue from its line, shows
+    /// it in this very frame and tells the queue to play exactly that order.
+    /// False, with nothing done, unless the mixed queue plays here and the
+    /// rows on show are still those its line describes.
+    fn mixed_reorder(&mut self, deal: MixedDeal, device_id: Option<String>) -> bool {
+        use rand::seq::SliceRandom as _;
+        if !self.mixed_playback || !self.targets_own_soloist() {
+            return false;
+        }
+        let Some(shown) = self.mixed_line.as_ref() else {
+            return false;
+        };
+        if !self.mixed_rows_on_show(&shown.current, &shown.rows) {
+            return false;
+        }
+        let line = &shown.line.line;
+        let order = match deal {
+            MixedDeal::Shuffle(true) => line.shuffled(|order| order.shuffle(&mut dice())),
+            MixedDeal::Shuffle(false) => line.unshuffled(),
+            MixedDeal::Ahead => line.dealt_ahead(|order| order.shuffle(&mut dice())),
+        };
+        let Some(dealt) = line.reordered(order.clone()) else {
+            return false;
+        };
+        let Some(queue) = self.queue.get() else {
+            return false;
+        };
+        // Each occurrence keeps the row on show for it, with its details;
+        // one that was not on show takes the playlist's song.
+        let on_show: HashMap<usize, &PlayableItem> = line.upcoming().zip(&queue.queue).collect();
+        let by_uri: HashMap<&str, &PlayableItem> =
+            queue.queue.iter().map(|item| (item.uri(), item)).collect();
+        let most = if shown.cut {
+            shown.rows.len()
+        } else {
+            usize::MAX
+        };
+        let rows: Option<Vec<PlayableItem>> = dealt
+            .upcoming()
+            .take(most)
+            .map(|index| {
+                on_show.get(&index).copied().cloned().or_else(|| {
+                    let song = shown.line.songs.get(index)?;
+                    Some(by_uri.get(song.uri()).copied().unwrap_or(song).clone())
+                })
+            })
+            .collect();
+        let Some(rows) = rows else {
+            return false;
+        };
+        let ticket = shown.line.ticket;
+        let songs = Arc::clone(&shown.line.songs);
+        let current = shown.current.clone();
+        let uris: Vec<String> = rows.iter().map(|item| item.uri().to_string()).collect();
+        if let Loadable::Loaded(queue) = &mut self.queue {
+            queue.queue = rows;
+        }
+        self.mixed_line = Some(MixedShown {
+            line: MixedLine {
+                ticket,
+                line: dealt,
+                songs,
+            },
+            current,
+            rows: uris,
+            cut: shown.cut,
+        });
+        self.queue_shuffle_pending = None;
+        self.mixed_order_pending = true;
+        let (shuffle, ahead) = match deal {
+            MixedDeal::Shuffle(shuffle) => (shuffle, false),
+            MixedDeal::Ahead => (true, true),
+        };
+        self.backend.api(ApiRequest::MixedOrder {
+            ticket,
+            order,
+            shuffle,
+            ahead,
+            device_id,
+        });
+        true
+    }
+
+    /// Whether Next up waits for the player to deal the order Shuffle just
+    /// chose, which only it knows: its rows are shown as passing until then.
+    pub fn next_up_settling(&self) -> bool {
+        self.queue_shuffle_pending
+            .as_ref()
+            .is_some_and(|pending| pending.at.elapsed() < PLAYBACK_HOLD)
+    }
+
     fn set_shuffle(&mut self, shuffle: bool) {
         // A Shuffle Play still waiting for Liked Songs follows this newer
         // choice, which `shuffle_wanted` now holds, rather than turning
@@ -15269,19 +15463,25 @@ impl App {
             assumed.shuffle = Some(shuffle);
         }
         self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
-        self.note_shuffle_pending();
         match self.target() {
             Target::Local => {
+                self.note_shuffle_pending();
                 self.local.shuffle = shuffle;
+                self.local_shuffle_sent = Some(shuffle);
                 self.backend.player(PlayerCommand::Shuffle(shuffle));
             }
             Target::Remote(None) if self.remote_fresh().is_none() => {
                 // Keep the mode for Play without requesting an absent device.
+                self.note_shuffle_pending();
             }
             Target::Remote(device_id) => {
                 if let Some(remote) = self.remote.as_mut() {
                     remote.state.shuffle_state = shuffle;
                 }
+                if self.mixed_reorder(MixedDeal::Shuffle(shuffle), device_id.clone()) {
+                    return;
+                }
+                self.note_shuffle_pending();
                 self.backend.api(ApiRequest::Remote {
                     action: RemoteAction::Shuffle,
                     device_id,
@@ -16239,17 +16439,27 @@ impl App {
             self.mixed_context = None;
             return;
         }
-        // Answers still showing the order from before are stale.
-        self.note_shuffle_pending();
         if let Some(assumed) = &mut self.assumed_context {
             assumed.shuffle = Some(true);
         }
+        // The mixed queue plays the order made here, on show at once.
+        if let Target::Remote(device_id) = self.target()
+            && self.mixed_reorder(MixedDeal::Ahead, device_id)
+        {
+            if let Some(remote) = self.remote.as_mut() {
+                remote.state.shuffle_state = true;
+            }
+            return;
+        }
+        // Answers still showing the order from before are stale.
+        self.note_shuffle_pending();
         // One order on screen, the real one: a shuffled preview here was
         // replaced by the player's own order a moment later, a second shuffle.
         self.queue_recheck_at = Some(Instant::now() + RESHUFFLE_RECHECK);
         match self.target() {
             Target::Local => {
                 self.local.shuffle = true;
+                self.local_shuffle_sent = Some(true);
                 self.backend.player(PlayerCommand::Shuffle(false));
                 self.backend.player(PlayerCommand::Shuffle(true));
             }
@@ -27155,6 +27365,7 @@ mod tests {
             seq: app.queue_seq,
             by_hand,
             queue,
+            line: None,
         });
     }
 
@@ -28348,6 +28559,7 @@ mod tests {
                 seq: app.queue_seq,
                 by_hand,
                 queue: loaded_queue(a, rows).get().unwrap().clone(),
+                line: None,
             });
             assert_eq!(app.manual_queue, [x, y, x]);
             assert_eq!(rows_shown(&app), [x, y, x, c]);
@@ -28364,6 +28576,7 @@ mod tests {
             seq: app.queue_seq,
             by_hand: 3,
             queue: loaded_queue(a, &[x, y, x, c]).get().unwrap().clone(),
+            line: None,
         });
         assert_eq!(rows_shown(&app), [x, y, x, c]);
         app.backend.shutdown();
@@ -29191,6 +29404,327 @@ mod tests {
         app.on_mixed_playback(false);
         answer_mixed_queue(&mut app, a, &[c], 0);
         assert_eq!(app.manual_queue, [x], "over already");
+        app.backend.shutdown();
+    }
+
+    /// How many frames pass from applying `action` until `shown` holds of
+    /// what the screen draws: 1 when the frame right after the action shows
+    /// it, which every control must. Nothing answers in between, so a change
+    /// that waits for a player or for Spotify never comes: `None`.
+    fn frames_until(
+        app: &mut App,
+        ctx: &egui::Context,
+        action: Action,
+        shown: impl Fn(&App) -> bool,
+    ) -> Option<usize> {
+        app.apply(action, ctx);
+        for frame in 1..=3 {
+            app.refresh_frame_now();
+            let seen = shown(app);
+            app.frame_now = None;
+            if seen {
+                return Some(frame);
+            }
+            app.tick(ctx);
+        }
+        None
+    }
+
+    fn shows_shuffle(app: &App, shuffle: bool) -> bool {
+        app.now_playing().is_some_and(|now| now.shuffle == shuffle)
+    }
+
+    fn shows_repeat(app: &App, repeat: RepeatMode) -> bool {
+        app.now_playing().is_some_and(|now| now.repeat == repeat)
+    }
+
+    /// A mixed queue of `songs` playing the first, with `queued` queued by
+    /// hand, answered as the queue reports itself: rows and line.
+    fn mixed_line_session(
+        name: &str,
+        songs: &[&str],
+        queued: &[&str],
+    ) -> (egui::Context, App, crate::mixed_queue::Queue<PlayableItem>) {
+        let (ctx, mut app) = mixed_session_reopened(name);
+        app.queue_remembered = false;
+        app.resume_queue.clear();
+        app.mixed_resume = false;
+        app.on_mixed_playback(true);
+        let mut remote = soloist_snapshot(Some(songs[0]), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        let items: Vec<PlayableItem> = songs
+            .iter()
+            .map(|uri| crate::mixed_playback::item_from_uri(uri))
+            .collect();
+        let mut line = crate::mixed_queue::Queue::new(items.clone(), 0).expect("songs");
+        for uri in queued {
+            line.add(crate::mixed_playback::item_from_uri(uri));
+        }
+        app.manual_queue = queued.iter().map(|uri| uri.to_string()).collect();
+        app.queue = Loadable::Loaded(Queue {
+            currently_playing: Some(line.current().clone()),
+            queue: line.upcoming().cloned().collect(),
+        });
+        answer_mixed_line(&mut app, &line, &items);
+        (ctx, app, line)
+    }
+
+    fn answer_mixed_line(
+        app: &mut App,
+        line: &crate::mixed_queue::Queue<PlayableItem>,
+        songs: &[PlayableItem],
+    ) {
+        app.handle_api(ApiResponse::MixedQueue {
+            seq: app.queue_seq,
+            by_hand: line.end_of_hand_queued(),
+            queue: Queue {
+                currently_playing: Some(line.current().clone()),
+                queue: line.upcoming().cloned().collect(),
+            },
+            line: Some(MixedLine {
+                ticket: 7,
+                line: line.line(),
+                songs: songs.to_vec().into(),
+            }),
+        });
+    }
+
+    /// The owner's report: Shuffle on a playlist with local files playing on
+    /// Soloist took a second or two to change Next up. The app works out
+    /// the order from the queue's line, shows it in the frame Shuffle is
+    /// pressed, and the queue is told to play exactly that order. An answer
+    /// still telling the order from before does not undo it.
+    #[test]
+    fn shuffling_a_mixed_queue_shows_the_order_it_plays_at_once() {
+        let songs = [
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:local:Artist:Album:c:180",
+            "spotify:track:d",
+            "spotify:track:e",
+            "spotify:track:f",
+            "spotify:track:g",
+        ];
+        let x = "spotify:track:x";
+        let (ctx, mut app, mut line) = mixed_line_session("mixed-shuffle-now", &songs, &[x]);
+        let items: Vec<PlayableItem> = songs
+            .iter()
+            .map(|uri| crate::mixed_playback::item_from_uri(uri))
+            .collect();
+        let before = rows_shown(&app);
+        app.backend.take_sent_requests();
+        for shuffle in [true, false] {
+            let shown_before = rows_shown(&app);
+            let frames = frames_until(&mut app, &ctx, Action::ToggleShuffle, |app| {
+                shows_shuffle(app, shuffle) && rows_shown(app) != shown_before
+            });
+            assert_eq!(frames, Some(1), "Shuffle {shuffle}");
+            let shown = rows_shown(&app);
+            assert_eq!(shown[0], x, "the queued song stays first");
+            assert!(!app.next_up_settling(), "the order is known");
+            let order = app
+                .backend
+                .take_sent_requests()
+                .into_iter()
+                .find_map(|request| match request {
+                    ApiRequest::MixedOrder {
+                        order, shuffle: on, ..
+                    } => {
+                        assert_eq!(on, shuffle);
+                        Some(order)
+                    }
+                    _ => None,
+                })
+                .expect("the order is sent");
+            // An answer from before the queue took it changes nothing.
+            answer_mixed_line(&mut app, &line, &items);
+            assert_eq!(rows_shown(&app), shown, "a stale answer");
+            assert!(line.reorder(order));
+            let plays: Vec<String> = line.upcoming().map(|item| item.uri().into()).collect();
+            assert_eq!(plays, shown, "the queue plays the order on show");
+            app.handle_api(ApiResponse::Remote {
+                action: RemoteAction::Shuffle,
+                result: Ok(()),
+            });
+            answer_mixed_line(&mut app, &line, &items);
+            assert_eq!(rows_shown(&app), shown);
+        }
+        assert_eq!(rows_shown(&app), before, "Shuffle off restores the order");
+        app.backend.shutdown();
+    }
+
+    /// Shuffle queue on a mixed queue deals the rows ahead at once, too.
+    #[test]
+    fn shuffle_queue_on_a_mixed_queue_shows_its_order_at_once() {
+        let songs = [
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:local:Artist:Album:c:180",
+            "spotify:track:d",
+            "spotify:track:e",
+            "spotify:track:f",
+        ];
+        let (ctx, mut app, mut line) = mixed_line_session("mixed-deal-now", &songs, &[]);
+        seed_dice(3);
+        app.backend.take_sent_requests();
+        let before = rows_shown(&app);
+        let frames = frames_until(&mut app, &ctx, Action::ShuffleQueue, |app| {
+            rows_shown(app) != before
+        });
+        assert_eq!(frames, Some(1));
+        let sent = app.backend.take_sent_requests();
+        let Some(ApiRequest::MixedOrder { order, ahead, .. }) = sent
+            .into_iter()
+            .find(|request| matches!(request, ApiRequest::MixedOrder { .. }))
+        else {
+            panic!("the order is sent");
+        };
+        assert!(ahead);
+        assert!(line.reorder(order));
+        let plays: Vec<String> = line.upcoming().map(|item| item.uri().into()).collect();
+        assert_eq!(plays, rows_shown(&app));
+        app.backend.shutdown();
+    }
+
+    /// A player that deals its own order (this computer's, an ordinary
+    /// Soloist, a phone) shows the choice on the button at once, and Next
+    /// up as passing until the order is read: never an order that then
+    /// jumps to another.
+    #[test]
+    fn shuffle_on_a_player_that_deals_its_own_order_shows_at_once() {
+        let ctx = egui::Context::default();
+        let (a, b, c, d) = (
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:track:c",
+            "spotify:track:d",
+        );
+        let mut app = playing_here(a, &[b, c, d]);
+        for shuffle in [true, false] {
+            let frames = frames_until(&mut app, &ctx, Action::ToggleShuffle, |app| {
+                shows_shuffle(app, shuffle) && app.next_up_settling()
+            });
+            assert_eq!(frames, Some(1), "built-in, Shuffle {shuffle}");
+            // The engine reports the choice: its order is read then.
+            let mut state = app.local.clone();
+            state.shuffle = shuffle;
+            app.queue_recheck_at = None;
+            app.handle_local(state);
+            assert!(
+                app.queue_recheck_at
+                    .is_some_and(|at| at <= Instant::now() + Duration::from_millis(5)),
+                "read at once, not a guessed while later"
+            );
+            let dealt = if shuffle { [d, c, b] } else { [b, c, d] };
+            answer_queue(&mut app, a, &dealt);
+            assert!(!app.next_up_settling());
+        }
+        app.backend.shutdown();
+
+        let (ctx, mut app) = listening_on_soloist("shuffle-soloist-now");
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[b, c, d]);
+        for shuffle in [true, false] {
+            let frames = frames_until(&mut app, &ctx, Action::ToggleShuffle, |app| {
+                shows_shuffle(app, shuffle) && app.next_up_settling()
+            });
+            assert_eq!(frames, Some(1), "Soloist, Shuffle {shuffle}");
+            app.queue_shuffle_pending = None;
+        }
+        app.backend.shutdown();
+    }
+
+    /// Repeat, Next and every change to the queue show in the frame they
+    /// are made, on this computer and on Soloist.
+    #[test]
+    fn controls_show_their_result_in_the_next_frame() {
+        let ctx = egui::Context::default();
+        let (a, b, c, x) = (
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:track:c",
+            "spotify:track:x",
+        );
+        let mut app = playing_here(a, &[b, c]);
+        for repeat in [RepeatMode::Context, RepeatMode::Track, RepeatMode::Off] {
+            let frames = frames_until(&mut app, &ctx, Action::SetRepeat(repeat), |app| {
+                shows_repeat(app, repeat)
+            });
+            assert_eq!(frames, Some(1), "built-in, Repeat {repeat:?}");
+        }
+        let frames = frames_until(
+            &mut app,
+            &ctx,
+            Action::AddToQueue {
+                uri: x.into(),
+                label: "x".into(),
+            },
+            |app| rows_shown(app) == [x, b, c],
+        );
+        assert_eq!(frames, Some(1), "built-in, add");
+        app.queue_one(c.into(), "c".into(), false);
+        assert_eq!(rows_shown(&app), [x, c, b, c]);
+        let frames = frames_until(
+            &mut app,
+            &ctx,
+            Action::MoveInQueue { from: 1, to: 0 },
+            |app| rows_shown(app) == [c, x, b, c],
+        );
+        assert_eq!(frames, Some(1), "built-in, move");
+        let frames = frames_until(
+            &mut app,
+            &ctx,
+            Action::RemoveFromQueue {
+                rows: vec![(0, c.into())],
+            },
+            |app| rows_shown(app) == [x, b, c],
+        );
+        assert_eq!(frames, Some(1), "built-in, remove");
+        let frames = frames_until(&mut app, &ctx, Action::Next, |app| {
+            app.current_track_uri().as_deref() == Some(x) && rows_shown(app) == [b, c]
+        });
+        assert_eq!(frames, Some(1), "built-in, Next");
+        let frames = frames_until(
+            &mut app,
+            &ctx,
+            Action::PlayFromRow {
+                context: RowContext::Queue,
+                uri: c.into(),
+                index: 1,
+            },
+            |app| app.current_track_uri().as_deref() == Some(c) && rows_shown(app).is_empty(),
+        );
+        assert_eq!(frames, Some(1), "built-in, a queue row");
+        app.backend.shutdown();
+
+        let (ctx, mut app) = listening_on_soloist("controls-soloist-now");
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[b, c]);
+        for repeat in [RepeatMode::Context, RepeatMode::Track, RepeatMode::Off] {
+            let frames = frames_until(&mut app, &ctx, Action::SetRepeat(repeat), |app| {
+                shows_repeat(app, repeat)
+            });
+            assert_eq!(frames, Some(1), "Soloist, Repeat {repeat:?}");
+        }
+        let frames = frames_until(
+            &mut app,
+            &ctx,
+            Action::AddToQueue {
+                uri: x.into(),
+                label: "x".into(),
+            },
+            |app| rows_shown(app) == [x, b, c],
+        );
+        assert_eq!(frames, Some(1), "Soloist, add");
+        let frames = frames_until(&mut app, &ctx, Action::Next, |app| {
+            app.current_track_uri().as_deref() == Some(x) && rows_shown(app) == [b, c]
+        });
+        assert_eq!(frames, Some(1), "Soloist, Next");
         app.backend.shutdown();
     }
 

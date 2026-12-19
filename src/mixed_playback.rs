@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::sync::{Mutex, watch};
 
 use crate::api::{ApiError, PlayRequest, models::*};
-use crate::backend::{ApiRequest, ApiResponse, RemoteAction};
+use crate::backend::{ApiRequest, ApiResponse, MixedLine, RemoteAction};
 use crate::mixed_queue::{Queue as PlayQueue, Repeat};
 use crate::player::{EngineConfig, FilePlayer, LocalState, Playback};
 use crate::soloist::Client;
@@ -82,6 +82,8 @@ struct Playing {
     /// Identity of this live session, independent of newer prepared choices.
     ticket: u64,
     queue: PlayQueue<PlayableItem>,
+    /// The playlist as the queue started, which its line's indexes name.
+    songs: Arc<[PlayableItem]>,
     files: LocalDecoder,
     soloist: Client,
     context: Option<Context>,
@@ -293,6 +295,7 @@ impl Controller {
                     .and_then(|uri| items.iter().position(|item| item.uri() == uri))
             })
             .unwrap_or(0);
+        let songs: Arc<[PlayableItem]> = items.clone().into();
         let mut queue = PlayQueue::new(items, start).context("The selected song is unavailable")?;
         // Replacing a mixed queue keeps its decoder and user options. Tearing
         // it down here used to restore Soloist options, read them back, fetch
@@ -339,6 +342,7 @@ impl Controller {
         let mut playing = Playing {
             ticket,
             queue,
+            songs,
             files,
             soloist,
             context: request.context_uri.as_ref().map(|uri| Context {
@@ -437,6 +441,7 @@ impl Controller {
             ApiRequest::Remote { device_id, .. }
             | ApiRequest::QueueJump { device_id, .. }
             | ApiRequest::Reshuffle { device_id }
+            | ApiRequest::MixedOrder { device_id, .. }
             | ApiRequest::RemoveFromQueue { device_id, .. }
             | ApiRequest::MoveInQueue { device_id, .. }
             | ApiRequest::AddToQueue { device_id, .. }
@@ -465,6 +470,11 @@ impl Controller {
                         .cloned()
                         .collect(),
                 },
+                line: Some(MixedLine {
+                    ticket: session.ticket,
+                    line: session.queue.line(),
+                    songs: Arc::clone(&session.songs),
+                }),
             }),
             // The top row started by itself before the click arrived. Another
             // copy further down is not the one chosen.
@@ -529,6 +539,32 @@ impl Controller {
                 Some(ApiResponse::Remote {
                     action: *action,
                     result,
+                })
+            }
+            ApiRequest::MixedOrder {
+                ticket,
+                order,
+                shuffle,
+                ahead,
+                ..
+            } => {
+                // The order on show, unless the queue changed since the line
+                // it came from: then an order of its own, and the app reads
+                // the queue again.
+                let taken = *ticket == session.ticket && session.queue.reorder(order.clone());
+                if taken {
+                    session.shuffle = *shuffle;
+                } else if *ahead {
+                    session
+                        .queue
+                        .deal_ahead(|rows| rows.shuffle(&mut rand::rng()));
+                    session.shuffle = true;
+                } else {
+                    session.shuffle(*shuffle);
+                }
+                Some(ApiResponse::Remote {
+                    action: RemoteAction::Shuffle,
+                    result: session.sync_hold().await.map_err(failure),
                 })
             }
             ApiRequest::Reshuffle { .. } => {
@@ -1200,16 +1236,14 @@ impl Playing {
     }
 
     fn shuffle(&mut self, enabled: bool) {
-        let mut order = self.queue.context_order();
-        order.sort_unstable();
-        if enabled {
-            order.shuffle(&mut rand::rng());
-            // While a queued song plays, the anchor is the last context song
-            // heard; keeping it first leaves the rest of the playlist ahead.
-            if let Some(index) = order.iter().position(|index| *index == self.queue.anchor()) {
-                order.swap(0, index);
-            }
-        }
+        let line = self.queue.line();
+        // While a queued song plays, the anchor is the last context song
+        // heard; keeping it first leaves the rest of the playlist ahead.
+        let order = if enabled {
+            line.shuffled(|order| order.shuffle(&mut rand::rng()))
+        } else {
+            line.unshuffled()
+        };
         if self.queue.reorder(order) {
             self.shuffle = enabled;
         }

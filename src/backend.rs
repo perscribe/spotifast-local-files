@@ -186,6 +186,17 @@ pub enum RecentsFor {
     Panel,
 }
 
+/// The mixed queue's line as it stood for a queue read: which of its
+/// playlist's songs wait where. `songs` holds the playlist as the queue
+/// started, shared rather than copied on every read.
+#[derive(Clone, Debug)]
+pub struct MixedLine {
+    /// The mixed queue this line belongs to.
+    pub ticket: u64,
+    pub line: crate::mixed_queue::Line,
+    pub songs: Arc<[PlayableItem]>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ApiRequest {
     Me,
@@ -472,6 +483,18 @@ pub enum ApiRequest {
     Reshuffle {
         device_id: Option<String>,
     },
+    /// Play the mixed queue's context in exactly this order, which the app
+    /// worked out from the queue's last [`MixedLine`] and already shows.
+    /// `shuffle` is the mode it plays in; with `ahead` it was Shuffle queue.
+    /// Should the queue have changed meanwhile, it deals an order of its own
+    /// as the same command would, and the app reads it again.
+    MixedOrder {
+        ticket: u64,
+        order: Vec<usize>,
+        shuffle: bool,
+        ahead: bool,
+        device_id: Option<String>,
+    },
     AddToQueue {
         uri: String,
         /// Already loaded metadata for the local mixed queue only.
@@ -527,6 +550,8 @@ pub enum ApiResponse {
         seq: u64,
         by_hand: usize,
         queue: Queue,
+        /// Where every occurrence waits, so a Shuffle shows its order at once.
+        line: Option<MixedLine>,
     },
     RecentlyPlayed {
         who: RecentsFor,
@@ -1632,6 +1657,7 @@ impl Backend {
                 action: RemoteAction::Shuffle,
                 ..
             } | ApiRequest::Reshuffle { .. }
+                | ApiRequest::MixedOrder { .. }
         ) {
             self.remote_shuffle_requests
                 .lock()
@@ -5921,6 +5947,7 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         | ApiRequest::Transfer { .. }
         | ApiRequest::ShufflePlay { .. }
         | ApiRequest::Reshuffle { .. }
+        | ApiRequest::MixedOrder { .. }
         | ApiRequest::AddToQueue { .. }
         | ApiRequest::AddManyToQueue { .. } => Operation::Playback,
         ApiRequest::RecentlyPlayed { .. }
@@ -7057,6 +7084,12 @@ async fn handle(
             };
             ApiResponse::Remote { action, result }
         }
+        ApiRequest::MixedOrder { .. } => ApiResponse::Remote {
+            action: RemoteAction::Shuffle,
+            result: Err(ApiError::Network(
+                "The mixed queue stopped. Choose Shuffle again.".into(),
+            )),
+        },
         ApiRequest::Reshuffle { device_id } => {
             let device = device_id.as_deref();
             let result = match routed!(set_shuffle(false, device)) {
