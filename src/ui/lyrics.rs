@@ -199,7 +199,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
             });
         });
         ui.add_space(8.0);
-        contents(app, ui);
+        contents(app, ui, false);
     });
     let current_width = response.response.rect.width();
     if (app.settings.lyrics_width - current_width).abs() > 1.0
@@ -210,7 +210,15 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn contents(app: &mut App, ui: &mut egui::Ui) {
+/// The words as the panel draws them, line by line, for the Now Playing
+/// panel's preview: `ui` is as tall as the preview, which follows the song
+/// and takes no scrolling of its own. The caller shows the words only once
+/// there are some, and keeps the panel's following state apart.
+pub(super) fn preview(app: &mut App, ui: &mut egui::Ui) {
+    contents(app, ui, true);
+}
+
+fn contents(app: &mut App, ui: &mut egui::Ui, preview: bool) {
     let palette = app.palette;
     let Some(now) = app.now_playing() else {
         widgets::empty_state(
@@ -299,8 +307,18 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     let quiet = palette.text.gamma_multiply(0.45);
     let scroll = crate::autoscroll::show(
         ui,
-        "lyrics-scroll",
-        egui::ScrollArea::vertical().auto_shrink([false, false]),
+        if preview {
+            "lyrics-preview-scroll"
+        } else {
+            "lyrics-scroll"
+        },
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .scroll_source(if preview {
+                egui::scroll_area::ScrollSource::NONE
+            } else {
+                egui::scroll_area::ScrollSource::default()
+            }),
         egui::Vec2b::new(false, true),
         |ui| {
             // Before the first line there is nothing to highlight, so the

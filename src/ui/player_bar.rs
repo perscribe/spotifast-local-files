@@ -1159,6 +1159,25 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
             ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
         left - transport_right >= TRANSPORT_GAP
     };
+    // Spotify's Now Playing view, beside Lyrics. It outlasts Listening
+    // activity in a narrow window.
+    if fits(ui)
+        && theme::icon_button(
+            ui,
+            Icon::SquarePlay,
+            18.0,
+            if app.show_now_playing_panel {
+                palette.accent
+            } else {
+                palette.secondary
+            },
+            palette.text,
+            &gettext(app.locale, "Now Playing view"),
+        )
+        .clicked()
+    {
+        app.actions.push(Action::ToggleNowPlayingPanel);
+    }
     if fits(ui)
         && theme::icon_button(
             ui,

@@ -1057,6 +1057,8 @@ pub struct App {
     /// Friend activity takes the right panel's place, so at most one of the
     /// Queue, Lyrics and Friend activity is open.
     pub show_friends_panel: bool,
+    /// The playing song, large, takes the right panel's place too.
+    pub show_now_playing_panel: bool,
     /// What friends last played. A refresh keeps the last answer on screen.
     pub friends: Loadable<Vec<crate::session_reads::FriendActivity>>,
     friends_in_flight: bool,
@@ -1911,6 +1913,9 @@ impl App {
             show_queue_panel: session.queue_open.unwrap_or(false),
             show_lyrics_panel: false,
             show_friends_panel: false,
+            // Never both: an older session that saved the queue open wins.
+            show_now_playing_panel: session.now_playing_open.unwrap_or(false)
+                && !session.queue_open.unwrap_or(false),
             friends: Loadable::NotLoaded,
             friends_in_flight: false,
             friends_fetched_at: None,
@@ -4545,7 +4550,7 @@ impl App {
                         }
                         if matches!(self.lyrics, Loadable::Loaded(None) | Loadable::Failed(_)) {
                             self.lyrics = Loadable::NotLoaded;
-                            if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+                            if self.lyrics_shown() {
                                 self.request_lyrics();
                             }
                         }
@@ -5678,11 +5683,17 @@ impl App {
         if self.queue_on_show() {
             self.refresh_queue(true);
         }
-        if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+        if self.lyrics_shown() {
             // Fullscreen shows lyrics without the panel flag when the
             // queue column is open; a track change must refresh them.
             self.request_lyrics();
         }
+    }
+
+    /// Whether lyrics are on screen: their panel, full screen, or the Now
+    /// Playing panel's preview.
+    fn lyrics_shown(&self) -> bool {
+        self.show_lyrics_panel || self.lyrics_fullscreen.is_some() || self.show_now_playing_panel
     }
 
     /// Asks what friends last played, unless an answer is on the way. The
@@ -17920,6 +17931,7 @@ impl App {
                 | Action::SignOut
                 | Action::ToggleWinampWindow
                 | Action::ToggleFriendsPanel
+                | Action::ToggleNowPlayingPanel
         ) {
             // ToggleQueuePanel is deliberately absent: in lyrics fullscreen
             // it flips the queue column instead of leaving the view.
@@ -18905,6 +18917,7 @@ impl App {
                 if self.show_queue_panel {
                     self.show_lyrics_panel = false;
                     self.show_friends_panel = false;
+                    self.show_now_playing_panel = false;
                     self.refresh_queue(true);
                 }
             }
@@ -18914,6 +18927,7 @@ impl App {
                 if self.show_lyrics_panel {
                     self.show_queue_panel = false;
                     self.show_friends_panel = false;
+                    self.show_now_playing_panel = false;
                     self.lyrics_following = true;
                     self.request_lyrics();
                 }
@@ -18923,7 +18937,18 @@ impl App {
                 if self.show_friends_panel {
                     self.show_queue_panel = false;
                     self.show_lyrics_panel = false;
+                    self.show_now_playing_panel = false;
                     self.refresh_friends();
+                }
+            }
+            Action::ToggleNowPlayingPanel => {
+                self.show_now_playing_panel = !self.show_now_playing_panel;
+                if self.show_now_playing_panel {
+                    self.show_queue_panel = false;
+                    self.show_lyrics_panel = false;
+                    self.show_friends_panel = false;
+                    // The preview of the words.
+                    self.request_lyrics();
                 }
             }
             Action::SetLyricsFullscreen(fullscreen) => {
@@ -18952,6 +18977,7 @@ impl App {
                         self.show_lyrics_panel = true;
                     }
                     self.show_friends_panel = false;
+                    self.show_now_playing_panel = false;
                     self.lyrics_following = true;
                     self.lyrics_line_shown = None;
                     self.request_lyrics();
@@ -20774,6 +20800,7 @@ impl App {
                 window_pos: self.window_geometry.position,
                 window_maximized: self.window_geometry.maximized,
                 queue_open: Some(self.show_queue_panel),
+                now_playing_open: self.show_now_playing_panel.then_some(true),
                 queue_tab: Some(self.queue_tab.encode().to_string()),
                 winamp_pos: self.winamp.geometry.position,
                 milkdrop_pos: self.milkdrop_pos,
@@ -35323,6 +35350,7 @@ mod tests {
         let mut shown_at = None;
         let mut button_at = None;
         let mut sleep_at = None;
+        let mut now_playing_at = None;
         for width in (760..=1600).step_by(8) {
             let width = width as f32;
             let mut tree = None;
@@ -35360,8 +35388,26 @@ mod tests {
             } else {
                 assert!(button_at.is_none(), "it stays once shown, gone at {width}");
             }
+            // The Now Playing view sits beside Lyrics and outlasts
+            // Listening activity.
+            if let Some(view) = button("Now Playing view") {
+                now_playing_at.get_or_insert(width);
+                assert!(view.y0 > 700.0, "in the player bar at {width}");
+                assert!(view.x1 <= lyrics.x0, "before Lyrics at {width}");
+                assert!(view.x0 - repeat.x1 >= 10.0, "clear of Repeat at {width}");
+            } else {
+                assert!(
+                    now_playing_at.is_none(),
+                    "it stays once shown, gone at {width}"
+                );
+            }
             if let Some(friends) = button("Listening activity") {
                 shown_at.get_or_insert(width);
+                let view = button("Now Playing view").expect("the Now Playing view stays");
+                assert!(
+                    friends.x1 <= view.x0,
+                    "before the Now Playing view at {width}"
+                );
                 assert!(friends.y0 > 700.0, "in the player bar at {width}");
                 assert!(friends.x1 <= lyrics.x0, "before Lyrics at {width}");
                 assert!(friends.x0 - repeat.x1 >= 10.0, "clear of Repeat at {width}");
@@ -35383,8 +35429,18 @@ mod tests {
             }
         }
         assert!(button_at.is_some_and(|width| width > 760.0 && width <= 840.0));
-        assert!(shown_at.is_some_and(|width| Some(width) > button_at && width <= 920.0));
-        assert!(sleep_at.is_some_and(|width| Some(width) > shown_at && width <= 1000.0));
+        assert!(
+            now_playing_at.is_some_and(|width| Some(width) > button_at && width <= 920.0),
+            "{now_playing_at:?}"
+        );
+        assert!(
+            shown_at.is_some_and(|width| Some(width) > now_playing_at && width <= 960.0),
+            "{shown_at:?}"
+        );
+        assert!(
+            sleep_at.is_some_and(|width| Some(width) > shown_at && width <= 1040.0),
+            "{sleep_at:?}"
+        );
         app.backend.shutdown();
     }
 

@@ -2132,6 +2132,10 @@ pub struct SessionState {
     pub window_maximized: bool,
     /// Whether the queue panel was open.
     pub queue_open: Option<bool>,
+    /// Whether the Now Playing panel was open. Written only while it is,
+    /// so a session that never opened it reads as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now_playing_open: Option<bool>,
     /// Which tab the queue panel showed: `queue` or `recents`.
     pub queue_tab: Option<String>,
     /// Last outer position of the Winamp window.

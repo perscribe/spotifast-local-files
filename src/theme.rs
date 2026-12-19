@@ -549,6 +549,7 @@ fastframe_icons::icons! {
         Sparkles => "sparkles",
         Speaker => "speaker",
         Square => "square",
+        SquarePlay => "square-play",
         SquarePen => lucide "square-pen",
         Sun => lucide "sun",
         Tablet => "tablet",

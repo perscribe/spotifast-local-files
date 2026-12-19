@@ -1,0 +1,511 @@
+//! The playing song, large, in the right panel: its cover, title and
+//! artists, a preview of the words that follows the song, and who made it.
+//! Spotify's Now Playing view; it takes the Queue's place, as the Lyrics
+//! and Listening activity panels do.
+
+use egui::{Align, CornerRadius, Frame, Id, Layout, Margin, Rect, Sense, UiBuilder, vec2};
+
+use crate::api::models::ArtistRef;
+use crate::app::{App, NowPlaying};
+use crate::i18n::gettext;
+use crate::model::{Action, Loadable, Page};
+use crate::theme::{self, Icon, Palette};
+
+use super::widgets;
+
+/// The id of the panel, shown in the root `Ui`.
+const PANEL_ID: &str = "now-playing-panel";
+
+/// How tall the lyrics preview is: the line being sung, one before it and a
+/// few to come.
+pub(crate) const LYRICS_PREVIEW_HEIGHT: f32 = 184.0;
+
+/// The fade over the preview's top and bottom edges, so lines slide in and
+/// out of it rather than being cut.
+const PREVIEW_FADE: f32 = 18.0;
+
+/// Space between the panel's sections.
+const SECTION_GAP: f32 = 20.0;
+
+/// The cards' inner margin and corner radius.
+const CARD_MARGIN: i8 = 14;
+const CARD_RADIUS: u8 = 10;
+
+pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let locale = app.locale;
+    // The same width as the Queue, which it replaces, so switching between
+    // the two never moves the page.
+    let fit = super::yielding_panel(
+        ui,
+        PANEL_ID,
+        theme::SIDE_PANEL_MIN_WIDTH..=560.0,
+        app.settings.queue_width,
+        ui.available_width() - super::topbar::least_width(ui.ctx()),
+    );
+    let panel = egui::Panel::right(PANEL_ID)
+        .resizable(true)
+        .default_size(app.settings.queue_width)
+        .size_range(fit.range.clone())
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(palette.panel)
+                .inner_margin(Margin::symmetric(12, 12)),
+        );
+    let response = panel.show(ui, |ui| {
+        // The panel sits where the Queue would, under the same controls.
+        let window_controls =
+            super::window_controls_reservation(ui.ctx(), true, false, ui.available_width());
+        ui.add_space(window_controls.queue_top);
+        let from = app.playing_from().filter(|_| app.now_playing().is_some());
+        let mut close = false;
+        let mut open = None;
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.add_space(4.0);
+                // Where the song plays from heads the panel, as in Spotify.
+                match from {
+                    Some(from) => match from.page {
+                        Some(page) => {
+                            if theme::link(ui, from.name, theme::bold(16.0), palette.text).clicked()
+                            {
+                                open = Some(page);
+                            }
+                        }
+                        None => {
+                            theme::text(ui, from.name, theme::bold(16.0), palette.text);
+                        }
+                    },
+                    None => {
+                        theme::text(
+                            ui,
+                            gettext(locale, "Now playing"),
+                            theme::bold(16.0),
+                            palette.text,
+                        );
+                    }
+                }
+            },
+            |ui| {
+                close = theme::icon_button(
+                    ui,
+                    Icon::X,
+                    18.0,
+                    palette.secondary,
+                    palette.text,
+                    &gettext(locale, "Close"),
+                )
+                .clicked();
+            },
+        );
+        if let Some(page) = open {
+            app.actions.push(Action::OpenAtPlayingSong(page));
+        }
+        if close {
+            app.actions.push(Action::ToggleNowPlayingPanel);
+        }
+        ui.add_space(12.0);
+        egui::ScrollArea::vertical()
+            .id_salt("now-playing-scroll")
+            .auto_shrink([false, false])
+            // Keep the cards clear of the scroll bar.
+            .content_margin(Margin {
+                left: 0,
+                right: 8,
+                top: 0,
+                bottom: 12,
+            })
+            .show(ui, |ui| contents(app, ui));
+    });
+    let width = response.response.rect.width();
+    if (width - app.settings.queue_width).abs() > 1.0
+        && super::panel_width_chosen(ui, PANEL_ID, &fit)
+    {
+        app.settings.queue_width = width;
+        app.actions.push(Action::SettingsChanged);
+    }
+}
+
+fn contents(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let Some(now) = app.now_playing() else {
+        widgets::empty_state(
+            ui,
+            &palette,
+            Icon::Music,
+            &gettext(app.locale, "Nothing playing"),
+            &gettext(app.locale, "Pick a song, album, or playlist"),
+        );
+        return;
+    };
+    ui.set_min_width(ui.available_width());
+    cover(app, ui, &now);
+    ui.add_space(16.0);
+    heading(app, ui, &now);
+    ui.add_space(SECTION_GAP);
+    if now.is_episode {
+        about_show(app, ui, &now);
+    } else {
+        lyrics_card(app, ui, &now);
+    }
+    ui.add_space(SECTION_GAP);
+    credits(app, ui, &now);
+}
+
+/// The page the playing thing belongs to: its album, or its podcast.
+fn home_page(now: &NowPlaying) -> Option<Page> {
+    now.album_id
+        .clone()
+        .map(Page::Album)
+        .or_else(|| now.show_id.clone().map(Page::Show))
+}
+
+/// The cover, as wide as the panel. A local file's comes from its tags or
+/// its folder, as the player bar's does.
+fn cover(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
+    let palette = app.palette;
+    let side = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    ui.painter().add(
+        egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 24,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(if palette.dark { 110 } else { 36 }),
+        }
+        .as_shape(rect, CornerRadius::same(8)),
+    );
+    let url = now.art_url.as_deref().or(now.art_small.as_deref());
+    widgets::playing_cover(ui, &palette, app.backend.art(), PANEL_ID, url, rect, 8.0);
+    let page = home_page(now);
+    let response = if page.is_some() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    if response.clicked()
+        && let Some(page) = page
+    {
+        app.actions.push(Action::OpenAtPlayingSong(page));
+    }
+}
+
+/// The title, large, and each artist, which opens their page.
+fn heading(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
+    let palette = app.palette;
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let title = if home_page(now).is_some() {
+        theme::link(ui, &now.title, theme::bold(22.0), palette.text)
+    } else {
+        theme::text(ui, &now.title, theme::bold(22.0), palette.text)
+    };
+    if title.clicked()
+        && let Some(page) = home_page(now)
+    {
+        app.actions.push(Action::OpenAtPlayingSong(page));
+    }
+    ui.horizontal_wrapped(|ui| {
+        if now.artists.is_empty() {
+            // An episode: its podcast stands where the artists would.
+            let show = now.show_id.clone();
+            let response = if show.is_some() {
+                theme::link(ui, &now.subtitle, theme::regular(14.0), palette.secondary)
+            } else {
+                theme::text(ui, &now.subtitle, theme::regular(14.0), palette.secondary)
+            };
+            if response.clicked()
+                && let Some(id) = show
+            {
+                app.actions.push(Action::Open(Page::Show(id)));
+            }
+        } else {
+            widgets::artist_links(
+                ui,
+                app,
+                &now.artists,
+                theme::regular(14.0),
+                palette.secondary,
+            );
+        }
+    });
+}
+
+/// A rounded card on the panel, with a heading.
+fn card<R>(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    Frame::new()
+        .fill(palette.surface)
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::same(CARD_MARGIN))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            theme::text(ui, title, theme::bold(15.0), palette.text);
+            ui.add_space(6.0);
+            body(ui)
+        })
+}
+
+/// The words around the line being sung, drawn by the Lyrics view itself,
+/// in a card that opens the full view when clicked. Without words to
+/// follow, the card says what the Lyrics view would, in a line.
+fn lyrics_card(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let title = gettext(locale, "Lyrics");
+    let words = matches!(&app.lyrics, Loadable::Loaded(Some(lyrics)) if !lyrics.instrumental);
+    // A failed fetch offers Retry, which takes its own clicks.
+    let failed = matches!(app.lyrics, Loadable::Failed(_));
+    let card = card(ui, &palette, &title, |ui| {
+        if words {
+            lyrics_preview(app, ui, now);
+        } else {
+            lyrics_state(app, ui);
+        }
+    });
+    if failed {
+        return;
+    }
+    let open = ui
+        .interact(
+            card.response.rect,
+            Id::unique("now-playing-lyrics-card"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &*title));
+    if open.clicked() {
+        app.actions.push(Action::ToggleLyricsPanel);
+    }
+}
+
+/// Which song the preview last placed, and the line it placed: the preview
+/// follows the song on its own, apart from the Lyrics panel's following.
+#[derive(Clone, Default)]
+struct PreviewShown {
+    uri: String,
+    line: Option<Option<usize>>,
+}
+
+fn lyrics_preview(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
+    let palette = app.palette;
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), LYRICS_PREVIEW_HEIGHT),
+        Sense::hover(),
+    );
+    let mut preview = ui.new_child(
+        UiBuilder::new()
+            .id_salt("now-playing-lyrics")
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    preview.set_clip_rect(rect.intersect(ui.clip_rect()));
+    let id = Id::unique("now-playing-lyrics-shown");
+    let held = ui
+        .ctx()
+        .data(|data| data.get_temp::<PreviewShown>(id))
+        .filter(|held| held.uri == now.uri)
+        .and_then(|held| held.line);
+    // The Lyrics panel's own place in the words stays as it was: opening it
+    // from here puts it on the line being sung.
+    let panel = (app.lyrics_following, app.lyrics_line_shown);
+    app.lyrics_following = true;
+    app.lyrics_line_shown = held;
+    super::lyrics::preview(app, &mut preview);
+    let shown = PreviewShown {
+        uri: now.uri.clone(),
+        line: app.lyrics_line_shown,
+    };
+    (app.lyrics_following, app.lyrics_line_shown) = panel;
+    ui.ctx().data_mut(|data| data.insert_temp(id, shown));
+    // Lines slide in under the card's colour and out again.
+    let top = Rect::from_min_size(rect.min, vec2(rect.width(), PREVIEW_FADE));
+    let bottom = Rect::from_min_size(
+        egui::pos2(rect.left(), rect.bottom() - PREVIEW_FADE),
+        vec2(rect.width(), PREVIEW_FADE),
+    );
+    widgets::paint_vertical_gradient(
+        ui,
+        top,
+        palette.surface,
+        palette.surface.gamma_multiply(0.0),
+    );
+    widgets::paint_vertical_gradient(
+        ui,
+        bottom,
+        palette.surface.gamma_multiply(0.0),
+        palette.surface,
+    );
+}
+
+/// What the Lyrics view shows without words to follow, in one line.
+fn lyrics_state(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let offline = !app.network_reachable;
+    let (icon, message) = match &app.lyrics {
+        Loadable::NotLoaded | Loadable::Loading if !offline => {
+            widgets::loading_row(ui, &palette, locale);
+            return;
+        }
+        Loadable::Failed(error) if !offline => {
+            let message = gettext(
+                locale,
+                // Translators: Keep {error} unchanged. It is the original failure detail.
+                "Couldn't fetch the lyrics: {error}",
+            )
+            .replace("{error}", error);
+            wrapped(ui, &message, &palette);
+            ui.add_space(8.0);
+            if theme::pill_button(ui, &palette, &gettext(locale, "Retry"), false).clicked() {
+                app.request_lyrics();
+            }
+            return;
+        }
+        Loadable::NotLoaded | Loadable::Loading | Loadable::Failed(_) => {
+            (Icon::WifiOff, gettext(locale, "You're offline"))
+        }
+        Loadable::Loaded(Some(_)) => (Icon::Music, gettext(locale, "Instrumental")),
+        Loadable::Loaded(None) => (
+            Icon::Mic,
+            gettext(locale, "No lyrics found for this track."),
+        ),
+    };
+    ui.horizontal(|ui| {
+        theme::icon(ui, icon, 16.0, palette.dim);
+        theme::text(ui, message, theme::regular(13.0), palette.secondary);
+    });
+}
+
+/// Text that wraps to the card's width, in the panel's quiet style.
+fn wrapped(ui: &mut egui::Ui, text: &str, palette: &Palette) {
+    let galley = crate::bidi::layout(
+        ui.painter(),
+        text,
+        theme::regular(13.0),
+        palette.secondary,
+        ui.available_width(),
+        usize::MAX,
+        None,
+    );
+    ui.add(egui::Label::new(galley));
+}
+
+/// An episode has no words to follow; what its podcast says about itself
+/// takes their place, when the podcast is known.
+fn about_show(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
+    let palette = app.palette;
+    let Some(show) = now.show_id.as_deref().and_then(|id| app.known_show(id)) else {
+        return;
+    };
+    let name = show.name.clone();
+    let description = show.description.trim().to_string();
+    if description.is_empty() {
+        return;
+    }
+    card(ui, &palette, &name, |ui| {
+        wrapped(ui, &description, &palette)
+    });
+}
+
+/// One person credited on the playing thing, with what they did.
+struct Credit {
+    name: String,
+    page: Option<Page>,
+    role: String,
+}
+
+/// Who made the playing thing, from what the app already holds: the song's
+/// artists and its album's, from the song's details, or a local file's
+/// tags; an episode's podcast and publisher.
+fn credit_rows(app: &App, now: &NowPlaying) -> Vec<Credit> {
+    let locale = app.locale;
+    if now.is_episode {
+        let show = now.show_id.as_deref().and_then(|id| app.known_show(id));
+        let name = show
+            .map(|show| show.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| now.subtitle.clone());
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let publisher = show.map(|show| show.publisher.trim()).unwrap_or("");
+        let role = if publisher.is_empty() {
+            gettext(locale, "Podcast").into_owned()
+        } else {
+            gettext(locale, "Podcast • {publisher}").replace("{publisher}", publisher)
+        };
+        return vec![Credit {
+            name,
+            page: now.show_id.clone().map(Page::Show),
+            role,
+        }];
+    }
+    let artist = |artist: &ArtistRef, role: &str| Credit {
+        name: artist.name.clone(),
+        page: artist.id.clone().map(Page::Artist),
+        role: role.to_string(),
+    };
+    let artist_role = gettext(locale, "Artist");
+    let mut rows: Vec<Credit> = now
+        .artists
+        .iter()
+        .filter(|artist| !artist.name.is_empty())
+        .map(|found| artist(found, &artist_role))
+        .collect();
+    // The album's artists, where they are not the song's: a compilation's
+    // Various Artists, or the band behind a guest's track.
+    let album = now
+        .id
+        .as_deref()
+        .and_then(|id| app.track_cache.get(id))
+        .and_then(|track| track.album.as_ref())
+        .filter(|album| !album.artists.is_empty())
+        .or_else(|| now.album_id.as_deref().and_then(|id| app.known_album(id)));
+    if let Some(album) = album {
+        let album_role = gettext(locale, "Album artist");
+        for found in &album.artists {
+            let credited = now.artists.iter().any(|artist| {
+                (artist.id.is_some() && artist.id == found.id) || artist.name == found.name
+            });
+            if !credited && !found.name.is_empty() {
+                rows.push(artist(found, &album_role));
+            }
+        }
+    }
+    rows
+}
+
+fn credits(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
+    let palette = app.palette;
+    let rows = credit_rows(app, now);
+    if rows.is_empty() {
+        return;
+    }
+    let title = gettext(app.locale, "Credits");
+    let mut open = None;
+    card(ui, &palette, &title, |ui| {
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(8.0);
+            }
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let name = match &row.page {
+                Some(_) => theme::link(ui, &row.name, theme::semibold(14.0), palette.text),
+                None => theme::text(ui, &row.name, theme::semibold(14.0), palette.text),
+            };
+            if name.clicked() {
+                open = row.page.clone();
+            }
+            theme::text(ui, &row.role, theme::regular(12.5), palette.secondary);
+        }
+    });
+    if let Some(page) = open {
+        app.actions.push(Action::Open(page));
+    }
+}

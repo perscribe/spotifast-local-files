@@ -1389,6 +1389,11 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.library.filter = "No matching playlist".into();
             }
             "queue" => app.show_queue_panel = true,
+            "now-playing" => {
+                app.show_now_playing_panel = true;
+                app.lyrics_uri = app.now_playing().map(|now| now.uri);
+                app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+            }
             "friends" => {
                 app.show_friends_panel = true;
                 app.friends = Loadable::Loaded(demo_friends());
@@ -2122,6 +2127,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
     // exclusion: the queue wins, so staged states never show both panels.
     if app.show_queue_panel {
         app.show_lyrics_panel = false;
+        app.show_now_playing_panel = false;
     }
 }
 
@@ -2337,6 +2343,190 @@ mod tests {
             .platform_output
             .accesskit_update
             .expect("screen-reader tree")
+    }
+
+    /// Plays the demo's song here, paused at `position_ms`, so the panel's
+    /// clock stands still between frames.
+    fn paused_here_at(app: &mut App, position_ms: u32) {
+        let now = app.now_playing().expect("the demo plays a song");
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: now.uri,
+            title: now.title,
+            artists: now.artists,
+            album: now.album_name,
+            art_url: now.art_url,
+            art_small_url: now.art_small,
+            duration_ms: now.duration_ms.max(200_000),
+            is_episode: false,
+        });
+        app.local.playback = crate::player::Playback::Paused;
+        app.local.position_ms = position_ms;
+    }
+
+    /// One frame of a window tall enough for the whole Now Playing panel,
+    /// `time` seconds in, so scrolling animates as it would on screen.
+    fn tall_frame(ctx: &egui::Context, app: &mut App, time: f64) -> egui::FullOutput {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 1200.0),
+                )),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    /// The Now Playing view and the Queue share the right side: the player
+    /// bar's button opens one in the other's place, and the Queue button
+    /// brings the Queue back.
+    #[test]
+    fn now_playing_panel_takes_the_queues_place_and_gives_it_back() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+
+        let (ctx, mut app) = accessible_app("now-playing-queue");
+        app.show_queue_panel = true;
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let open = accessible_node(&tree, "Now Playing view", Role::Button);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(open, AccessibleAction::Click, None)],
+        );
+        assert!(app.show_now_playing_panel, "the button opens the panel");
+        assert!(!app.show_queue_panel, "in the Queue's place");
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let queue = accessible_node(&tree, "Queue", Role::Button);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(queue, AccessibleAction::Click, None)],
+        );
+        assert!(app.show_queue_panel, "the Queue comes back");
+        assert!(
+            !app.show_now_playing_panel,
+            "in the Now Playing view's place"
+        );
+        // Lyrics and Listening activity take the place as well.
+        app.apply(Action::ToggleNowPlayingPanel, &ctx);
+        app.apply(Action::ToggleLyricsPanel, &ctx);
+        assert!(app.show_lyrics_panel && !app.show_now_playing_panel);
+        app.apply(Action::ToggleNowPlayingPanel, &ctx);
+        assert!(app.show_now_playing_panel && !app.show_lyrics_panel);
+        app.apply(Action::ToggleFriendsPanel, &ctx);
+        assert!(app.show_friends_panel && !app.show_now_playing_panel);
+        app.backend.shutdown();
+    }
+
+    /// The panel names the playing song and each of its artists, and an
+    /// artist's name opens their page.
+    #[test]
+    fn now_playing_panel_shows_the_playing_song_and_its_artists() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+
+        let (ctx, mut app) = accessible_app("now-playing-song");
+        app.show_queue_panel = false;
+        app.show_now_playing_panel = true;
+        let now = app.now_playing().expect("the demo plays a song");
+        let artist = now.artists[0].clone();
+        accessible_frame(&ctx, &mut app, vec![]);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        // The player bar names them too; the panel's are on the right,
+        // above the player bar.
+        let in_panel = |label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(label)
+                        && node.role() == Role::Link
+                        && node
+                            .bounds()
+                            .is_some_and(|bounds| bounds.x0 > 800.0 && bounds.y1 < 650.0)
+                })
+                .map(|(id, _)| *id)
+        };
+        assert!(in_panel(&now.title).is_some(), "the song's title");
+        let link = in_panel(&artist.name).expect("the artist's name");
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(link, AccessibleAction::Click, None)],
+        );
+        if let Some(id) = &artist.id {
+            assert_eq!(app.page(), &Page::Artist(id.clone()));
+        }
+        app.backend.shutdown();
+    }
+
+    /// The preview follows the song: the line being sung shows in it, and a
+    /// later line takes its place as the song moves on.
+    #[test]
+    fn now_playing_lyrics_preview_follows_the_line_being_sung() {
+        let (ctx, mut app) = accessible_app("now-playing-lyrics");
+        app.show_queue_panel = false;
+        app.show_now_playing_panel = true;
+        let lyrics = sample_lyrics();
+        // Where each line is drawn, and whether its middle shows in the
+        // preview. A line is found by its first word, unique in the song,
+        // so words drawn one by one still count.
+        let shown = |output: &egui::FullOutput, line: usize| {
+            let first = lyrics.lines[line].text.split(' ').next().unwrap();
+            fn texts(
+                shape: &egui::epaint::Shape,
+                clip: egui::Rect,
+                out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => out.push((
+                        text.galley.job.text.clone(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                        clip,
+                    )),
+                    egui::epaint::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| texts(shape, clip, out));
+                    }
+                    _ => {}
+                }
+            }
+            let mut drawn = Vec::new();
+            for shape in &output.shapes {
+                texts(&shape.shape, shape.clip_rect, &mut drawn);
+            }
+            drawn.iter().any(|(text, rect, clip)| {
+                text.trim_start().starts_with(first)
+                    && rect.left() > 800.0
+                    && clip.contains(rect.center())
+            })
+        };
+        let mut time = 0.0;
+        let mut settle = |app: &mut App| {
+            let mut last = None;
+            for _ in 0..90 {
+                time += 1.0 / 60.0;
+                last = Some(tall_frame(&ctx, app, time));
+            }
+            last.unwrap()
+        };
+        // Line 3 starts at 59.5 s and line 8 at 92 s.
+        paused_here_at(&mut app, 60_000);
+        app.lyrics_uri = app.now_playing().map(|now| now.uri);
+        app.lyrics = Loadable::Loaded(Some(lyrics.clone()));
+        let output = settle(&mut app);
+        assert!(shown(&output, 3), "the line being sung shows");
+        assert!(!shown(&output, 8), "a line well ahead does not, yet");
+        app.local.position_ms = 93_000;
+        let output = settle(&mut app);
+        assert!(shown(&output, 8), "the preview moved on to the new line");
+        assert!(!shown(&output, 3), "and left the old one behind");
+        // The Lyrics panel's own following is left as it was.
+        assert_eq!(app.lyrics_line_shown, None);
+        app.backend.shutdown();
     }
 
     #[test]
