@@ -1960,7 +1960,8 @@ impl App {
             show_lyrics_panel: false,
             show_friends_panel: false,
             // Never both: an older session that saved the queue open wins.
-            show_now_playing_panel: session.now_playing_open.unwrap_or(false)
+            show_now_playing_panel: crate::ui::now_playing::OFFERED
+                && session.now_playing_open.unwrap_or(false)
                 && !session.queue_open.unwrap_or(false),
             friends: Loadable::NotLoaded,
             friends_in_flight: false,

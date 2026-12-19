@@ -1161,7 +1161,8 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     };
     // Spotify's Now Playing view, beside Lyrics. It outlasts Listening
     // activity in a narrow window.
-    if fits(ui)
+    if super::now_playing::OFFERED
+        && fits(ui)
         && theme::icon_button(
             ui,
             Icon::SquarePlay,

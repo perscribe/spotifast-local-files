@@ -14,7 +14,7 @@ mod line;
 pub mod login;
 mod lyrics;
 pub mod new_releases;
-mod now_playing;
+pub(crate) mod now_playing;
 pub mod player_bar;
 mod prerelease;
 pub mod queue;

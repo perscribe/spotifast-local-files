@@ -13,6 +13,10 @@ use crate::theme::{self, Icon, Palette};
 
 use super::widgets;
 
+/// Whether the player bar offers the view. It waits for the owner's
+/// approval of its look; the tests and the demo exercise it meanwhile.
+pub(crate) const OFFERED: bool = cfg!(any(test, feature = "demo"));
+
 /// The id of the panel, shown in the root `Ui`.
 const PANEL_ID: &str = "now-playing-panel";
 
