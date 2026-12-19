@@ -1046,6 +1046,9 @@ struct Session<'a> {
     /// song that ended, Previous, a start. What Next takes meanwhile is a
     /// guess.
     unsure: bool,
+    /// Whether the last Shuffle queue reached the app: with nothing to
+    /// shuffle it does nothing, and changes no mode.
+    queue_shuffled: bool,
     /// Something was started since the app opened, or opened with it.
     started: bool,
     /// Another song was started over the saved one: the saved songs go when
@@ -1160,6 +1163,7 @@ impl<'a> Session<'a> {
             raced: false,
             gone: Vec::new(),
             unsure: false,
+            queue_shuffled: false,
             started: false,
             saved_may_go: false,
             saved: 0,
@@ -1392,12 +1396,8 @@ impl<'a> Session<'a> {
         // Spotify takes Repeat a song off on a skip by itself.
         let shuffles = matches!(
             act,
-            Act::ToggleShuffle
-                | Act::ShufflePlay(_)
-                | Act::ShuffleQueue
-                | Act::Reopen
-                | Act::ReopenByPhone
-        );
+            Act::ToggleShuffle | Act::ShufflePlay(_) | Act::Reopen | Act::ReopenByPhone
+        ) || (act == Act::ShuffleQueue && self.queue_shuffled);
         let repeats = matches!(
             act,
             Act::Repeat(_)
@@ -1850,7 +1850,12 @@ impl<'a> Session<'a> {
                 }
             }
             Due::Run(command) => {
+                let repeat_one = self.player.spotify.repeat_track;
+                let chosen = matches!(command, PlayerCommand::Repeat(_));
                 self.engine(command);
+                if repeat_one && !chosen {
+                    self.repeat_one_ended();
+                }
                 self.remember();
             }
             Due::Heard(load) if load == self.load => {
@@ -2600,6 +2605,7 @@ impl<'a> Session<'a> {
     fn remote(&mut self, action: RemoteAction, flag: bool, repeat: &str, position: u32) {
         let now = self.now;
         let place = self.player.position(now);
+        let repeat_one = self.player.spotify.repeat_track;
         let dice = &mut self.dice;
         let mut restart = None;
         match (action, &mut self.player.mixed) {
@@ -2657,6 +2663,22 @@ impl<'a> Session<'a> {
         }
         if let Some(position) = restart {
             self.player.at(position, now);
+        }
+        if repeat_one && action != RemoteAction::Repeat {
+            self.repeat_one_ended();
+        }
+    }
+
+    /// A skip that reached the player after Repeat a song was chosen, on a
+    /// phone or here, ends it there: the app is right to show that.
+    fn repeat_one_ended(&mut self) {
+        if self.player.spotify.repeat_track {
+            return;
+        }
+        for repeat in [&mut self.tapped.1, &mut self.pinned.1] {
+            if *repeat == Some(RepeatMode::Track) {
+                *repeat = None;
+            }
         }
     }
 
@@ -2807,7 +2829,8 @@ impl<'a> Session<'a> {
                 }
             }
             Act::ShuffleQueue => {
-                if self.app.can_shuffle_queue() {
+                self.queue_shuffled = self.app.can_shuffle_queue();
+                if self.queue_shuffled {
                     self.unsure = true;
                     if !self.app.mixed_playback {
                         // Spotify deals the whole playlist again.
