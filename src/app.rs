@@ -15753,7 +15753,7 @@ impl App {
                 if let Some(remote) = self.remote.as_mut() {
                     remote.state.repeat_state = mode.api_name().to_string();
                 }
-                self.backend.api(ApiRequest::Remote {
+                let request = ApiRequest::Remote {
                     action: RemoteAction::Repeat,
                     device_id,
                     play: None,
@@ -15761,7 +15761,25 @@ impl App {
                     percent: 0,
                     flag: false,
                     repeat: mode.api_name().to_string(),
+                };
+                // A newer choice replaces one told again behind a skip.
+                self.skips_after_adds.retain(|held| {
+                    !matches!(
+                        held.request,
+                        ApiRequest::Remote {
+                            action: RemoteAction::Repeat,
+                            ..
+                        }
+                    )
                 });
+                if mode == RepeatMode::Track && self.skips_after_adds.iter().any(HeldCommand::skips)
+                {
+                    // A skip pressed before still waits, and Spotify ends
+                    // Repeat a song on a skip: chosen after it, it is told
+                    // again behind it.
+                    self.hold_command(request.clone(), None, false);
+                }
+                self.backend.api(request);
             }
         }
     }
@@ -29679,6 +29697,66 @@ mod tests {
             }
         }
         assert_eq!(sent, [x, "Next", y, "Next"]);
+        app.backend.shutdown();
+    }
+
+    /// Repeat a song chosen while a skip pressed before it still waits is
+    /// told again behind the skip, which on Spotify ends Repeat a song.
+    #[test]
+    fn repeat_one_chosen_after_a_waiting_skip_outlasts_it() {
+        let (ctx, mut app) = listening_on_soloist("repeat-after-skip");
+        let (a, x) = ("spotify:track:a", "spotify:track:x");
+        app.selected_device = Some("own".into());
+        let mut remote = soloist_snapshot(Some(a), false);
+        remote.state.is_playing = true;
+        app.remote = Some(remote);
+        app.queue = loaded_queue(a, &[]);
+        app.backend.take_sent_requests();
+        app.queue_one(x.into(), "x".into(), false);
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::SetRepeat(RepeatMode::Track), &ctx);
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            sent.extend(
+                app.backend
+                    .take_sent_requests()
+                    .into_iter()
+                    .filter_map(|request| match request {
+                        ApiRequest::AddManyToQueue { uris, .. } => Some(uris[0].clone()),
+                        ApiRequest::Remote { action, .. } => Some(format!("{action:?}")),
+                        _ => None,
+                    }),
+            );
+            if let Some(request) = app.pending_queue_batches.keys().next().copied() {
+                app.handle_api(ApiResponse::QueueBatchAdded {
+                    request,
+                    added: 1,
+                    result: Ok(()),
+                });
+            }
+        }
+        assert_eq!(sent.last().map(String::as_str), Some("Repeat"), "{sent:?}");
+        assert!(sent.contains(&"Next".to_string()), "{sent:?}");
+        let held_repeat = |app: &App| {
+            app.skips_after_adds.iter().any(|held| {
+                matches!(
+                    held.request,
+                    ApiRequest::Remote {
+                        action: RemoteAction::Repeat,
+                        ..
+                    }
+                )
+            })
+        };
+        assert!(!held_repeat(&app), "told once behind the skip");
+
+        // A choice made after replaces it.
+        app.queue_one("spotify:track:y".into(), "y".into(), false);
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::SetRepeat(RepeatMode::Track), &ctx);
+        assert!(held_repeat(&app));
+        app.apply(Action::SetRepeat(RepeatMode::Context), &ctx);
+        assert!(!held_repeat(&app), "the newer choice replaces it");
         app.backend.shutdown();
     }
 
