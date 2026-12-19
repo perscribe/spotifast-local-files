@@ -15913,7 +15913,32 @@ impl App {
     fn transfer_remote(&mut self, device_id: String, play: bool) {
         self.selected_device = Some(device_id.clone());
         self.transfer_shown = Some((device_id.clone(), Instant::now()));
-        self.backend.api(ApiRequest::Transfer { device_id, play });
+        // Playback moves with the modes of the device it leaves. With none
+        // heard from since the app opened, as from a Soloist that has just
+        // restarted, those are not the listener's: tell the new one theirs.
+        let modes_unknown = self.remote.is_none() && !self.mixed_playback;
+        self.backend.api(ApiRequest::Transfer {
+            device_id: device_id.clone(),
+            play,
+        });
+        if modes_unknown {
+            let mode = |action, flag, repeat: RepeatMode| ApiRequest::Remote {
+                action,
+                device_id: Some(device_id.clone()),
+                play: None,
+                position_ms: 0,
+                percent: 0,
+                flag,
+                repeat: repeat.api_name().to_string(),
+            };
+            self.backend.api(mode(
+                RemoteAction::Shuffle,
+                self.shuffle_wanted,
+                RepeatMode::Off,
+            ));
+            self.backend
+                .api(mode(RemoteAction::Repeat, false, self.repeat_wanted));
+        }
     }
 
     /// Adds a row to Next up immediately, before the context's upcoming rows.
@@ -29229,6 +29254,31 @@ mod tests {
             result: Ok(()),
         });
         assert!(!app.start_unanswered());
+        app.backend.shutdown();
+    }
+
+    /// Opened again with Repeat chosen before, and playback moved to a phone
+    /// before any device was heard from: the restarted Soloist handed the
+    /// phone modes of its own, so the move tells it the listener's.
+    #[test]
+    fn a_move_before_any_device_is_heard_tells_it_the_modes() {
+        let (_ctx, mut app) = listening_on_soloist("modes-on-first-move");
+        app.remote = None;
+        app.repeat_wanted = RepeatMode::Context;
+        app.backend.take_sent_requests();
+        app.transfer("phone".into());
+        let sent = app.backend.take_sent_requests();
+        assert!(
+            matches!(
+                &sent[..],
+                [
+                    ApiRequest::Transfer { .. },
+                    ApiRequest::Remote { action: RemoteAction::Shuffle, flag: false, .. },
+                    ApiRequest::Remote { action: RemoteAction::Repeat, repeat, device_id, .. },
+                ] if repeat == "context" && device_id.as_deref() == Some("phone")
+            ),
+            "{sent:?}"
+        );
         app.backend.shutdown();
     }
 
