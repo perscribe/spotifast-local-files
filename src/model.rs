@@ -1,8 +1,8 @@
 //! UI state, loaded data, and pending actions.
 
+use crate::clock::Instant;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::api::models::*;
 

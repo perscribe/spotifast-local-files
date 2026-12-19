@@ -1214,7 +1214,7 @@ fn sleep_timer(app: &mut App, ui: &mut egui::Ui) {
     let tooltip = match &app.sleep_timer {
         None => gettext(locale, "Sleep timer").into_owned(),
         Some(SleepTimer::At(deadline)) => {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = deadline.saturating_duration_since(crate::clock::Instant::now());
             // Translators: {time} is how long until the music pauses, as 12:34.
             gettext(locale, "Sleep timer: {time} left").replace(
                 "{time}",

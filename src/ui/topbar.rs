@@ -446,7 +446,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if selected || app.search.query.is_empty() {
                     app.actions.push(Action::EndSearchRun);
                 }
-                app.search.typed_at = Some(std::time::Instant::now());
+                app.search.typed_at = Some(crate::clock::Instant::now());
                 if !cleared && !matches!(app.page(), Page::Search) {
                     app.actions.push(Action::Open(Page::Search));
                 }

@@ -6,9 +6,10 @@
 //! the interface with `request_repaint`, so the app stays event-driven and
 //! idle when nothing is happening.
 
+use crate::clock::Instant;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use librespot_core::authentication::Credentials;
 use tokio::sync::{mpsc, watch};

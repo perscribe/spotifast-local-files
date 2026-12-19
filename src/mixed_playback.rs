@@ -1,9 +1,10 @@
 //! A local queue for collections containing files. Catalogue audio stays on
 //! Soloist; the file decoder never joins Spotify Connect or streams a song.
 
+use crate::clock::Instant;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use rand::seq::SliceRandom;

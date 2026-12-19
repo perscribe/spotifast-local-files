@@ -4,8 +4,9 @@
 //! The app runs without a window or a network. A model player stands behind
 //! it and owns the truth; what the app sends changes the model after a delay,
 //! and what the model says comes back late, out of order, or not at all.
-//! Time is simulated: [`App::age`] moves every moment the app remembers into
-//! the past.
+//! Time is simulated: the session stops its thread's clock
+//! ([`crate::clock`]) and moves it on by hand, so no moment depends on how
+//! long the computer takes to run it.
 //!
 //! Three players are modelled:
 //!
@@ -734,61 +735,6 @@ impl Player {
 }
 
 // The app's side
-
-impl App {
-    /// Moves every moment the queue and the player bar remember `by` further
-    /// into the past, as if that much time had gone by.
-    fn age(&mut self, by: Duration) {
-        let mut all: Vec<&mut Instant> = vec![
-            &mut self.remote_polled_at,
-            &mut self.last_session_save,
-            &mut self.soloist_status_at,
-        ];
-        for at in [
-            &mut self.queue_reorder_pending,
-            &mut self.queue_recheck_at,
-            &mut self.queue_fetched_at,
-            &mut self.remote_recheck_at,
-            &mut self.remote_command_at,
-            &mut self.remote_end_polled_at,
-            &mut self.remote_pushed_at,
-            &mut self.shuffle_set_at,
-            &mut self.repeat_set_at,
-            &mut self.pending_play_at,
-            &mut self.local.position_at,
-            &mut self.soloist_bound_at,
-        ] {
-            all.extend(at.as_mut());
-        }
-        all.extend(self.intent_track.as_mut().map(|intent| &mut intent.at));
-        all.extend(self.queue_start_pending.as_mut().map(|start| &mut start.at));
-        all.extend(self.optimistic_playing.as_mut().map(|(_, at)| at));
-        all.extend(self.queue_shuffle_pending.as_mut().map(|held| &mut held.at));
-        all.extend(self.queue_started.as_mut().map(|(_, at)| at));
-        all.extend(self.queue_removed.as_mut().map(|(_, at)| at));
-        all.extend(self.queue_cleared.as_mut().map(|(_, at)| at));
-        all.extend(self.assumed_context.as_mut().map(|held| &mut held.at));
-        all.extend(self.pending_remote_position.as_mut().map(|(_, at)| at));
-        all.extend(self.pending_local_position.as_mut().map(|(_, at)| at));
-        all.extend(self.last_album_queue.as_mut().map(|(_, at)| at));
-        all.extend(self.remote.as_mut().map(|remote| &mut remote.received_at));
-        all.extend(self.pending_queue_adds.iter_mut().map(|add| &mut add.at));
-        all.extend(&mut self.starts_unanswered);
-        all.extend(self.left_queued_song.as_mut());
-        for (song, answered) in &mut self.jumped_past {
-            all.push(&mut song.at);
-            all.extend(answered.as_mut());
-        }
-        for held in &mut self.skips_after_adds {
-            all.push(&mut held.at);
-            all.extend(held.taken.as_mut().map(|taken| &mut taken.at));
-        }
-        all.extend(self.toasts.iter_mut().map(|toast| &mut toast.created));
-        for at in all {
-            *at = at.checked_sub(by).unwrap_or(*at);
-        }
-    }
-}
 
 /// The app as it opens on what `root` holds, signed in, with the queue panel
 /// on show and its player there.
@@ -1586,7 +1532,7 @@ impl<'a> Session<'a> {
                 .min(self.now + frame)
                 .max(self.now);
             if to > self.now {
-                self.app.age(Duration::from_millis(to - self.now));
+                crate::clock::advance(Duration::from_millis(to - self.now));
                 self.now = to;
             }
             if let Some((index, at)) = next
@@ -3462,6 +3408,8 @@ fn play(
     static FOLDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let folder = FOLDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = &root.join(folder.to_string());
+    // Simulated time alone passes, however long the computer takes.
+    crate::clock::stop();
     let mut session = Session::new(mode, root, ctx);
     session.log = log.then(Vec::new);
     session.always_stale = always_stale;

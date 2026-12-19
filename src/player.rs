@@ -7,9 +7,10 @@
 //! cluster state in sync so phones and other clients see what this device
 //! is doing.
 
+use crate::clock::Instant;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use librespot_connect::{
@@ -1164,7 +1165,7 @@ impl Engine {
         // already has it, so the restore only lines its decoder up.
         let now = self.carrying().then(|| self.keep_player().now()).flatten();
         self.stop_carrying();
-        if lock(&self.watch).begin_reload(std::time::Instant::now()) {
+        if lock(&self.watch).begin_reload(Instant::now()) {
             // The song stopped arriving through the old session's
             // connection, and what it fetched stays tied to it: stopped,
             // the pickup loads it again through this session, from where it
@@ -1661,7 +1662,7 @@ async fn run_events(
                 let stalled = {
                     let mut current = lock(&state);
                     lock(&watch)
-                        .check(&mut current, tokio::time::Instant::now().into_std(), excused)
+                        .check(&mut current, crate::clock::from_std(tokio::time::Instant::now().into_std()), excused)
                         .then(|| current.clone())
                 };
                 if let Some(snapshot) = stalled {
@@ -1691,8 +1692,11 @@ async fn run_events(
         audio.handle_player_event(&event);
         let (snapshot, stalled) = {
             let mut current = lock(&state);
-            let seen =
-                lock(&watch).observe(&event, &mut current, tokio::time::Instant::now().into_std());
+            let seen = lock(&watch).observe(
+                &event,
+                &mut current,
+                crate::clock::from_std(tokio::time::Instant::now().into_std()),
+            );
             match seen {
                 Seen::Apply => {
                     let started = match &event {

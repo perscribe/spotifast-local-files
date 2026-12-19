@@ -5,7 +5,7 @@
 //! content. Cover art comes from a public placeholder service so the artwork
 //! pipeline (download, disk cache, accent colour) is exercised too.
 
-use std::time::Instant;
+use crate::clock::Instant;
 
 use jiff::{SignedDuration, Timestamp};
 
@@ -1276,7 +1276,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             // Past the waits that change what a step says.
             "soloist-slow" => {
                 let long_ago = std::time::Duration::from_secs(120);
-                if let Some(past) = std::time::Instant::now().checked_sub(long_ago) {
+                if let Some(past) = Instant::now().checked_sub(long_ago) {
                     app.soloist_status_at = past;
                 }
             }
@@ -1307,7 +1307,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                     },
                     "soloist-reconnecting" => {
                         app.soloist_retry_at =
-                            Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+                            Some(Instant::now() + std::time::Duration::from_secs(3600));
                         Status::Failed(Failure::Stopped)
                     }
                     "soloist-downloading" => Status::Downloading {

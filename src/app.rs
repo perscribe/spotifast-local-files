@@ -1,10 +1,11 @@
 //! The application: state, event handling, and the actions views ask for.
 
+use crate::clock::Instant;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use egui::Color32;
 use rand::Rng as _;
@@ -20305,7 +20306,7 @@ impl App {
             .and_then(crate::appearance::SystemAppearance::animations);
         #[cfg(not(target_os = "linux"))]
         let desktop = None;
-        if self.motion.refresh(Instant::now(), desktop) {
+        if self.motion.refresh(std::time::Instant::now(), desktop) {
             log::debug!("reduce motion: {}", self.motion.reduced());
             crate::motion::apply(ctx, self.motion.reduced());
         }

@@ -971,7 +971,7 @@ pub(super) fn settings(
         if super::widgets::switch(ui, &palette, &name, &mut app.settings.soloist_normalize)
             .changed()
         {
-            app.soloist_prefs_changed = Some(std::time::Instant::now());
+            app.soloist_prefs_changed = Some(crate::clock::Instant::now());
             app.actions.push(Action::SettingsChanged);
         }
     });
@@ -1024,7 +1024,7 @@ fn quality_picker(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.settings.soloist_quality =
                         Some(level.unwrap_or(crate::soloist::quality::SPOTIFY_DEFAULT));
-                    app.soloist_prefs_changed = Some(std::time::Instant::now());
+                    app.soloist_prefs_changed = Some(crate::clock::Instant::now());
                     app.actions.push(Action::SettingsChanged);
                 }
             }
