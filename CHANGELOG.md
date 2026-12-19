@@ -3,6 +3,10 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## Unreleased
+
+- **Queued songs stay in line in more cases.** A song you skipped to is no longer mistaken later for its queued copy starting, clicking one of two queued copies of a song no longer leaves the rest of the queue behind, and **Play next** or a drag while your saved queue from last time waits now keeps the saved songs, in their new order, instead of dropping them.
+
 ## 1.1.1
 
 - **Shuffle shows at once.** The Shuffle button changes on the click. In a mixed playlist on Soloist, **Next up** shows the new order in the same moment; on other players it fades with a spinner until the player says its new order, instead of showing an order that then jumps.
