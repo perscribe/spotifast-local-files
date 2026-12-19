@@ -3730,6 +3730,8 @@ fn replay_undone(mode: Mode, seed: u64, steps: usize) {
         std::process::id()
     ));
     let ctx = egui::Context::default();
+    // Simulated time only, as every session runs.
+    crate::clock::stop();
     let mut session = Session::new(mode, &root, &ctx);
     session.log = Some(Vec::new());
     session.undone = true;
@@ -3818,6 +3820,7 @@ fn a_mixed_playlist_started_from_its_header_shows_its_local_file_at_once() {
     let root =
         std::env::temp_dir().join(format!("spotifast-queue-sim-header-{}", std::process::id()));
     let ctx = egui::Context::default();
+    crate::clock::stop();
     let mut session = Session::new(Mode::Mixed, &root, &ctx);
     session.act(Act::StartHeader(0)).expect("the start");
     let shown = session.app.current_track_uri();
