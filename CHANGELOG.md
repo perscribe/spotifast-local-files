@@ -3,8 +3,17 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
-## Unreleased
+## 1.1.1
 
+- **Shuffle shows at once.** The Shuffle button changes on the click. In a mixed playlist on Soloist, **Next up** shows the new order in the same moment; on other players it fades with a spinner until the player says its new order, instead of showing an order that then jumps.
+- **A double-clicked song plays at once.** It shows as playing from the second click instead of about 0.3 seconds later. A third click still queues it.
+- **Albums and mixed playlists started from their Play button** show their first song at once.
+- A song started on another device, or on Soloist, no longer flicks back to the song before when Spotify answers late, and its playlist no longer disappears from **Playing from**.
+- On opening, the app shows the Shuffle and Repeat your phone plays with, and a Repeat changed on your phone while a song loads here stays.
+- Next leaves repeat-one even before Soloist reports it.
+- Queued songs are kept in more cases: a song queued that the playlist plays next on the built-in player, a song queued behind itself, a queue row jumped to and then skipped, a shuffle Spotify confirms late, and a song that ends while you move or remove one on the built-in player, which could leave a hidden copy that played instead of the next song shown.
+- The search field and sort menu move to their own row in a narrow window instead of covering the Play button.
+- Translated names are asked for on album, audiobook and prerelease pages too.
 - **Soloist's quality badge explains a lower quality.** Spotify can set Soloist's audio quality on its servers, which overrides the **Audio quality** setting, so a song could show `Vorbis 160` under Very high with no reason given. Hovering the badge now says why.
 - **Lyrics light up word by word** when they time each word: Spotify's syllable-synced lyrics, and enhanced LRC from a `.lrc` file, a file's tags or LRCLIB. Lyrics timed by the line still light up a line at a time.
 
