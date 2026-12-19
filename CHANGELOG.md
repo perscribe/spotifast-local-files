@@ -3,6 +3,10 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## Unreleased
+
+- **Now Playing view**: the button beside Lyrics in the player bar opens the playing song on the right, as in Spotify, with a large cover, clickable artists, lyrics that follow the song and credits. It takes the Queue's place, and the Queue takes it back.
+
 ## 1.1.0
 
 - **Local Files** is spelled like Spotify's, with its own green folder tile instead of a computer icon.

@@ -65,7 +65,7 @@ The check beside a song lists Liked Songs and your playlists. Tick where it belo
   <img src=".github/assets/save-in-light.webp" alt="The Save in checklist open beside a song" width="100%">
 </picture></p>
 
-There is also a sleep timer, undo for songs you remove from a playlist, and search that finds *Beyoncé* when you type `beyonce`. The rest is Spotifast: lyrics, Spotify Connect, light and dark themes, a Winamp-style mini player and MilkDrop visuals.
+There is also a sleep timer, undo for songs you remove from a playlist, and search that finds *Beyoncé* when you type `beyonce`. A Now Playing view beside the page shows the playing song's cover, artists, lyrics and credits, as in Spotify. The rest is Spotifast: lyrics, Spotify Connect, light and dark themes, a Winamp-style mini player and MilkDrop visuals.
 
 ## First start
 

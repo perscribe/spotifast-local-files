@@ -672,11 +672,11 @@ Spotifast on Windows, macOS, or X11 again.
 
 Since 0.8.0, the top bar reserves room for the device and update
 badges beside Search. In narrow windows those badges show only their icons.
-The bar stays above the page. Library, Queue and Lyrics keep their full height.
-When the window narrows, Library, Queue and Lyrics give up width before the
-top bar runs out of room, and return to the widths you chose once it widens.
-With Queue or Lyrics open, the window cannot be made narrower than the room
-they need beside the page.
+The bar stays above the page. Library, Queue, Now Playing and Lyrics keep their
+full height. When the window narrows, Library and the panel on the right give up
+width before the top bar runs out of room, and return to the widths you chose
+once it widens. With Queue, Now Playing or Lyrics open, the window cannot be made
+narrower than the room they need beside the page.
 Hover to read the device name or available version; click to open the device
 picker or update window.
 
@@ -757,12 +757,32 @@ Volume mixers show the stream as **Spotifast**, with its icon, playing
 **Spotify playback**, on PipeWire and PulseAudio. The mixer remembers its
 volume for Spotifast alone.
 
+## Now Playing view
+
+The square play button in the player bar, beside Lyrics, opens the playing
+song large on the right, as Spotify's Now Playing view does. It takes the place
+of the Queue, Lyrics or Listening activity panel, and they take its place in
+turn, at the Queue's width. Spotifast remembers whether it was open.
+
+The panel shows the cover, the title and each artist; the cover and title open
+the album at the song, and an artist's name opens their page. Its heading names
+what the music plays from. Below, a few lines of the lyrics follow the song as
+the Lyrics panel does, the line being sung lit; click them to open the Lyrics
+panel. A song without words says so in a line. **Credits** lists the song's
+artists and, where they differ, its album's, from the details Spotifast already
+has. A local file shows the cover and words from its tags or folder, as the
+player bar and Lyrics panel do. An episode shows its podcast and what the
+podcast says about itself instead of lyrics.
+
+In a narrow window the button gives way after the people button, so the
+playback controls keep their room.
+
 ## Listening activity
 
 The people button in the player bar, beside Queue and Lyrics, opens what the
 people you follow on Spotify are listening to. It takes the place of the
-Queue or Lyrics panel on the right, and they take its place in turn. While
-it is open it refreshes every 15 seconds.
+Queue, Now Playing or Lyrics panel on the right, and they take its place in
+turn. While it is open it refreshes every 15 seconds.
 
 A blue dot on the avatar and bars in place of the time mean the person is
 listening right now. Pointing at an avatar shows a play button: click it to
@@ -872,6 +892,7 @@ use your own Client ID, authorize it again in Settings as well.
 ## Lyrics
 
 Choose the microphone button in the player bar, or press **L**, to open lyrics.
+The [Now Playing view](#now-playing-view) shows a few lines of them too.
 A local file from a playlist shows the words in a `.lrc` file of the same name
 beside it, or in its own tags, and the cover in its tags; otherwise lyrics come
 from LRCLIB by its artist, title, album and length.
