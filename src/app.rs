@@ -5512,7 +5512,13 @@ impl App {
                 !taken.replaced && taken.chosen == now.uri && !(taken.jump && unanswered)
             };
             if let Some(started) = self.rows_taken.iter().position(started) {
-                self.rows_taken.drain(..=started);
+                // A jump still unanswered ahead of it may yet be refused,
+                // and then gives back the rows of the skips after it too.
+                let mut made = self.rows_taken[..started].iter();
+                let made = made
+                    .position(|taken| taken.jump && unanswered)
+                    .unwrap_or(started + 1);
+                self.rows_taken.drain(..made);
             }
         }
         let new_occurrence =

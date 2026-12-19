@@ -3640,6 +3640,14 @@ fn a_song_queued_behind_itself_waits_for_its_turn_on_soloist() {
     replay(Mode::Soloist, 60015, 4);
 }
 
+/// A queue row is clicked and Next pressed before the jump is answered.
+/// Next starts its song first, then the player refuses the jump: the rows
+/// the jump took come back, less the one Next played.
+#[test]
+fn a_refused_jump_gives_its_rows_back_after_a_next_started_its_song() {
+    replay(Mode::Soloist, 47829, 6);
+}
+
 /// Shuffle is on when a song of another playlist starts. Spotify answers
 /// late, with the moment before the play and with the Shuffle it remembers
 /// for the account, which is off. Seen once as Shuffle going off by itself
