@@ -5546,6 +5546,10 @@ impl App {
                 .pending_queue_adds
                 .iter()
                 .any(|addition| addition.manual_index == 0 && addition.write.is_some());
+        // This computer's player says which copy started. A copy queued just
+        // as the playlist's own came up, before the player took it, still
+        // waits.
+        let on_its_way = on_its_way || (now.local && self.local.from_queue == Some(false));
         let queue_already_updated = late
             || start.is_some_and(|start| {
                 // A start that changed no song, such as the same one again,
@@ -29470,6 +29474,33 @@ mod tests {
         let (current, next) = queue_uris(&app);
         assert_eq!(current.as_deref(), Some("spotify:track:b"));
         assert_eq!(next, vec!["spotify:track:c"]);
+    }
+
+    /// This computer's player says whether the song that started came from
+    /// the queue. A copy queued as the playlist's own came up, before the
+    /// player had it, still waits, and the playlist's row leaves instead.
+    #[test]
+    fn the_playlists_copy_starting_leaves_the_queued_one_waiting() {
+        let (a, b, c) = ("spotify:track:a", "spotify:track:b", "spotify:track:c");
+        for from_queue in [false, true] {
+            let mut app = headless_app();
+            app.manual_queue = vec![b.into()];
+            app.queue = loaded_queue(a, &[b, b, c]);
+            app.local.track = Some(crate::player::LocalTrack {
+                uri: b.into(),
+                ..Default::default()
+            });
+            app.local.playback = Playback::Playing;
+            app.local.track_sequence = 1;
+            app.local.from_queue = Some(from_queue);
+            app.on_now_playing_changed();
+            let (current, next) = queue_uris(&app);
+            assert_eq!(current.as_deref(), Some(b));
+            assert_eq!(next, [b, c], "one row of the song leaves");
+            let waits: &[&str] = if from_queue { &[] } else { &[b] };
+            assert_eq!(app.manual_queue, waits, "from the queue: {from_queue}");
+            assert_eq!(app.queued_rows_len(), waits.len());
+        }
     }
 
     /// A stale queue response does not undo an optimistic skip.

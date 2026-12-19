@@ -199,6 +199,11 @@ pub struct LocalState {
     pub loading_uri: Option<String>,
     /// A newly loaded track, including another play of the same URI.
     pub track_sequence: u64,
+    /// Whether the song that started came from the queue, as librespot's
+    /// own state names it when the song starts. `None` when that state
+    /// names another song by then. A song queued by hand can also be the
+    /// playlist's next one, and only this tells which copy plays.
+    pub from_queue: Option<bool>,
     /// Another play of the same track started, and its start position has
     /// not arrived yet. The track looks unchanged, so the `Playing` or
     /// `Paused` that brings the position counts as a seek for media
@@ -806,6 +811,7 @@ impl Engine {
 
         // The back-off of this session's audio keys is a wait, not a stall.
         lock(&watch).session = Some(session.clone());
+        lock(&watch).connect = Some(spirc.watch_player_state());
 
         let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1688,10 +1694,19 @@ async fn run_events(
             let seen =
                 lock(&watch).observe(&event, &mut current, tokio::time::Instant::now().into_std());
             match seen {
-                Seen::Apply => (
-                    apply_event(&mut current, event).then(|| current.clone()),
-                    false,
-                ),
+                Seen::Apply => {
+                    let started = match &event {
+                        PlayerEvent::TrackChanged { audio_item } => {
+                            Some(lock(&watch).started_from_queue(&audio_item.uri))
+                        }
+                        _ => None,
+                    };
+                    let mut changed = apply_event(&mut current, event);
+                    if let Some(from_queue) = started {
+                        changed |= set(&mut current.from_queue, from_queue);
+                    }
+                    (changed.then(|| current.clone()), false)
+                }
                 Seen::Ignore => (None, false),
                 Seen::Stalled => (Some(current.clone()), true),
             }
@@ -1757,6 +1772,9 @@ struct Watch {
     /// The session the player loads through, whose audio-key back-off is
     /// a wait of its own, not a stall.
     session: Option<Session>,
+    /// librespot's own state of what plays, which says where a song came
+    /// from: the queue or its playlist.
+    connect: Option<tokio::sync::watch::Receiver<Option<PlayerState>>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1776,6 +1794,14 @@ enum Seen {
 }
 
 impl Watch {
+    /// Whether the song at `uri` came from the queue, when librespot's state
+    /// names that song.
+    fn started_from_queue(&self, uri: &str) -> Option<bool> {
+        let connect = self.connect.as_ref()?.borrow();
+        let state = connect.as_ref()?;
+        (state.track.uri == uri).then(|| state.track.provider == "queue")
+    }
+
     fn observe(&mut self, event: &PlayerEvent, state: &mut LocalState, now: Instant) -> Seen {
         self.heard_at = Some(now);
         if let Some(reload) = &mut self.reloading

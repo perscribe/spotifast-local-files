@@ -1919,6 +1919,9 @@ impl<'a> Session<'a> {
                     ..LocalTrack::default()
                 });
                 self.heard.track_sequence += 1;
+                // librespot's state says where the song came from.
+                let current = self.player.spotify.current;
+                self.heard.from_queue = Some(current.is_some_and(|slot| slot.from == From::Hand));
                 self.heard.loading = false;
                 self.heard.loading_uri = None;
                 self.say_local();
