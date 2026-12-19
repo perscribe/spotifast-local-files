@@ -3869,6 +3869,15 @@ fn next_to_an_unknown_song_lets_a_queued_copy_of_the_start_play() {
     replay(Mode::Soloist, 37745, 11);
 }
 
+/// Two Nexts held behind songs being added go out before Spotify has them,
+/// and the playlist's only song starts again. Once the songs are added, the
+/// queue read that still lists them first puts them back at once, rather
+/// than leaving one shown as playing and listed again below it.
+#[test]
+fn skips_that_ran_before_their_songs_were_added_give_them_back() {
+    replay(Mode::Soloist, 12514, 7);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.

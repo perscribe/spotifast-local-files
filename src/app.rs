@@ -1414,6 +1414,9 @@ pub struct App {
     /// The songs such a Next led to when it left before Spotify confirmed
     /// them. They wait again when another song starts.
     skipped_to: Vec<PendingQueueAdd>,
+    /// The queue read last asked when Spotify last answered an addition: a
+    /// later read knows of every song added so far.
+    adds_answered_read: u64,
     /// Songs queued here that a jump passed over while they were still on
     /// their way: the song, its request, and since when that is answered.
     /// They count as queued when a list names them after all.
@@ -2141,6 +2144,7 @@ impl App {
             pending_queue_batches: HashMap::new(),
             skips_after_adds: Vec::new(),
             skipped_to: Vec::new(),
+            adds_answered_read: 0,
             jumped_past: Vec::new(),
             starts_unanswered: Vec::new(),
             start_answered_poll: None,
@@ -2983,6 +2987,42 @@ impl App {
                 }
                 self.playlist_track_at(&played.context, played.index.checked_sub(1)?)
             }
+        }
+    }
+
+    /// Skips that left before Spotify had the songs they led to: once every
+    /// one of those songs is added, a read asked since that still lists them
+    /// first, ahead of a song that is none of them nor the one Next led to,
+    /// shows the skips ran first and took nothing. They wait again at once,
+    /// not when the song shown gives up waiting.
+    fn take_back_skipped_past(&mut self, seq: u64, fetched: &Queue) {
+        if self.skipped_to.is_empty() || seq <= self.adds_answered_read {
+            return;
+        }
+        let open = &self.pending_queue_batches;
+        let answered = self.skipped_to.iter().all(|song| {
+            song.write
+                .is_none_or(|(write, _)| !open.contains_key(&write))
+        });
+        let Some(playing) = fetched.currently_playing.as_ref().map(PlayableItem::uri) else {
+            return;
+        };
+        let mut rows = fetched.queue.iter().map(PlayableItem::uri);
+        let listed = self
+            .skipped_to
+            .iter()
+            .all(|song| rows.next() == Some(song.item.uri()));
+        let elsewhere = self
+            .skipped_to
+            .iter()
+            .all(|song| !self.same_recording(song.item.uri(), playing))
+            && self
+                .intent_track
+                .as_ref()
+                .is_none_or(|intent| !self.same_recording(&intent.uri, playing));
+        if answered && listed && elsewhere {
+            let playing = playing.to_string();
+            self.settle_skipped_to(Some(&playing), false);
         }
     }
 
@@ -11324,6 +11364,7 @@ impl App {
                 }
                 if let Ok(fetched) = &mut result {
                     self.take_previous_landing(seq, fetched);
+                    self.take_back_skipped_past(seq, fetched);
                     self.follow_relinked_rows(fetched);
                     self.drop_queue_padding(fetched);
                     self.last_queue_read = fetched.currently_playing.as_ref().map(|item| {
@@ -13234,6 +13275,7 @@ impl App {
             } => {
                 let target = self.pending_queue_batches.remove(&request);
                 let before_mixed = self.writes_before_mixed.remove(&request);
+                self.adds_answered_read = self.queue_seq;
                 // Answered, whichever device is chosen by now.
                 for held in &mut self.skips_after_adds {
                     held.taken
