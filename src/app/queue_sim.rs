@@ -3649,6 +3649,23 @@ fn shuffle_survives_a_start_in_another_playlist(mode: Mode) {
     }
 }
 
+/// A mixed playlist started from its header, which opens with a local
+/// file, shows that file playing at once rather than no song until
+/// Soloist answers, so a report from before can't show the old song.
+#[test]
+fn a_mixed_playlist_started_from_its_header_shows_its_local_file_at_once() {
+    let root =
+        std::env::temp_dir().join(format!("spotifast-queue-sim-header-{}", std::process::id()));
+    let ctx = egui::Context::default();
+    let mut session = Session::new(Mode::Mixed, &root, &ctx);
+    session.act(Act::StartHeader(0)).expect("the start");
+    let shown = session.app.current_track_uri();
+    session.app.backend.shutdown();
+    drop(session);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(shown.as_deref(), Some(LOCAL_ONE));
+}
+
 #[test]
 fn shuffle_survives_a_start_in_another_playlist_on_the_built_in_player() {
     shuffle_survives_a_start_in_another_playlist(Mode::BuiltIn);

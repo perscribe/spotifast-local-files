@@ -14036,32 +14036,35 @@ impl App {
     /// Whether our Soloist, with a local files folder, would start this
     /// playlist on a local song: its loaded beginning opens with one.
     fn mixed_playlist_leads_with_local(&self, id: &str) -> bool {
-        self.targets_own_soloist()
-            && self.local_files.is_some()
-            && self
-                .playlist_pages
-                .get(id)
-                .filter(|page| page.items.base_offset == 0)
-                .and_then(|page| {
-                    page.items.items.iter().find_map(|row| {
-                        let item = row.playable()?;
-                        if item.uri().is_empty() {
-                            return None;
-                        }
-                        let local = row.is_local || item.uri().starts_with(LOCAL_URI_PREFIX);
-                        // A file the folder lacks is passed over, as the
-                        // play order passes it over.
-                        if local
-                            && self.local_files.as_ref().is_some_and(|(_, files)| {
-                                !files.contains_key(&local_file_key(item.uri()))
-                            })
-                        {
-                            return None;
-                        }
-                        Some(local)
-                    })
-                })
-                .unwrap_or(false)
+        self.mixed_playlist_first(id)
+            .is_some_and(|first| first.starts_with(LOCAL_URI_PREFIX))
+    }
+
+    /// The song a mixed playlist on our Soloist plays first: its first row
+    /// the folder or Spotify can play, a local file included.
+    fn mixed_playlist_first(&self, id: &str) -> Option<String> {
+        if !self.targets_own_soloist() {
+            return None;
+        }
+        let (_, files) = self.local_files.as_ref()?;
+        let page = self
+            .playlist_pages
+            .get(id)
+            .filter(|page| page.items.base_offset == 0)?;
+        page.items.items.iter().find_map(|row| {
+            let item = row.playable()?;
+            let uri = item.uri();
+            if uri.is_empty() {
+                return None;
+            }
+            let local = row.is_local || uri.starts_with(LOCAL_URI_PREFIX);
+            // A file the folder lacks is passed over, as the play order
+            // passes it over.
+            if local && !files.contains_key(&local_file_key(uri)) {
+                return None;
+            }
+            Some(uri.to_string())
+        })
     }
 
     /// With `shuffle_first`, shuffle is turned on before playback starts,
@@ -14320,6 +14323,16 @@ impl App {
             // A playlist started at a position names no song; the loaded
             // row there is the one starting.
             keys.push(uri);
+        } else if request.uris.is_empty()
+            && request.offset_position == Some(0)
+            && let Some(first) = request
+                .context_uri
+                .as_deref()
+                .and_then(|context| context.strip_prefix("spotify:playlist:"))
+                .and_then(|id| self.mixed_playlist_first(id))
+        {
+            // A mixed playlist that opens with a local file starts there.
+            keys.push(first);
         }
         match request.offset_position {
             // The play starts at a chosen row; only that row is starting.
