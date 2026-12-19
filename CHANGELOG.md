@@ -5,6 +5,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 
 ## Unreleased
 
+- **Songs queued just before Next no longer show twice or go missing.** A Next that reaches Spotify before the songs it skips to gives them back once Spotify lists them, a song held back by Spotify's rate limit lands ahead of songs queued after it, and a refused Next no longer undoes a song started after it.
 - **Previous and Next to a song the app cannot name** now learn where they landed from Spotify's next answer, so a song queued behind it plays and leaves **Playing next**. On this computer's player, a song ending just as you jump down the queue, or as Next passes a song with a copy queued, no longer leaves a row behind or drops a later copy.
 - **Previous right after starting a playlist or album** from the top, or shuffled, keeps the song you started, as Spotify restarts it, instead of flicking back to the song before. Moving playback to your phone before any device has answered now gives it the Shuffle and Repeat the app shows, and a queued song that a start replaces as it loads on this computer leaves **Playing next**.
 - **Previous shows the song before at once** on this computer's player, in a mixed playlist, and in an unshuffled playlist started from one of its rows. Elsewhere, and near the three seconds after which Previous restarts the song instead, it still waits for the player.
