@@ -194,6 +194,10 @@ not consume a queue row or restore an older queue saved on this computer.
    at once from this computer's player, a moment later from Spotify. The
    list never shows an order as settled that then jumps to another.
 
+   A double-clicked song shows as playing from the second click: its row,
+   the player bar and Now playing. Its play is sent once a third click, which
+   queues the song instead, can no longer come.
+
 9. **Closing the app keeps the queue.** Spotifast saves it locally. When you
    resume the last song, it restores your queued songs and playlist position,
    and the playlist carries on after that song, even when it was paused or

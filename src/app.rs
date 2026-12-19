@@ -2770,6 +2770,9 @@ impl App {
 
     /// Track shown as current, including a recent unconfirmed play request.
     pub fn current_track_uri(&self) -> Option<String> {
+        if let Some((_, uri, _)) = self.held_row_play() {
+            return Some(uri.to_string());
+        }
         if let Some(intent) = &self.intent_track
             && self.intent_held(intent)
         {
@@ -2785,6 +2788,12 @@ impl App {
     /// in a playlist other than the one playing: the song is not playing
     /// from there (#1106).
     pub fn row_is_played_copy(&self, context: &RowContext, index: usize, uri: &str) -> bool {
+        if let Some((held, held_uri, held_index)) = self.held_row_play()
+            && held_uri == uri
+        {
+            // Only the double-clicked row, though its play is still held.
+            return held == context && held_index as usize == index;
+        }
         if let RowContext::Context { uri: list_uri, .. }
         | RowContext::View {
             context_uri: list_uri,
@@ -3126,6 +3135,26 @@ impl App {
     /// Keep the player bar on the same requested song as the playlist marker
     /// while the responsible playback surface catches up.
     fn requested_track_preview(&self) -> Option<NowPlaying> {
+        if let Some((_, uri, _)) = self.held_row_play()
+            && let Some(mut now) = self.cached_track_preview(uri, 0)
+        {
+            // A double-clicked row is the playing song from the second
+            // click on; it is sent once a third can no longer come.
+            let actual = self.now_playing_live();
+            now.local = self.target() == Target::Local;
+            now.playing = true;
+            now.loading = true;
+            now.resuming = false;
+            if let Some(actual) = actual {
+                now.device_name = actual.device_name;
+                now.device_kind = actual.device_kind;
+                now.repeat = actual.repeat;
+                now.volume_percent = actual.volume_percent;
+                now.can_control = actual.can_control;
+                now.can_set_volume = actual.can_set_volume;
+            }
+            return Some(now);
+        }
         let intent = self.intent_track.as_ref()?;
         if !self.intent_held(intent) {
             return None;
@@ -16195,8 +16224,34 @@ impl App {
 
     /// A double-clicked row plays once the window for a third click, which
     /// queues it instead, has passed.
-    pub(crate) fn defer_row_play(&mut self, play: Action, wait: Duration) {
+    pub(crate) fn defer_row_play(&mut self, play: Action, wait: Duration, item: &PlayableItem) {
+        // The player bar shows the song from its row's details.
+        if let PlayableItem::Track(track) = item
+            && let Some(id) = util::uri_id(&track.uri)
+            && !self.track_cache.contains_key(id)
+        {
+            self.track_cache.insert(id.to_owned(), track.clone());
+            self.track_used.insert(id.to_owned(), Instant::now());
+        }
         self.deferred_row_play = Some((Instant::now() + wait, play));
+        // What the rest of this frame draws shows the row as playing.
+        self.frame_now = None;
+    }
+
+    /// The double-clicked row whose play waits out the window for a third
+    /// click: its list, song and place. It already shows as playing.
+    pub(crate) fn held_row_play(&self) -> Option<(&RowContext, &str, u32)> {
+        match &self.deferred_row_play {
+            Some((
+                _,
+                Action::PlayFromRow {
+                    context,
+                    uri,
+                    index,
+                },
+            )) => Some((context, uri.as_str(), *index)),
+            _ => None,
+        }
     }
 
     /// A third click on the row: its held play is dropped.
@@ -16204,6 +16259,7 @@ impl App {
         if matches!(&self.deferred_row_play, Some((_, Action::PlayFromRow { uri: held, .. })) if held == uri)
         {
             self.deferred_row_play = None;
+            self.frame_now = None;
         }
     }
 
@@ -23621,13 +23677,17 @@ mod tests {
             uri: "spotify:track:a".into(),
             index: 0,
         };
-        app.defer_row_play(play.clone(), Duration::from_secs(60));
+        app.defer_row_play(
+            play.clone(),
+            Duration::from_secs(60),
+            &queued_song("spotify:track:b"),
+        );
         app.release_row_play(&ctx);
         assert!(app.actions.is_empty(), "the play waits for a third click");
         app.cancel_row_play("spotify:track:a");
         assert!(app.deferred_row_play.is_none());
 
-        app.defer_row_play(play, Duration::ZERO);
+        app.defer_row_play(play, Duration::ZERO, &queued_song("spotify:track:b"));
         app.release_row_play(&ctx);
         assert!(matches!(&app.actions[..], [Action::PlayFromRow { .. }]));
         app.backend.shutdown();

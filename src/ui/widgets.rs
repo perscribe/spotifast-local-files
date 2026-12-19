@@ -3059,7 +3059,7 @@ pub(crate) fn row_clicks(
             let wait = ui
                 .ctx()
                 .options(|options| options.input_options.max_double_click_delay);
-            app.defer_row_play(play, std::time::Duration::from_secs_f64(wait));
+            app.defer_row_play(play, std::time::Duration::from_secs_f64(wait), row.item);
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }

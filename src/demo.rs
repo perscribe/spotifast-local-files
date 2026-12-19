@@ -10471,6 +10471,75 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A double-clicked song is the playing song from the second click on:
+    /// its row and the player bar show it in the very next frame, though its
+    /// play waits out the window in which a third click queues it instead.
+    /// That third click puts back what played, and no other song shows.
+    #[test]
+    fn a_double_clicked_song_shows_as_playing_in_the_next_frame() {
+        let (ctx, mut app) = accessible_app("double-click-shows-now");
+        app.open(Page::LikedSongs);
+        let view = crate::ui::collection::liked;
+        view_frame(&ctx, &mut app, vec![], view);
+        let painted = view_frame(&ctx, &mut app, vec![], view);
+        let song = app.library.liked.items[1].track.clone();
+        let row = sidebar_text(&painted, &song.name).center();
+        let before = app.current_track_uri();
+        assert_ne!(before.as_deref(), Some(song.uri.as_str()));
+        app.actions.clear();
+        let shows = |app: &App| {
+            let now = app.now_playing();
+            app.current_track_uri().as_deref() == Some(song.uri.as_str())
+                && now
+                    .as_ref()
+                    .is_some_and(|now| now.title == song.name && now.playing)
+                && app.held_row_play().is_some_and(|(context, uri, index)| {
+                    app.row_is_played_copy(context, index as usize, uri)
+                })
+        };
+        let [first, second] = double_click(row);
+        view_frame(&ctx, &mut app, first, view);
+        assert!(!shows(&app));
+        view_frame(&ctx, &mut app, second, view);
+        // Frames counted from the second click.
+        let mut frames = None;
+        for frame in 1..=3 {
+            if shows(&app) {
+                frames = Some(frame);
+                break;
+            }
+            view_frame(&ctx, &mut app, vec![], view);
+        }
+        assert_eq!(frames, Some(1), "the row and the player bar change at once");
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::PlayFromRow { .. })),
+            "the play itself still waits: {:?}",
+            app.actions
+        );
+        view_frame(
+            &ctx,
+            &mut app,
+            pointer_click(row, egui::PointerButton::Primary),
+            view,
+        );
+        assert_eq!(
+            app.current_track_uri(),
+            before,
+            "the third click puts it back"
+        );
+        assert!(app.held_row_play().is_none());
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::AddToQueue { uri, .. } if *uri == song.uri)),
+            "{:?}",
+            app.actions
+        );
+        app.backend.shutdown();
+    }
+
     /// A third click on a song queues it instead of playing it, but not in
     /// the queue itself: there the songs are already queued, so a double
     /// click plays at once and a third click adds nothing.
