@@ -17764,21 +17764,42 @@ impl App {
         let Loadable::Loaded(queue) = &self.queue else {
             return;
         };
-        if self.manual_queue.is_empty() {
-            let listed = |uri: &str| before.is_some_and(|rows| rows.iter().any(|row| row == uri));
-            for row in &queue.queue {
-                let mut late = self.jumped_past.iter();
-                let at = late.position(|(song, _)| {
-                    let uri = song.item.uri();
-                    linked_from(row, uri) || self.same_recording(uri, row.uri())
-                });
-                let Some(at) = at.filter(|_| !listed(row.uri())) else {
-                    break;
-                };
-                self.manual_queue.push(row.uri().to_string());
+        // Songs a skip went past before Spotify had them land later, ahead
+        // of those queued here since, which the list names after them.
+        let listed = |uri: &str| before.is_some_and(|rows| rows.iter().any(|row| row == uri));
+        let mut jumped: Vec<usize> = (0..self.jumped_past.len()).collect();
+        let mut late = Vec::new();
+        for row in &queue.queue {
+            let at = jumped.iter().position(|&at| {
+                let uri = self.jumped_past[at].0.item.uri();
+                linked_from(row, uri) || self.same_recording(uri, row.uri())
+            });
+            let Some(at) = at.filter(|_| !listed(row.uri())) else {
+                break;
+            };
+            late.push((jumped.remove(at), row.uri().to_string()));
+        }
+        let rest = queue.queue.get(late.len()).map(PlayableItem::uri);
+        let landed = match self.manual_queue.first() {
+            None => true,
+            Some(first) => rest.is_some_and(|rest| self.same_recording(first, rest)),
+        };
+        if landed && !late.is_empty() {
+            let count = late.len();
+            let mut gone: Vec<usize> = late.iter().map(|(at, _)| *at).collect();
+            let rows = late.into_iter().map(|(_, uri)| uri);
+            self.manual_queue.splice(0..0, rows);
+            for addition in &mut self.pending_queue_adds {
+                addition.manual_index += count;
+            }
+            gone.sort_unstable();
+            for at in gone.into_iter().rev() {
                 self.jumped_past.remove(at);
             }
         }
+        let Loadable::Loaded(queue) = &self.queue else {
+            return;
+        };
         // A list read before the answer can still come.
         let open = &self.pending_queue_batches;
         self.jumped_past.retain_mut(|(song, answered)| {

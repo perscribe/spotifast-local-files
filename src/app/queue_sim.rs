@@ -3811,6 +3811,14 @@ fn a_song_a_skip_started_named_late_leaves_its_queued_copy() {
     replay(Mode::Soloist, 6847, 6);
 }
 
+/// Spotify holds back a song added under a rate limit, and Next leaves
+/// before it, past it. The song lands later, ahead of one added since: it
+/// still waits, and the list names it once, not twice.
+#[test]
+fn a_held_back_song_a_next_went_past_waits_ahead_of_later_ones() {
+    replay(Mode::Soloist, 6183, 15);
+}
+
 /// A song ends as Next goes to this computer's player, and Next then
 /// starts a queued copy of the song that played before. That is a new play
 /// of the copy, not a late word of the old one.
