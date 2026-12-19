@@ -3655,6 +3655,14 @@ fn a_shuffle_of_one_row_on_show_still_deals_new_rows() {
     replay(Mode::BuiltIn, 42949, 6);
 }
 
+/// A song is queued while the same song shows as playing, before Spotify
+/// has named what plays. Its report then is of that play: the queued copy
+/// still waits.
+#[test]
+fn a_song_queued_behind_itself_waits_for_its_turn_on_soloist() {
+    replay(Mode::Soloist, 60015, 4);
+}
+
 /// Shuffle is on when a song of another playlist starts. Spotify answers
 /// late, with the moment before the play and with the Shuffle it remembers
 /// for the account, which is off. Seen once as Shuffle going off by itself

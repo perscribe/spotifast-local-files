@@ -545,6 +545,9 @@ struct PendingQueueAdd {
     manual_index: usize,
     /// Remote write and position within it, until Spotify accepts this copy.
     write: Option<(u64, usize)>,
+    /// The song shown playing when this was queued, until another plays.
+    /// A report that names it again speaks of that play, not this copy.
+    behind: Option<String>,
 }
 
 /// A song taken out of Playing next before Spotify took its addition.
@@ -5551,6 +5554,13 @@ impl App {
         // as the playlist's own came up, before the player took it, still
         // waits.
         let on_its_way = on_its_way || (now.local && self.local.from_queue == Some(false));
+        // Queued while this song was shown playing, and no other has played
+        // since: the report is of that play, which the copy waits behind.
+        let on_its_way = on_its_way
+            || (!now.local
+                && self.pending_queue_adds.iter().any(|addition| {
+                    addition.manual_index == 0 && addition.behind.as_deref() == Some(&now.uri)
+                }));
         let queue_already_updated = late
             || start.is_some_and(|start| {
                 // A start that changed no song, such as the same one again,
@@ -5664,6 +5674,11 @@ impl App {
         self.last_now_playing_uri = Some(now.uri.clone());
         if now.local {
             self.last_now_playing_sequence = self.local.track_sequence;
+        }
+        for addition in &mut self.pending_queue_adds {
+            if addition.behind.as_deref() != Some(&now.uri) {
+                addition.behind = None;
+            }
         }
         self.resume_context = self.playing_context_uri();
         self.resume_track = Some(now.uri.clone());
@@ -16326,11 +16341,13 @@ impl App {
             self.hide_queued_rows(&saved);
         }
         let item = self.optimistic_queue_item(uri, label);
+        let behind = self.current_track_uri();
         self.pending_queue_adds.push(PendingQueueAdd {
             item: item.clone(),
             at: Instant::now(),
             manual_index: self.manual_queue.len(),
             write: None,
+            behind,
         });
         if let Loadable::Loaded(queue) = &self.queue {
             let at = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
@@ -16706,6 +16723,7 @@ impl App {
             at: before_a_double_click(),
             manual_index: row,
             write: None,
+            behind: None,
         });
     }
 
@@ -18352,6 +18370,7 @@ impl App {
                         at: Instant::now(),
                         manual_index: at,
                         write: None,
+                        behind: None,
                     });
                     if let Loadable::Loaded(queue) = &mut self.queue {
                         queue.queue.insert(at.min(queue.queue.len()), item);
@@ -21646,6 +21665,7 @@ mod tests {
             at: Instant::now(),
             manual_index,
             write: Some((1, manual_index)),
+            behind: None,
         }
     }
 
@@ -27185,6 +27205,7 @@ mod tests {
             at: Instant::now() - Duration::from_secs(31),
             manual_index: 0,
             write: None,
+            behind: None,
         });
         answer_queue(&mut app, a, &[c]);
         assert!(app.manual_queue.is_empty());
@@ -29693,6 +29714,7 @@ mod tests {
             at: Instant::now(),
             manual_index: 0,
             write: None,
+            behind: None,
         }];
         app.local.track = Some(crate::player::LocalTrack {
             uri: "spotify:track:b".into(),
@@ -29964,6 +29986,7 @@ mod tests {
             at: Instant::now(),
             manual_index: 1,
             write: Some((7, 0)),
+            behind: None,
         }];
         let target = app.target();
         app.pending_queue_batches.insert(7, target);
@@ -31345,6 +31368,7 @@ mod tests {
             at: Instant::now(),
             manual_index: 1,
             write: None,
+            behind: None,
         }];
         // Spotify's answer knows b already but not c yet.
         app.queue = loaded_queue(
@@ -31739,18 +31763,21 @@ mod tests {
                 at: Instant::now(),
                 manual_index: 0,
                 write: None,
+                behind: None,
             },
             PendingQueueAdd {
                 item: queued_song("spotify:track:m1"),
                 at: Instant::now(),
                 manual_index: 1,
                 write: None,
+                behind: None,
             },
             PendingQueueAdd {
                 item: queued_song("spotify:track:m2"),
                 at: Instant::now(),
                 manual_index: 2,
                 write: None,
+                behind: None,
             },
         ];
 
@@ -32100,6 +32127,7 @@ mod tests {
             at: Instant::now(),
             manual_index: 2,
             write: None,
+            behind: None,
         }];
         let ctx = egui::Context::default();
         // A Next up row, and an index that no longer holds its song, stay.
@@ -32222,12 +32250,14 @@ mod tests {
                 at: Instant::now(),
                 manual_index: 0,
                 write: None,
+                behind: None,
             },
             PendingQueueAdd {
                 item: queued_song("spotify:track:m1"),
                 at: Instant::now(),
                 manual_index: 1,
                 write: None,
+                behind: None,
             },
         ];
 
