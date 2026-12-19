@@ -3752,6 +3752,14 @@ fn a_queue_read_naming_the_started_song_keeps_its_playlist_on_soloist() {
     replay_undone(Mode::Soloist, 282, 3);
 }
 
+/// A song ends just as this computer's player is told to rebuild its
+/// queue. The old queue's head starts, and the rebuild puts it back; the
+/// app rebuilds once more after the start, so no copy is left over.
+#[test]
+fn a_song_ending_during_a_queue_rebuild_leaves_no_copy_behind() {
+    replay(Mode::BuiltIn, 5226, 12);
+}
+
 /// With one playlist row on show, Shuffle changes no order the app can
 /// compare, and a song is queued that the reshuffled playlist also holds.
 /// The playlist's new rows ahead of it are not songs queued elsewhere.

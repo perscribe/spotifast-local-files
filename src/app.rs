@@ -959,6 +959,10 @@ pub struct App {
     /// When a local reorder or positional insert last landed, used to
     /// reject a fetch whose queued rows still show the pre-move order.
     queue_reorder_pending: Option<Instant>,
+    /// This computer's player was told to rebuild its queue, and no song
+    /// has started since. One that starts by itself may have come from the
+    /// queue before the rebuild, which then puts it back.
+    local_rebuild_unplayed: bool,
     /// When Previous was last pressed: a restart it made shows only later,
     /// and a second press meanwhile steps back.
     previous_pressed_at: Option<Instant>,
@@ -1887,6 +1891,7 @@ impl App {
             queue_shuffle_pending: None,
             queue_shuffle_dealt: false,
             queue_reorder_pending: None,
+            local_rebuild_unplayed: false,
             previous_pressed_at: None,
             queue_removed: None,
             queue_left: Vec::new(),
@@ -4954,6 +4959,7 @@ impl App {
         self.mixed_line = None;
         self.mixed_order_pending = false;
         self.queue_reorder_pending = None;
+        self.local_rebuild_unplayed = false;
         self.queue_removed = None;
         self.queue_left.clear();
         self.queue_adds_withdrawn.clear();
@@ -5761,8 +5767,18 @@ impl App {
         // A context load can start the same song as the manual queue's head
         // without consuming that queued copy. Explicit skips have already
         // consumed their rows; only an unrequested advance consumes one here.
+        let rebuilt = now.local && std::mem::take(&mut self.local_rebuild_unplayed);
         if !queue_already_updated && !repeating && !restored && !on_its_way {
             self.consume_manual_queue_head(&now.uri);
+            // The player takes its commands one at a time. A song that
+            // ended while a rebuild was on its way started the queue's old
+            // head, and the rebuild, made before that, adds it back. Once
+            // more, now that the song has started: anything the player
+            // does next waits behind these commands.
+            if rebuilt && self.local.from_queue == Some(true) {
+                self.resync_local_queue();
+                self.local_rebuild_unplayed = false;
+            }
         }
         // Then the playlist's row leaves, and the queued one stays.
         let row = if on_its_way {
@@ -16584,6 +16600,7 @@ impl App {
     /// current order. A move or positional insert clears the queue and
     /// re-adds every song.
     fn resync_local_queue(&mut self) {
+        self.local_rebuild_unplayed = true;
         self.backend.player(PlayerCommand::ClearQueue);
         for uri in self.manual_queue.clone() {
             if engine_queues(&uri) {
