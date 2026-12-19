@@ -1144,6 +1144,11 @@ pub struct App {
     /// asks Spotify to follow when it ends with nothing after it (see
     /// `autoplay_list`).
     local_list: Option<Vec<String>>,
+    /// The Repeat a load handed to this computer's player carried, until
+    /// the player starts it. A Repeat changed on a phone meanwhile is taken
+    /// here, and the load then lands with the old one: told again, not
+    /// taken back.
+    local_load_repeat: Option<RepeatMode>,
     /// Activated receiver waiting to appear in Spotify's device list.
     pending_transfer_to: Option<(String, Instant)>,
     /// When to take a confirming look at remote playback after a command.
@@ -1983,6 +1988,7 @@ impl App {
             queued_play: None,
             liked_play_wait: None,
             local_list: None,
+            local_load_repeat: None,
             pending_transfer_to: None,
             remote_recheck_at: None,
             remote_pushed_at: None,
@@ -5051,14 +5057,30 @@ impl App {
             // Accept shuffle changes made by another client.
             self.shuffle_wanted = state.shuffle;
         }
+        let load_starts = state.loading
+            && state.loading_uri.is_some()
+            && state.loading_uri != self.local.loading_uri;
+        let load_landed = self.local_load_repeat == Some(state.repeat)
+            && self.repeat_wanted != state.repeat
+            && (load_starts || track_changed);
+        if load_starts || (track_changed && !state.loading) {
+            self.local_load_repeat = None;
+        }
         if state.repeat != self.local.repeat
             && self
                 .repeat_set_at
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
         {
-            // And repeat changes, which the engine plays from then on.
-            self.repeat_wanted = state.repeat;
-            self.session_dirty = true;
+            if load_landed {
+                // The load sent before a phone changed Repeat brought the
+                // old mode back: the phone's still holds.
+                self.backend
+                    .player(PlayerCommand::Repeat(self.repeat_wanted));
+            } else {
+                // And repeat changes, which the engine plays from then on.
+                self.repeat_wanted = state.repeat;
+                self.session_dirty = true;
+            }
         }
         if state.playback != self.local.playback {
             self.optimistic_playing = None;
@@ -14559,6 +14581,7 @@ impl App {
                 self.queued_play = None;
                 let mut load = local_load(&request, shuffle);
                 load.repeat = Some(self.local_repeat());
+                self.local_load_repeat = load.repeat;
                 self.local_list = autoplay_list(&load);
                 let shuffle_after = shuffle && load.shuffle.is_none() && !load.uris.is_empty();
                 self.backend.player(PlayerCommand::Load(load));
@@ -23581,6 +23604,65 @@ mod tests {
             assert!(app.backend.take_remote_shuffle_requests().is_empty());
             app.backend.shutdown();
         }
+    }
+
+    /// Repeat changed on a phone while a play loads on this computer: the
+    /// load carries the mode from before, and its landing is not the
+    /// listener changing Repeat back. The player is told the phone's mode.
+    #[test]
+    fn a_repeat_changed_on_a_phone_during_a_load_is_kept() {
+        let ctx = egui::Context::default();
+        let mut app = playing_here("spotify:track:a", &[]);
+        app.local_ready = true;
+        app.local.connected = true;
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Uris(
+                    vec!["spotify:track:b".into(), "spotify:track:c".into()].into(),
+                ),
+                uri: "spotify:track:b".into(),
+                index: 0,
+            },
+            &ctx,
+        );
+        let loads = app.backend.take_player_commands();
+        assert!(
+            loads.iter().any(|command| matches!(
+                command,
+                PlayerCommand::Load(load) if load.repeat == Some(RepeatMode::Off)
+            )),
+            "{loads:?}"
+        );
+        app.repeat_set_at = None;
+        let mut tapped = app.local.clone();
+        tapped.repeat = RepeatMode::Context;
+        app.handle_local(tapped);
+        assert_eq!(app.repeat_wanted, RepeatMode::Context);
+        let mut landed = app.local.clone();
+        landed.repeat = RepeatMode::Off;
+        landed.loading = true;
+        landed.loading_uri = Some("spotify:track:b".into());
+        app.handle_local(landed);
+        assert_eq!(app.repeat_wanted, RepeatMode::Context, "not taken back");
+        assert!(matches!(
+            &app.backend.take_player_commands()[..],
+            [PlayerCommand::Repeat(RepeatMode::Context)]
+        ));
+        // Once the song plays, Off from the phone is the listener's again.
+        let mut playing = app.local.clone();
+        playing.repeat = RepeatMode::Context;
+        playing.loading = false;
+        playing.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:b".into(),
+            ..Default::default()
+        });
+        playing.track_sequence += 1;
+        app.handle_local(playing);
+        let mut off = app.local.clone();
+        off.repeat = RepeatMode::Off;
+        app.handle_local(off);
+        assert_eq!(app.repeat_wanted, RepeatMode::Off);
+        app.backend.shutdown();
     }
     /// Playback taken to another device and back to our Soloist arrives with
     /// one song, since Spotify never held the mixed playlist. That playlist
