@@ -205,6 +205,9 @@ not consume a queue row or restore an older queue saved on this computer.
 
    A song you queue before the first **Play** waits behind the saved ones.
    Starting something else instead drops the saved songs, not the new one.
+   While this computer's player starts, moving a saved song, or putting a
+   song among them with **Play next** or a drop, makes them songs you queued
+   here: they go to the player at once, in their new order.
    Pressing **Play** on whatever this computer's Soloist is paused on keeps them.
    Music that plays on another device drops them, as starting something else
    here does. A device that is merely paused there changes nothing. With such a device chosen, **Next** asks it for its own

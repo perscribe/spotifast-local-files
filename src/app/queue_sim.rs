@@ -3768,6 +3768,14 @@ fn a_song_a_skip_started_named_late_leaves_its_queued_copy() {
     replay(Mode::Soloist, 6847, 6);
 }
 
+/// Play next while the songs saved at close still wait to come back. They
+/// become songs queued here, behind the new one, and reach the player in
+/// that order.
+#[test]
+fn play_next_puts_the_saved_songs_behind_the_new_one() {
+    replay(Mode::BuiltIn, 22956, 14);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.

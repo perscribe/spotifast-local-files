@@ -16699,6 +16699,42 @@ impl App {
             && (!self.resume_queue.is_empty() || (self.queue_remembered && self.resume_only()))
     }
 
+    /// The songs saved at close become songs queued here, in their order,
+    /// at the first change to their order. Edited, they are the user's
+    /// queue like any other, and the rebuild that follows sends them all.
+    fn take_saved_queue_by_hand(&mut self) {
+        if !self.manual_queue.is_empty() || self.resume_queue.is_empty() {
+            return;
+        }
+        let saved = std::mem::take(&mut self.resume_queue);
+        self.queued_since_open = 0;
+        let items: Vec<PlayableItem> = saved
+            .iter()
+            .map(|uri| self.optimistic_queue_item(uri, ""))
+            .collect();
+        if let Loadable::Loaded(queue) = &mut self.queue
+            && Self::end_of_queued_rows(&queue.queue, &saved) < saved.len()
+        {
+            // Hidden while another device played: on show again.
+            let at = Self::end_of_queued_rows(&queue.queue, &saved);
+            queue.queue.drain(..at);
+            queue.queue.splice(0..0, items.iter().cloned());
+        }
+        for (at, item) in items.into_iter().enumerate() {
+            self.pending_queue_adds.push(PendingQueueAdd {
+                item,
+                // Put back by the app: the same song asked for now is
+                // not the second half of a double click.
+                at: before_a_double_click(),
+                manual_index: at,
+                write: None,
+                behind: None,
+            });
+        }
+        self.manual_queue = saved;
+        self.session_dirty = true;
+    }
+
     fn forget_saved_queue(&mut self) {
         self.resume_queue.clear();
         self.queued_since_open = 0;
@@ -18694,6 +18730,7 @@ impl App {
                 if from >= queued_len || to > queued_len || from == to || to == from + 1 {
                     return;
                 }
+                self.take_saved_queue_by_hand();
                 if from < self.manual_queue.len() {
                     let uri = self.manual_queue.remove(from);
                     let at = (if to > from { to - 1 } else { to }).min(self.manual_queue.len());
@@ -18726,6 +18763,7 @@ impl App {
                     return;
                 }
                 let position = position.min(self.queued_rows_len());
+                self.take_saved_queue_by_hand();
                 let items: Vec<PlayableItem> = items
                     .into_iter()
                     .filter(|item| self.can_queue(item.uri()))
