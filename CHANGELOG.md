@@ -5,6 +5,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 
 ## Unreleased
 
+- **Previous right after starting a playlist or album** from the top, or shuffled, keeps the song you started, as Spotify restarts it, instead of flicking back to the song before. Moving playback to your phone before any device has answered now gives it the Shuffle and Repeat the app shows, and a queued song that a start replaces as it loads on this computer leaves **Playing next**.
 - **Previous shows the song before at once** on this computer's player, in a mixed playlist, and in an unshuffled playlist started from one of its rows. Elsewhere, and near the three seconds after which Previous restarts the song instead, it still waits for the player.
 - **Shuffle and Repeat change only when you change them.** A skip on your phone, an answer from before the song you chose, or a Repeat chosen while a skip was on its way no longer turns them back, and a mode changed on the device you moved playback to now shows.
 - **Queued songs stay in line in more cases.** A song you skipped to is no longer mistaken later for its queued copy starting, clicking one of two queued copies of a song no longer leaves the rest of the queue behind, and **Play next** or a drag while your saved queue from last time waits now keeps the saved songs, in their new order, instead of dropping them.
