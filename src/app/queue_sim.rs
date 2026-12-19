@@ -3337,8 +3337,17 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         let told = self.player.told();
+        // A song played on its own is a context of one, which this computer's
+        // player loads unshuffled on purpose (a shuffled one used up a song
+        // queued after it under Repeat). Shuffle has nothing to order there,
+        // and the app keeps the listener's for what plays next.
+        let alone = self.mode == Mode::BuiltIn
+            && told
+                .context
+                .is_some_and(|context| context.starts_with("spotify:track:"));
+        let plays_shuffle = told.shuffle || (alone && self.app.shuffle_wanted);
         if self.undone
-            && (told.shuffle, told.repeat) != (self.app.shuffle_wanted, self.app.repeat_wanted)
+            && (plays_shuffle, told.repeat) != (self.app.shuffle_wanted, self.app.repeat_wanted)
         {
             return Err(format!(
                 "the app shows Shuffle {} and Repeat {:?}, the player plays Shuffle {} and Repeat {:?}",
