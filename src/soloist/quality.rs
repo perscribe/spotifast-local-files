@@ -140,6 +140,25 @@ impl Stream {
         }
     }
 
+    /// Whether the stream plays below the chosen `level` (Normal 2 to
+    /// Lossless 5). Spotify can set this device's quality on its servers,
+    /// which Soloist then follows instead of the preference we write.
+    pub fn below(&self, level: u8) -> bool {
+        let tier = match level {
+            2 => 96_000,
+            3 => 160_000,
+            4 => 320_000,
+            5 => return !self.lossless() && (self.bitrate > 0 || self.average_bitrate > 0),
+            _ => return false,
+        };
+        let bits = if self.bitrate > 0 {
+            self.bitrate
+        } else {
+            self.average_bitrate
+        };
+        !self.lossless() && bits > 0 && bits < tier
+    }
+
     pub fn label(&self) -> String {
         match self.bit_depth() {
             Some(bits) => format!("{} {bits}/{}", self.codec_name(), self.khz()),
@@ -152,6 +171,33 @@ impl Stream {
 }
 
 const TIER_16_BIT: u32 = 700_000;
+
+#[cfg(test)]
+mod below_tests {
+    use super::Stream;
+
+    fn stream(codec: &str, bitrate: u32) -> Stream {
+        Stream {
+            codec: codec.into(),
+            bitrate,
+            average_bitrate: bitrate,
+            ..Stream::default()
+        }
+    }
+
+    /// Spotify's own choice of 160 kbit/s under a Very high setting is
+    /// told apart from a stream that plays what was chosen.
+    #[test]
+    fn a_stream_below_the_chosen_quality_is_noticed() {
+        assert!(stream("vorbis", 160_000).below(4));
+        assert!(!stream("vorbis", 320_000).below(4));
+        assert!(!stream("vorbis", 160_000).below(3));
+        assert!(stream("vorbis", 320_000).below(5));
+        assert!(!stream("flac", 1_400_000).below(5));
+        assert!(!stream("vorbis", 0).below(4));
+        assert!(!stream("vorbis", 96_000).below(0));
+    }
+}
 const TIER_24_BIT: u32 = 1_400_000;
 
 fn khz(hz: u32) -> String {

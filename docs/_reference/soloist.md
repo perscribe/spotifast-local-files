@@ -166,7 +166,12 @@ default** writes neither), and
 `audio.normalize_v2` for **Normalize volume**, into `settings/prefs` and every
 `settings/Users/*/prefs`, keeping their other lines. A change in Settings
 restarts Soloist about half a second after the last one. Lossless needs an
-account that includes it. Soloist logs a normalization mode and gain for every
+account that includes it. Spotify can instead set a device's audio quality
+on its servers, for accounts where it has turned this on; Soloist then plays
+at that quality and ignores these keys, so a song can play at 160 kbit/s
+under **Very high**. Spotifast does not write that server setting, which
+has no public API. The badge's tooltip says so when a song plays below the
+chosen quality. Soloist logs a normalization mode and gain for every
 song even with normalization off; its output is then unscaled. Autoplay,
 gapless playback and crossfade are not exposed.
 
@@ -175,7 +180,8 @@ song with its bit depth and sample rate, such as `FLAC 24/44.1`, or the
 bitrate for a lossy stream, such as `Vorbis 160`. Lossless shows in the accent
 colour. The bit depth follows from Spotify's quality tier and the file's
 bitrate. Hovering the badge lists the bitrate, the quality tier, the decoded
-and output formats and whether normalization is on. It appears only while
+and output formats and whether normalization is on, and notes a song that
+plays below the chosen **Audio quality**. It appears only while
 Soloist on this computer plays, and gives way first in a narrow window.
 
 Its

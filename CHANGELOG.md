@@ -5,6 +5,7 @@ What changed in this modified version. Changes in Spotifast itself are in
 
 ## Unreleased
 
+- **Soloist's quality badge explains a lower quality.** Spotify can set Soloist's audio quality on its servers, which overrides the **Audio quality** setting, so a song could show `Vorbis 160` under Very high with no reason given. Hovering the badge now says why.
 - **Now Playing view**: the button beside Lyrics in the player bar opens the playing song on the right, as in Spotify, with a large cover, clickable artists, lyrics that follow the song and credits. It takes the Queue's place, and the Queue takes it back.
 - **Lyrics light up word by word** when they time each word: Spotify's syllable-synced lyrics, and enhanced LRC from a `.lrc` file, a file's tags or LRCLIB. Lyrics timed by the line still light up a line at a time.
 

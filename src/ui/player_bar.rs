@@ -1309,6 +1309,7 @@ fn stream_badge(app: &App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transpor
         app.locale,
         stream,
         app.settings.soloist_normalize,
+        app.settings.soloist_level(),
     ));
 }
 
@@ -1316,6 +1317,7 @@ fn stream_detail(
     locale: crate::i18n::Locale,
     stream: &crate::soloist::quality::Stream,
     normalize: bool,
+    chosen: Option<u8>,
 ) -> String {
     let mut lines = vec![format!(
         "{}: {}",
@@ -1368,6 +1370,16 @@ fn stream_detail(
         "{}: {normalization}",
         gettext(locale, "Normalization")
     ));
+    if chosen.is_some_and(|level| stream.below(level)) {
+        lines.push(String::new());
+        lines.push(
+            gettext(
+                locale,
+                "Spotify chose a lower quality than your Audio quality setting. Spotify now sets this device's quality from its servers, and Soloist follows that instead of the setting.",
+            )
+            .into_owned(),
+        );
+    }
     lines.join("\n")
 }
 
