@@ -3146,6 +3146,12 @@ impl App {
         intent.at.elapsed() < PLAYBACK_HOLD
             || self.queued_play.is_some()
             || intent.pushed.as_ref().is_some_and(PushedStart::fresh)
+            // A queue read named it as playing: the device has it, and a
+            // player state still naming the song before is lagging. It stays
+            // on show for as long as it keeps the intent from settling.
+            || intent
+                .queue_named
+                .is_some_and(|at| at.elapsed() < PUSHED_START_HOLD)
             || (matches!(intent.confirmation, TrackConfirmation::Local)
                 && self.local.loading
                 && self.local.loading_uri.as_deref() == Some(intent.uri.as_str()))

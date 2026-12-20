@@ -3804,6 +3804,20 @@ fn a_queue_read_naming_the_started_song_keeps_its_playlist_on_soloist() {
     replay_undone(Mode::Soloist, 282, 3);
 }
 
+/// Spotify's state reads still name the song before a start, and the reads
+/// that would name the start are lost, past the time a start is shown
+/// unconfirmed. Queue reads named the started song meanwhile, so it stays.
+#[test]
+fn a_started_song_named_by_queue_reads_outlasts_lagging_states_on_soloist() {
+    replay_undone(Mode::Soloist, 20978, 2);
+}
+
+/// The same in a mixed playlist.
+#[test]
+fn a_started_song_named_by_queue_reads_outlasts_lagging_states_in_a_mixed_playlist() {
+    replay_undone(Mode::Mixed, 567, 9);
+}
+
 /// A song ends as a later copy of the next queued song is clicked, while
 /// the songs are still being added. The earlier copy started by itself,
 /// so the jump has not come true and still goes out.
