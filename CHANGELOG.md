@@ -3,6 +3,10 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## 1.1.4
+
+- **Find Japanese names by typing romaji.** A word in the playlist, Liked Songs, Local Files and library filters also finds the kana or kanji it spells: `kaibutsu` finds 怪物, `harujion` finds ハルジオン, and `tokyo` or `toukyou` finds 東京. Spellings like `si` and `shi`, long vowels and doubled letters count the same, and a kanji's reading changes in a compound as Japanese does (`nippon` and `nihon` both find 日本). The readings are built into the app, so nothing you type is sent anywhere.
+
 ## 1.1.3
 
 - **Now Playing view.** A new button beside **Lyrics** in the player bar opens the playing song in the right panel, as in Spotify: a large cover, the title and artists, a preview of the lyrics that follows the song, and the credits. Click the cover or title to go to the song where it plays from, the preview to open the full lyrics, and a name to open that artist. It takes the Queue's place, like Lyrics and Listening activity, and stays open the next time you start the app.
