@@ -3812,6 +3812,13 @@ fn a_started_song_named_by_queue_reads_outlasts_lagging_states_on_soloist() {
     replay_undone(Mode::Soloist, 20978, 2);
 }
 
+/// And the playlist it plays from stays with it, though a lagging state
+/// still names the album played before.
+#[test]
+fn a_started_song_named_by_queue_reads_keeps_its_playlist_over_lagging_states() {
+    replay_undone(Mode::Soloist, 89315, 3);
+}
+
 /// The same in a mixed playlist.
 #[test]
 fn a_started_song_named_by_queue_reads_outlasts_lagging_states_in_a_mixed_playlist() {

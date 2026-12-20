@@ -2797,22 +2797,31 @@ impl App {
             // report a context URI. Keep the assumed URI unless contradicted
             // by a poll taken since the request: one from before it still
             // tells the story from before, whatever device it describes.
+            // A queue read that names the started song as playing shows the
+            // start took, as it keeps the song shown: its context goes with it.
+            let queue_named = self.intent_track.as_ref().filter(|intent| {
+                // The same start: it names the song, then the context.
+                assumed.at.saturating_duration_since(intent.at) < Duration::from_secs(1)
+                    && intent
+                        .queue_named
+                        .is_some_and(|at| at.elapsed() < PUSHED_START_HOLD)
+            });
             let contradicted = self.remote.as_ref().is_some_and(|snapshot| {
                 snapshot.received_at > assumed.at
                     && snapshot.state.context.as_ref().is_some_and(|context| {
                         crate::link::canonical_context_uri(&context.uri) != assumed.uri
                     })
+                    // A poll still naming the song before, once a queue read
+                    // named the started one, lags, and its context with it.
+                    && !queue_named.is_some_and(|intent| {
+                        snapshot
+                            .state
+                            .item
+                            .as_ref()
+                            .is_some_and(|item| !self.same_recording(item.uri(), &intent.uri))
+                    })
             });
-            // A queue read that names the started song as playing shows the
-            // start took, as it keeps the song shown: its context goes with it.
-            let queue_named = !contradicted
-                && self.intent_track.as_ref().is_some_and(|intent| {
-                    // The same start: it names the song, then the context.
-                    assumed.at.saturating_duration_since(intent.at) < Duration::from_secs(1)
-                        && intent
-                            .queue_named
-                            .is_some_and(|at| at.elapsed() < PUSHED_START_HOLD)
-                });
+            let queue_named = !contradicted && queue_named.is_some();
             if held
                 || queue_named
                 || self.remote_lags_local()
