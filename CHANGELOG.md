@@ -3,6 +3,10 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## 1.1.5
+
+- **A song you start no longer flicks back to the song before** on Soloist or in a mixed playlist when Spotify's player keeps naming the old song for more than a few seconds. Once Spotify's queue says the new song plays, it stays on show, and **Playing from** keeps its playlist or album. On this computer's player, three quick starts in a row no longer show the second song for a moment when the third chooses a song again that was playing before.
+
 ## 1.1.4
 
 - **Find Japanese names by typing romaji.** A word in the playlist, Liked Songs, Local Files and library filters also finds the kana or kanji it spells: `kaibutsu` finds 怪物, `harujion` finds ハルジオン, and `tokyo` or `toukyou` finds 東京. Spellings like `si` and `shi`, long vowels and doubled letters count the same, and a kanji's reading changes in a compound as Japanese does (`nippon` and `nihon` both find 日本). The readings are built into the app, so nothing you type is sent anywhere.
