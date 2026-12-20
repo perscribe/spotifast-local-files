@@ -15748,4 +15748,89 @@ mod tests {
         );
         app.backend.shutdown();
     }
+
+    /// The account menu stays where it opened while the bar under it
+    /// shifts, here by the Now Playing view changing width as a song plays,
+    /// and goes back beside the avatar when the window takes a new size.
+    #[test]
+    fn the_account_menu_stays_put_while_the_bar_shifts() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        type Bounds = Option<(f64, f64, f64, f64)>;
+        let (ctx, mut app) = accessible_app("account-menu-steady");
+        app.show_queue_panel = false;
+        app.show_now_playing_panel = true;
+        paused_here_at(&mut app, 60_000);
+        app.local.playback = crate::player::Playback::Playing;
+        app.lyrics_uri = app.now_playing().map(|now| now.uri);
+        app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+        let name = app
+            .user
+            .as_ref()
+            .expect("the demo signs in")
+            .name()
+            .to_string();
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, size: egui::Vec2, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            output.textures_delta.clear();
+            let tree = output.platform_output.accesskit_update.expect("tree");
+            let bounds = |label: &str, menu: bool| -> Bounds {
+                tree.nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        node.label() == Some(label) && (node.role() == Role::MenuItem) == menu
+                    })
+                    .and_then(|(_, node)| node.bounds())
+                    .map(|b| (b.x0, b.y0, b.x1, b.y1))
+            };
+            let account = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(name.as_str()) && node.role() == Role::Button
+                })
+                .map(|(id, _)| *id);
+            (account, bounds(&name, false), bounds("Sign out", true))
+        };
+        let size = egui::vec2(1280.0, 800.0);
+        for _ in 0..4 {
+            frame(&mut app, size, vec![]);
+        }
+        let (account, _, _) = frame(&mut app, size, vec![]);
+        let click = accessible_action(account.expect("the avatar"), AccessibleAction::Click, None);
+        frame(&mut app, size, vec![click]);
+        let (_, avatar, opened) = frame(&mut app, size, vec![]);
+        let opened = opened.expect("the menu opened");
+        let width = app.settings.queue_width;
+        let mut moved = false;
+        for step in 0..30 {
+            app.settings.queue_width = width + [0.0, 3.0, -2.0, 5.0, -4.0][step % 5];
+            app.local.position_ms = 60_000 + step as u32 * 400;
+            let (_, now, sign_out) = frame(&mut app, size, vec![]);
+            moved |= now != avatar;
+            assert_eq!(sign_out, Some(opened), "frame {step}: the menu stayed put");
+        }
+        assert!(moved, "the avatar itself moved, so the menu was tested");
+        app.settings.queue_width = width;
+        // A new window size puts it back beside the avatar.
+        let wider = egui::vec2(1500.0, 800.0);
+        frame(&mut app, wider, vec![]);
+        let (_, avatar, sign_out) = frame(&mut app, wider, vec![]);
+        let (avatar, sign_out) = (avatar.expect("the avatar"), sign_out.expect("still open"));
+        assert!(
+            (avatar.2 - sign_out.2).abs() < 12.0,
+            "the menu's right edge {sign_out:?} lines up with the avatar {avatar:?}"
+        );
+        app.backend.shutdown();
+    }
 }

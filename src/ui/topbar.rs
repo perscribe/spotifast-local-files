@@ -66,6 +66,27 @@ pub fn least_width(ctx: &egui::Context) -> f32 {
     least_width_after(lead)
 }
 
+/// Where the open menu `menu` hangs from: `rect`, the control that opens
+/// it, as it was when the menu opened. The menu would otherwise follow the
+/// control frame by frame, and anything that nudges the bar while a song
+/// plays moved the open menu with it. A new window size takes the control's
+/// new place, since the old one may be off the window.
+fn held_anchor(ctx: &egui::Context, menu: egui::Id, rect: egui::Rect) -> egui::Rect {
+    let key = menu.with("held-anchor");
+    if !egui::Popup::is_id_open(ctx, menu) {
+        ctx.data_mut(|data| data.remove::<(egui::Rect, egui::Vec2)>(key));
+        return rect;
+    }
+    let window = ctx.content_rect().size();
+    match ctx.data(|data| data.get_temp::<(egui::Rect, egui::Vec2)>(key)) {
+        Some((held, size)) if size == window => held,
+        _ => {
+            ctx.data_mut(|data| data.insert_temp(key, (rect, window)));
+            rect
+        }
+    }
+}
+
 fn least_width_after(lead: f32) -> f32 {
     lead + SEARCH_MIN
         + RIGHT_CONTROLS_WIDTH
@@ -542,11 +563,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 theme::focus_ring(ui, &response);
                 let response = response.on_hover_text(&name);
+                let menu_id = response.id.with("account-menu");
+                let anchor = held_anchor(ui.ctx(), menu_id, response.rect);
                 fastframe_ui::Menu::new()
+                    .id(menu_id)
                     .min_width(200.0)
                     .max_width(200.0)
                     .placement(fastframe_ui::PopoverPlacement::BottomEnd)
-                    .show(&response, |menu| {
+                    .show_beside(&response, anchor, |menu| {
                         let ui = menu.ui();
                         ui.add_space(4.0);
                         // The plan sits right under the name, as one block:
