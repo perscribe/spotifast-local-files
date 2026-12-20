@@ -3920,6 +3920,14 @@ fn a_refused_next_answered_after_a_later_start_keeps_the_start() {
     replay_undone(Mode::Soloist, 1890, 17);
 }
 
+/// Two Nexts wait on Spotify while a queue read names the song Previous
+/// went back to. The skips that left before their songs were added are
+/// not yet taken back: the Nexts still on their way lead on from there.
+#[test]
+fn skips_still_unanswered_keep_the_songs_they_passed() {
+    replay(Mode::Soloist, 91930, 16);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.

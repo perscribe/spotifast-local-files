@@ -3004,6 +3004,11 @@ impl App {
         if self.skipped_to.is_empty() || seq <= self.adds_answered_read {
             return;
         }
+        // A skip Spotify has yet to answer still leads on from the song
+        // shown: the read cannot tell what those before it took.
+        if self.start_unanswered() {
+            return;
+        }
         let open = &self.pending_queue_batches;
         let answered = self.skipped_to.iter().all(|song| {
             song.write
