@@ -3970,6 +3970,16 @@ fn a_state_from_before_previous_after_its_landing_takes_no_queued_copy() {
     replay(Mode::Soloist, 33998, 9);
 }
 
+/// A click three rows down, past a song Spotify holds back under a rate
+/// limit, sends its skips once they have waited, and Spotify answers them
+/// before it takes the song. The playlist repeats the song playing, so the
+/// skips' song is named only after the song has landed: it still came too
+/// late for them, and goes back on top.
+#[test]
+fn a_song_landing_after_the_skips_were_answered_waits_on_top() {
+    replay(Mode::Soloist, 71943, 31);
+}
+
 /// Opened again with a saved queue, playback moved to a phone, and Play
 /// pressed before the phone said anything. Its first report, paused,
 /// leaves the saved queue on show, as it does when it comes before Play.

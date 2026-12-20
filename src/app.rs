@@ -1422,6 +1422,10 @@ pub struct App {
     /// The songs such a Next led to when it left before Spotify confirmed
     /// them. They wait again when another song starts.
     skipped_to: Vec<PendingQueueAdd>,
+    /// The writes of those songs that Spotify had still not answered when
+    /// a Next was answered: that Next went past them, whenever the songs
+    /// lead on to are settled.
+    skipped_late: Vec<(u64, usize)>,
     /// The queue read last asked when Spotify last answered an addition: a
     /// later read knows of every song added so far.
     adds_answered_read: u64,
@@ -2154,6 +2158,7 @@ impl App {
             pending_queue_batches: HashMap::new(),
             skips_after_adds: Vec::new(),
             skipped_to: Vec::new(),
+            skipped_late: Vec::new(),
             adds_answered_read: 0,
             jumped_past: Vec::new(),
             starts_unanswered: Vec::new(),
@@ -13192,6 +13197,9 @@ impl App {
                 if changes_song(action) {
                     self.note_start_answered();
                 }
+                if action == RemoteAction::Next && result.is_ok() {
+                    self.note_skipped_late();
+                }
                 if action == RemoteAction::Previous
                     && let Some(previous) = &mut self.previous_unknown
                     && previous.answered.is_none()
@@ -14364,6 +14372,7 @@ impl App {
     /// reached Spotify and still waits.
     fn settle_skipped_to(&mut self, playing: Option<&str>, arrived: bool) {
         let mut songs = std::mem::take(&mut self.skipped_to);
+        let skipped_late = std::mem::take(&mut self.skipped_late);
         let started = songs.iter().rposition(|song| {
             playing.is_some_and(|playing| self.same_recording(song.item.uri(), playing))
         });
@@ -14376,13 +14385,27 @@ impl App {
             let open = &self.pending_queue_batches;
             let late = song
                 .write
-                .is_some_and(|(write, _)| open.contains_key(&write));
+                .is_some_and(|write| open.contains_key(&write.0) || skipped_late.contains(&write));
             if late && Some(at) != started {
                 self.jumped_past.push((song, None));
             }
         }
         if !songs.is_empty() {
             self.take_back_additions(songs);
+        }
+    }
+
+    /// A Next is answered while songs it led to are still on their way to
+    /// Spotify: it went past them, and they land after it.
+    fn note_skipped_late(&mut self) {
+        let open = &self.pending_queue_batches;
+        let late = self.skipped_to.iter().filter_map(|song| song.write);
+        let late = late.filter(|(write, _)| open.contains_key(write));
+        let late: Vec<(u64, usize)> = late.collect();
+        for write in late {
+            if !self.skipped_late.contains(&write) {
+                self.skipped_late.push(write);
+            }
         }
     }
 
