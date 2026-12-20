@@ -3980,6 +3980,15 @@ fn a_song_landing_after_the_skips_were_answered_waits_on_top() {
     replay(Mode::Soloist, 71943, 31);
 }
 
+/// Next leaves a fresh start on the phone for a song the app cannot name,
+/// and Spotify takes long to answer it. A queue read the app accepts
+/// meanwhile names the song Next went to and the rows below it, and a click
+/// on one of them steps down from that song at once.
+#[test]
+fn a_click_while_a_next_from_a_start_waits_takes_its_rows_at_once() {
+    replay(Mode::Soloist, 4368, 16);
+}
+
 /// Opened again with a saved queue, playback moved to a phone, and Play
 /// pressed before the phone said anything. Its first report, paused,
 /// leaves the saved queue on show, as it does when it comes before Play.

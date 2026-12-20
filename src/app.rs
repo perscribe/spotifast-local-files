@@ -10272,9 +10272,16 @@ impl App {
             }
             return false;
         };
+        // A song an earlier Next left for one it could not name still shows
+        // until that Next is answered, but the rows on show are not below it:
+        // they are below the song the read naming them says plays.
+        let left = self
+            .intent_track
+            .as_ref()
+            .is_some_and(|intent| intent.left && current.as_deref() == Some(intent.uri.as_str()));
         // Right after a start only the queued songs are sure to be next.
         let anchored = match &queue.currently_playing {
-            Some(item) => current.as_deref() == Some(item.uri()),
+            Some(item) => left || current.as_deref() == Some(item.uri()),
             None => {
                 current.is_none() || Self::end_of_queued_rows(&queue.queue, &self.manual_queue) > 0
             }
