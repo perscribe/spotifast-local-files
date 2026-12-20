@@ -99,6 +99,6 @@ cargo build --locked --release
 
 [Spotifast](https://github.com/crmne/spotifast) is the work of Carmine Paolino and its contributors. This version is based on 0.18.0 and adds the local files and playlist features above. If you enjoy it, [sponsor the original author](https://github.com/sponsors/crmne).
 
-It builds on [librespot](https://github.com/librespot-org/librespot), [egui](https://www.egui.rs), [fastframe](https://fastframe.dev), the [Inter](https://rsms.me/inter/) typeface and [Lucide](https://lucide.dev) icons. The covers and local songs in the screenshots are made up.
+It builds on [librespot](https://github.com/librespot-org/librespot), [egui](https://www.egui.rs), [fastframe](https://fastframe.dev), the [Inter](https://rsms.me/inter/) typeface and [Lucide](https://lucide.dev) icons. Romaji search reads kanji with the Unicode Consortium's [Unihan database](https://www.unicode.org/reports/tr38/), © Unicode, Inc., under the [Unicode License v3](assets/readings/LICENSE-Unicode.txt). The covers and local songs in the screenshots are made up.
 
 Released under the [MIT License](LICENSE). Spotify is a trademark of Spotify AB.

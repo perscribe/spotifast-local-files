@@ -53,6 +53,7 @@ pub mod playlist_cover;
 pub mod power;
 pub mod prerelease;
 pub mod resample;
+mod romaji;
 pub mod session_reads;
 pub mod settings;
 pub mod single_instance;

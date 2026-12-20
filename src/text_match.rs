@@ -209,10 +209,11 @@ impl Query {
     /// [`fold`] or [`fold_fields`] produced.
     pub fn matches_folded(&self, haystack: &str) -> bool {
         self.is_empty()
-            || self
-                .folded
-                .split(' ')
-                .all(|word| haystack.contains(word) || contains_across_spaces(haystack, word))
+            || self.folded.split(' ').all(|word| {
+                haystack.contains(word)
+                    || contains_across_spaces(haystack, word)
+                    || crate::romaji::matches(haystack, word)
+            })
     }
 
     /// Whether every word of the query occurs in `text`.
