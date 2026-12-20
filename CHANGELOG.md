@@ -3,6 +3,10 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## 1.1.3
+
+- **Now Playing view.** A new button beside **Lyrics** in the player bar opens the playing song in the right panel, as in Spotify: a large cover, the title and artists, a preview of the lyrics that follows the song, and the credits. Click the cover or title to go to the song where it plays from, the preview to open the full lyrics, and a name to open that artist. It takes the Queue's place, like Lyrics and Listening activity, and stays open the next time you start the app.
+
 ## 1.1.2
 
 - **Songs queued just before Next no longer show twice or go missing.** A Next that reaches Spotify before the songs it skips to gives them back once Spotify lists them, a song held back by Spotify's rate limit lands ahead of songs queued after it, and a refused Next no longer undoes a song started after it.
