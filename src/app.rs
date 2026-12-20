@@ -3202,13 +3202,24 @@ impl App {
 
     /// The local engine is the playback authority. A real track change wins
     /// even when the queue's optimistic guess named a different track.
-    fn reconcile_local_track_intent(&mut self, track_changed: bool, reported: Option<&str>) {
+    ///
+    /// The engine naming the chosen song while it still loads another is
+    /// no arrival: the song chosen again plays on from before, and the
+    /// load it waits behind will name its own song first (`loading`).
+    fn reconcile_local_track_intent(
+        &mut self,
+        track_changed: bool,
+        reported: Option<&str>,
+        loading: Option<&str>,
+    ) {
         if reported.is_some_and(|uri| self.reported_late(uri)) {
             return;
         }
         let settled = self.intent_track.as_ref().is_some_and(|intent| {
             matches!(intent.confirmation, TrackConfirmation::Local)
-                && (track_changed || reported == Some(intent.uri.as_str()))
+                && (track_changed
+                    || (reported == Some(intent.uri.as_str())
+                        && loading.is_none_or(|loading| loading == intent.uri)))
         });
         if settled {
             self.intent_track = None;
@@ -5341,6 +5352,7 @@ impl App {
         self.reconcile_local_track_intent(
             track_changed,
             state.track.as_ref().map(|track| track.uri.as_str()),
+            state.loading_uri.as_deref().filter(|_| state.loading),
         );
         let held_volume = self.held_local_volume(state.volume);
         if held_volume.is_none() && state.volume != self.settings.volume {

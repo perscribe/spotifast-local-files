@@ -3818,6 +3818,14 @@ fn a_started_song_named_by_queue_reads_outlasts_lagging_states_in_a_mixed_playli
     replay_undone(Mode::Mixed, 567, 9);
 }
 
+/// Three quick starts on this computer's player choose a song again while
+/// the second still loads. The engine names the song from before as it
+/// loads, which is no arrival, so the second song's late start stays away.
+#[test]
+fn a_song_chosen_again_waits_for_its_own_load_on_the_built_in_player() {
+    replay_undone(Mode::BuiltIn, 2907, 3);
+}
+
 /// A song ends as a later copy of the next queued song is clicked, while
 /// the songs are still being added. The earlier copy started by itself,
 /// so the jump has not come true and still goes out.
