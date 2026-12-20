@@ -3079,6 +3079,13 @@ impl App {
         remote.state.item = Some(landed);
         remote.state.progress_ms = Some(0);
         remote.received_at = Instant::now();
+        if self.remote_poll_pending {
+            // A state already asked for may be older than this read, and
+            // would take the song left back as a new play: ask again.
+            self.remote_poll_seq += 1;
+            self.remote_poll_pending = false;
+            self.poll_remote_soon();
+        }
         self.on_now_playing_changed();
     }
 

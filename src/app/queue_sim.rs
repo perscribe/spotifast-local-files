@@ -3936,6 +3936,14 @@ fn a_skip_landing_on_the_next_queued_song_gives_nothing_back() {
     replay(Mode::Mixed, 74890, 12);
 }
 
+/// Previous on a song whose list is unknown, and the song ends at once. A
+/// queue read names the song that followed; a state asked before that read
+/// and answered after it does not take the old song back.
+#[test]
+fn a_state_asked_before_previous_landed_is_older_than_the_landing() {
+    replay(Mode::Soloist, 40365, 29);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.
