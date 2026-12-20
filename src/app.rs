@@ -1252,6 +1252,10 @@ pub struct App {
     /// shuffled, or from the top. Previous while it plays restarts it.
     fresh_start: Option<String>,
     previous_unknown: Option<PreviousUnknown>,
+    /// The song an unknown Previous left and the one a queue read says it
+    /// went to. Until Spotify's player state tells of that song too, a state
+    /// naming the one left tells of the moment before Previous.
+    previous_landed: Option<(String, String)>,
     /// The songs found in the local files folder, as the `spotify:local:`
     /// URIs a playlist lists them by; `None` until the folder is read.
     pub local_files: Option<(
@@ -2078,6 +2082,7 @@ impl App {
             played_row: None,
             fresh_start: None,
             previous_unknown: None,
+            previous_landed: None,
             local_files: None,
             local_file_rows: Arc::new(Vec::new()),
             local_files_revision: 0,
@@ -3076,9 +3081,11 @@ impl App {
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
+        let uri = landed.uri().to_string();
         remote.state.item = Some(landed);
         remote.state.progress_ms = Some(0);
         remote.received_at = Instant::now();
+        self.previous_landed = from.map(|from| (from, uri));
         if self.remote_poll_pending {
             // A state already asked for may be older than this read, and
             // would take the song left back as a new play: ask again.
@@ -3092,6 +3099,7 @@ impl App {
     /// Shows a user-requested track until the responsible playback surface
     /// has had a chance to report what really started.
     fn expect_track(&mut self, uri: String, position_ms: u32) {
+        self.previous_landed = None;
         let confirmation = match self.target() {
             Target::Local => TrackConfirmation::Local,
             Target::Remote(_) => TrackConfirmation::Remote {
@@ -11273,6 +11281,16 @@ impl App {
                             device.volume_percent = Some(pushed.percent);
                         }
                         self.reconcile_remote_volume(seq, state.as_ref());
+                        if let Some((left, _)) = &self.previous_landed {
+                            let named = state.as_ref().and_then(|state| state.item.as_ref());
+                            if named.is_some_and(|item| item.uri() == left) {
+                                // Spotify still tells of the moment before
+                                // Previous, which a queue read has passed.
+                                self.poll_remote_soon();
+                                return;
+                            }
+                            self.previous_landed = None;
+                        }
                         let previous_uri = self.remote.as_ref().and_then(|remote| {
                             remote
                                 .state
@@ -11461,6 +11479,13 @@ impl App {
                     return;
                 }
                 if let Ok(fetched) = &mut result {
+                    if self.previous_landed.as_ref().is_some_and(|(_, landed)| {
+                        fetched.currently_playing.as_ref().map(PlayableItem::uri)
+                            != Some(landed.as_str())
+                    }) {
+                        // The player has moved on since.
+                        self.previous_landed = None;
+                    }
                     self.take_previous_landing(seq, fetched);
                     self.take_back_skipped_past(seq, fetched);
                     self.follow_relinked_rows(fetched);
@@ -19158,6 +19183,7 @@ impl App {
                         self.expect_track(to, 0);
                     }
                     None => {
+                        self.previous_landed = None;
                         self.previous_unknown = shown
                             .filter(|_| {
                                 steps_back

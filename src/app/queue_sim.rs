@@ -3960,6 +3960,16 @@ fn a_refused_next_to_a_copy_of_the_song_playing_gives_its_row_back() {
     replay(Mode::Soloist, 89505, 23);
 }
 
+/// Previous goes back from a queued song to one the app cannot name, and a
+/// queue read says where. A player state asked after that read still tells
+/// of the moment before Previous: the song left is no new play, and a copy
+/// of it queued since still waits.
+#[test]
+fn a_state_from_before_previous_after_its_landing_takes_no_queued_copy() {
+    replay(Mode::Soloist, 87723, 9);
+    replay(Mode::Soloist, 33998, 9);
+}
+
 /// Opened again with a saved queue, playback moved to a phone, and Play
 /// pressed before the phone said anything. Its first report, paused,
 /// leaves the saved queue on show, as it does when it comes before Play.
