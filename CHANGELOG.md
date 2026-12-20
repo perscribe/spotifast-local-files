@@ -3,7 +3,7 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
-## Unreleased
+## 1.1.2
 
 - **Songs queued just before Next no longer show twice or go missing.** A Next that reaches Spotify before the songs it skips to gives them back once Spotify lists them, a song held back by Spotify's rate limit lands ahead of songs queued after it, and a refused Next no longer undoes a song started after it.
 - **Previous and Next to a song the app cannot name** now learn where they landed from Spotify's next answer, so a song queued behind it plays and leaves **Playing next**. On this computer's player, a song ending just as you jump down the queue, or as Next passes a song with a copy queued, no longer leaves a row behind or drops a later copy.
