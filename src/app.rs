@@ -14323,10 +14323,21 @@ impl App {
             let taken: Vec<&str> = rows_taken.map(PlayableItem::uri).collect();
             let copies = taken.iter().enumerate().rev().skip(1);
             let earlier = copies.filter(|(_, row)| self.same_recording(row, uri));
+            let late: Vec<&str> = jump.adds.iter().map(|add| add.item.uri()).collect();
             for (copy, _) in earlier {
                 let rest = &taken[copy + 1..];
-                if rows.len() >= rest.len() && rest.iter().zip(rows).all(|(row, read)| row == read)
-                {
+                // A song queued above the copy that was still on its way
+                // may land after the copy started, ahead of the rows after it.
+                let mut landed = rows.as_slice();
+                for song in taken[..copy].iter().filter(|row| late.contains(*row)) {
+                    if landed.first().is_some_and(|first| first == *song) {
+                        landed = &landed[1..];
+                    }
+                }
+                let follows = |read: &[String]| {
+                    read.len() >= rest.len() && rest.iter().zip(read).all(|(row, read)| row == read)
+                };
+                if follows(rows) || follows(landed) {
                     return false;
                 }
             }

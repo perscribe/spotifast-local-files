@@ -4004,6 +4004,15 @@ fn a_saved_row_clicked_on_a_phone_keeps_the_song_queued_there() {
     replay(Mode::Soloist, 38748, 16);
 }
 
+/// A click on a later copy of the playing song, past a local file still
+/// being added to the mixed queue, as an earlier copy started by itself.
+/// The file lands ahead of the rows after that copy, so the jump has not
+/// come true and still goes out.
+#[test]
+fn a_jump_past_a_song_still_being_added_goes_out_after_an_earlier_copy_starts() {
+    replay(Mode::Mixed, 12580, 22);
+}
+
 /// Opened again with a saved queue, playback moved to a phone, and Play
 /// pressed before the phone said anything. Its first report, paused,
 /// leaves the saved queue on show, as it does when it comes before Play.
