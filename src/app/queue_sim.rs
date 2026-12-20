@@ -3928,6 +3928,14 @@ fn skips_still_unanswered_keep_the_songs_they_passed() {
     replay(Mode::Soloist, 91930, 16);
 }
 
+/// A Next held behind songs being added goes out after the song it led to
+/// played by itself, and lands on the song queued after it. That song
+/// playing tells the skip's song played out: it is not queued again.
+#[test]
+fn a_skip_landing_on_the_next_queued_song_gives_nothing_back() {
+    replay(Mode::Mixed, 74890, 12);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.

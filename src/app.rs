@@ -3030,10 +3030,24 @@ impl App {
                 .intent_track
                 .as_ref()
                 .is_none_or(|intent| !self.same_recording(&intent.uri, playing));
-        if answered && listed && elsewhere {
-            let playing = playing.to_string();
-            self.settle_skipped_to(Some(&playing), false);
+        if !(answered && listed && elsewhere) {
+            return;
         }
+        // The song queued after them plays: they played out by themselves
+        // before the skips left, and the last skip went on to it. The rows
+        // listed are later copies.
+        let next_plays = self
+            .manual_queue
+            .first()
+            .is_some_and(|next| self.same_recording(next, playing));
+        let started = if next_plays {
+            self.skipped_to
+                .last()
+                .map(|song| song.item.uri().to_string())
+        } else {
+            Some(playing.to_string())
+        };
+        self.settle_skipped_to(started.as_deref(), false);
     }
 
     /// A queue read asked after an answered Previous whose song was unknown
