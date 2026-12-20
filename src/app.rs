@@ -5871,8 +5871,13 @@ impl App {
             }
             return;
         }
+        // What the device says, not a Play still on its way to it.
+        let reported_playing = self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.state.is_playing);
         if !now.local
-            && !now.playing
+            && !reported_playing
             && !self.resume_queue.is_empty()
             && (!self.targets_own_soloist()
                 || (!self.resumed && self.resume_track.as_ref() != Some(&now.uri)))

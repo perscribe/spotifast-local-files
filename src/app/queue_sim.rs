@@ -3960,6 +3960,14 @@ fn a_refused_next_to_a_copy_of_the_song_playing_gives_its_row_back() {
     replay(Mode::Soloist, 89505, 23);
 }
 
+/// Opened again with a saved queue, playback moved to a phone, and Play
+/// pressed before the phone said anything. Its first report, paused,
+/// leaves the saved queue on show, as it does when it comes before Play.
+#[test]
+fn a_paused_report_after_play_keeps_the_saved_queue() {
+    replay(Mode::Soloist, 48393, 8);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.
