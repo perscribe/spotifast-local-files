@@ -841,7 +841,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // The macOS menu bar already draws its icon black or white to match.
         RowText::new(
             gettext(locale, "Tray icon"),
-            gettext(locale, "White or black can match your panel or taskbar."),
+            if cfg!(windows) {
+                gettext(
+                    locale,
+                    "White or black can match your taskbar. Windows may hide the icon behind the arrow (^) beside the clock.",
+                )
+            } else {
+                gettext(locale, "White or black can match your panel or taskbar.")
+            },
         )
         .when(!cfg!(target_os = "macos")),
         RowText::new(start_with_computer.clone(), start_detail).when(start_available),
@@ -1011,7 +1018,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .iter()
                     .map(|(_, label)| theme::soft_button_width(ui, label))
                     .sum::<f32>()
-                    + choice_gap * (choices.len() - 1) as f32;
+                    + choice_gap * choices.len() as f32
+                    + TRAY_PREVIEW_SIZE;
                 filtered_row_sized(
                     ui,
                     &palette,
@@ -1020,19 +1028,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     &playback_rows[14],
                     choices_width,
                     |ui| {
-                        let mut choose = |ui: &mut egui::Ui, icon: TrayIcon, label: &str| {
-                            if theme::soft_button(
-                                ui,
-                                &palette,
-                                None,
-                                label,
-                                app.settings.tray_icon == icon,
-                            )
-                            .clicked()
-                                && app.settings.tray_icon != icon
+                        let picked = std::cell::Cell::new(app.settings.tray_icon);
+                        let choose = |ui: &mut egui::Ui, icon: TrayIcon, label: &str| {
+                            if theme::soft_button(ui, &palette, None, label, picked.get() == icon)
+                                .clicked()
                             {
-                                app.settings.tray_icon = icon;
-                                changed = true;
+                                picked.set(icon);
                             }
                         };
                         if ui.available_width() >= choices_width {
@@ -1042,14 +1043,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 for (icon, label) in choices.iter().rev() {
                                     choose(ui, *icon, label);
                                 }
+                                tray_icon_preview(ui, &palette, locale, picked.get());
                             });
                         } else {
                             ui.with_layout(Layout::top_down(Align::Max), |ui| {
                                 ui.spacing_mut().item_spacing.y = choice_gap;
+                                tray_icon_preview(ui, &palette, locale, picked.get());
                                 for (icon, label) in &choices {
                                     choose(ui, *icon, label);
                                 }
                             });
+                        }
+                        if picked.get() != app.settings.tray_icon {
+                            app.settings.tray_icon = picked.get();
+                            changed = true;
                         }
                     },
                 );
@@ -2931,9 +2938,109 @@ fn eq_curve(ui: &mut egui::Ui, palette: &Palette, settings: &crate::eq::EqSettin
     }
 }
 
+/// How big the Tray icon setting's preview is, in points.
+const TRAY_PREVIEW_SIZE: f32 = 28.0;
+
+/// The tray icon as the Tray icon setting makes it, on a chip the colour of
+/// a taskbar in the app's theme. The real icon is often out of sight, under
+/// the taskbar's overflow arrow on Windows, so a change shows here at once.
+fn tray_icon_preview(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+    choice: crate::settings::TrayIcon,
+) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::splat(TRAY_PREVIEW_SIZE), egui::Sense::hover());
+    let pixels = (20.0 * ui.ctx().pixels_per_point()).round().max(16.0) as usize;
+    let id = egui::Id::unique(("tray-icon-preview", tray_preview_key(choice), pixels));
+    let texture = ui
+        .ctx()
+        .data(|data| data.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let rgba = tray_preview_rgba(choice, pixels);
+            let image = egui::ColorImage::from_rgba_unmultiplied([pixels, pixels], &rgba);
+            let texture =
+                ui.ctx()
+                    .load_texture("tray-icon-preview", image, egui::TextureOptions::LINEAR);
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(id, texture.clone()));
+            texture
+        });
+    if ui.is_rect_visible(rect) {
+        let taskbar = if palette.dark {
+            egui::Color32::from_rgb(32, 32, 32)
+        } else {
+            egui::Color32::from_rgb(238, 238, 238)
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), taskbar);
+        let icon = egui::Rect::from_center_size(rect.center(), Vec2::splat(20.0));
+        ui.painter().image(
+            texture.id(),
+            icon,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    response.on_hover_text(gettext(locale, "How the icon looks in the taskbar"));
+}
+
+/// Tells the preview's cached textures apart.
+fn tray_preview_key(choice: crate::settings::TrayIcon) -> u8 {
+    use crate::settings::TrayIcon;
+    match choice {
+        TrayIcon::Colour => 0,
+        TrayIcon::White => 1,
+        TrayIcon::Black => 2,
+    }
+}
+
+/// The preview's pixels: the app's icon for Colour, and for White or Black
+/// the tray's template shape painted in that colour, as the tray paints it.
+fn tray_preview_rgba(choice: crate::settings::TrayIcon, size: usize) -> Vec<u8> {
+    use crate::settings::TrayIcon;
+    let paint = match choice {
+        TrayIcon::Colour => return crate::util::app_icon_rgba(size),
+        TrayIcon::White => [255, 255, 255],
+        TrayIcon::Black => [0, 0, 0],
+    };
+    let mut rgba = crate::util::tray_template_rgba(size);
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel[..3].copy_from_slice(&paint);
+    }
+    rgba
+}
+
 #[cfg(test)]
 mod tests {
     use super::{RELEASE_NOTES_URL, RowText, row_matches, section_matches};
+
+    /// The Tray icon setting's preview changes with the choice: the app's
+    /// own colours, or its tray shape all in white or all in black, as the
+    /// tray paints it.
+    #[test]
+    fn the_tray_icon_preview_follows_the_choice() {
+        use crate::settings::TrayIcon;
+        let preview = |choice| super::tray_preview_rgba(choice, 32);
+        let (colour, white, black) = (
+            preview(TrayIcon::Colour),
+            preview(TrayIcon::White),
+            preview(TrayIcon::Black),
+        );
+        assert_ne!(colour, white);
+        assert_ne!(white, black);
+        let shape = |rgba: &[u8]| rgba.chunks(4).map(|pixel| pixel[3]).collect::<Vec<_>>();
+        assert_eq!(shape(&white), shape(&black), "the same shape in both");
+        assert!(
+            shape(&white).iter().any(|alpha| *alpha > 0),
+            "something shows"
+        );
+        for (white, black) in white.chunks(4).zip(black.chunks(4)) {
+            assert_eq!(&white[..3], &[255, 255, 255]);
+            assert_eq!(&black[..3], &[0, 0, 0]);
+        }
+    }
 
     /// macOS has a menu bar where Linux and Windows have a tray, and the
     /// start-up choices say so (#1006).
