@@ -3219,7 +3219,18 @@ impl App {
     fn reconcile_remote_track_intent(&mut self, poll: u64, reported: Option<&str>) {
         let unanswered = self.start_unanswered();
         let held = self.skips_after_adds.iter().any(HeldCommand::skips);
+        // A skip to a copy of the song it left: before its answer, a report
+        // naming that song speaks of the copy before.
+        let copy_of_left = unanswered
+            && self.intent_track.as_ref().is_some_and(|intent| {
+                let left = self
+                    .rows_taken
+                    .last()
+                    .and_then(|taken| taken.playing.as_ref());
+                left.is_some_and(|left| self.same_recording(left.uri(), &intent.uri))
+            });
         let arrived = !held
+            && !copy_of_left
             && self.intent_track.as_ref().is_some_and(|intent| {
                 !intent.left
                     && reported.is_some_and(|reported| self.same_recording(reported, &intent.uri))

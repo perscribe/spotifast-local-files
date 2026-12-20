@@ -3952,6 +3952,14 @@ fn next_on_from_a_queued_song_leaves_it_played() {
     replay(Mode::Soloist, 59283, 17);
 }
 
+/// Next to a queued copy of the song playing, refused by the phone. A state
+/// naming that song before the refusal speaks of the copy before, so the
+/// refused Next still gives its row back.
+#[test]
+fn a_refused_next_to_a_copy_of_the_song_playing_gives_its_row_back() {
+    replay(Mode::Soloist, 89505, 23);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.
