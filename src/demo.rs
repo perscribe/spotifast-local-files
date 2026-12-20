@@ -15836,6 +15836,7 @@ mod tests {
 
     /// The stream badge names what Soloist plays, marks a stream below the
     /// Audio quality setting, and a click on it opens that setting.
+    #[cfg(feature = "demo")]
     #[test]
     fn the_stream_badge_opens_the_audio_quality_setting() {
         use egui::accesskit::{Action as AccessibleAction, Role};
