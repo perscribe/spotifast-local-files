@@ -857,6 +857,70 @@ pub fn autostart() -> fastframe_autostart::Autostart {
     fastframe_autostart::Autostart::new("spotifast", "Spotifast")
 }
 
+/// The program a Windows Run value starts: the quoted path, or the text
+/// before the first space when it is not quoted.
+pub(crate) fn run_value_program(command: &str) -> &str {
+    let command = command.trim_start();
+    match command.strip_prefix('"') {
+        Some(quoted) => quoted
+            .split_once('"')
+            .map_or(quoted, |(program, _)| program),
+        None => command
+            .split_once(char::is_whitespace)
+            .map_or(command, |(program, _)| program),
+    }
+}
+
+/// How the login registration should be made again: as it is, when it is on
+/// but the program it starts is gone. Installing elsewhere or replacing the
+/// copy that registered left Windows starting a file that no longer exists,
+/// while Settings still showed the setting as on.
+pub(crate) fn autostart_repair(
+    registered: Option<fastframe_autostart::Start>,
+    program_exists: bool,
+) -> Option<fastframe_autostart::Start> {
+    registered.filter(|_| !program_exists)
+}
+
+/// Whether the program Spotifast's Run value names exists. Without a value,
+/// or off Windows, there is nothing to repair.
+#[cfg(windows)]
+fn autostart_program_exists() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let value = wide("Spotifast");
+    let mut buffer = vec![0u16; 1024];
+    let mut bytes = u32::try_from(buffer.len() * 2).unwrap_or(u32::MAX);
+    // SAFETY: NUL-terminated UTF-16 names, and a buffer of `bytes` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return true;
+    }
+    let units = buffer
+        .iter()
+        .take_while(|unit| **unit != 0)
+        .copied()
+        .collect::<Vec<_>>();
+    let command = String::from_utf16_lossy(&units);
+    std::path::Path::new(run_value_program(&command)).exists()
+}
+
+#[cfg(not(windows))]
+fn autostart_program_exists() -> bool {
+    true
+}
+
 pub enum Command {
     Soloist {
         enabled: bool,
@@ -2551,7 +2615,22 @@ impl Worker {
                     tokio::task::spawn_blocking(move || {
                         let autostart = autostart();
                         let result = match request {
-                            AutostartRequest::Read => Ok(autostart.state()),
+                            AutostartRequest::Read => {
+                                let state = autostart.state();
+                                // A development build never moves it onto
+                                // itself, out of target/.
+                                match autostart_repair(state.start(), autostart_program_exists())
+                                    .filter(|_| !cfg!(debug_assertions))
+                                {
+                                    Some(start) => autostart.set(Some(start)).or_else(|error| {
+                                        log::warn!(
+                                            "couldn't repair the login registration: {error}"
+                                        );
+                                        Ok(state)
+                                    }),
+                                    None => Ok(state),
+                                }
+                            }
                             AutostartRequest::Set(start) => {
                                 autostart.set(start).map_err(|error| error.to_string())
                             }
@@ -11447,6 +11526,37 @@ mod cover_routing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The program a Run value starts, quoted or not, with its arguments
+    /// left out.
+    #[test]
+    fn a_run_value_names_its_program() {
+        assert_eq!(
+            run_value_program(r#""C:\Program Files\Spotifast\spotifast.exe" --start-hidden"#),
+            r"C:\Program Files\Spotifast\spotifast.exe"
+        );
+        assert_eq!(
+            run_value_program(r"C:\Apps\spotifast.exe --start-hidden"),
+            r"C:\Apps\spotifast.exe"
+        );
+        assert_eq!(
+            run_value_program(r"  C:\Apps\spotifast.exe"),
+            r"C:\Apps\spotifast.exe"
+        );
+        assert_eq!(run_value_program(r#""C:\unterminated"#), r"C:\unterminated");
+    }
+
+    /// The login registration is made again, the same way, only when it is
+    /// on and the program it starts is gone.
+    #[test]
+    fn a_login_registration_to_a_missing_program_is_made_again() {
+        use fastframe_autostart::Start;
+        for start in [Start::Window, Start::Hidden] {
+            assert_eq!(autostart_repair(Some(start), false), Some(start));
+            assert_eq!(autostart_repair(Some(start), true), None);
+        }
+        assert_eq!(autostart_repair(None, false), None);
+    }
 
     #[tokio::test]
     async fn soloist_without_a_playback_login_can_still_use_old_spotify_lyrics() {
