@@ -5270,9 +5270,11 @@ impl App {
             && state.loading_uri != self.local.loading_uri
             && let Some(uri) = &state.loading_uri
             && self.manual_queue.first() == Some(uri)
+            && self.local_jump_row(uri, state.loading_from_queue).is_none()
         {
             // The engine took this song from the queue: its addition landed.
-            // It may be skipped before it is ever heard.
+            // It may be skipped before it is ever heard. A row a jump here
+            // removes is an earlier copy, and a later one still waits.
             self.pending_queue_adds
                 .retain(|addition| addition.manual_index != 0);
         }
@@ -5854,14 +5856,10 @@ impl App {
         // A song ended as a jump here was on its way, and the player took a
         // row the jump removes, the rows before it removed already: the jump
         // took that row, its removal will miss, and its song is still to come.
-        let jump_row = (now.local && self.local.from_queue == Some(true))
-            .then(|| self.local_jump_rows.iter().position(|row| *row == now.uri))
-            .flatten()
-            .filter(|_| {
-                self.queue_start_pending
-                    .as_ref()
-                    .is_some_and(|start| start.uri.as_deref() != Some(now.uri.as_str()))
-            });
+        let jump_row = now
+            .local
+            .then(|| self.local_jump_row(&now.uri, self.local.from_queue == Some(true)))
+            .flatten();
         if let Some(row) = jump_row {
             self.local_jump_rows.drain(..=row);
         } else if now.local {
@@ -10245,6 +10243,19 @@ impl App {
         self.note_queue_start(Some(uri.clone()));
         self.expect_track(uri, 0);
         true
+    }
+
+    /// Where a song this computer's player took from its queue stands among
+    /// the rows a jump here removes, when it is one of them and not the
+    /// jump's own song. A song ended as the jump was on its way, the jump
+    /// took that row, and its removal will miss.
+    fn local_jump_row(&self, uri: &str, from_queue: bool) -> Option<usize> {
+        if !from_queue {
+            return None;
+        }
+        let row = self.local_jump_rows.iter().position(|row| row == uri)?;
+        let start = self.queue_start_pending.as_ref()?;
+        (start.uri.as_deref() != Some(uri)).then_some(row)
     }
 
     /// Notes that the list on show already stands after this start.

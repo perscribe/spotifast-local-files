@@ -3863,6 +3863,14 @@ fn a_queued_copy_a_skip_chose_takes_no_other_row_when_it_plays() {
     replay(Mode::BuiltIn, 3223, 5);
 }
 
+/// A song ends as a jump goes to this computer's player, which loads a row
+/// the jump removes. A copy of that song queued after the jump has not
+/// reached the player yet, and still waits.
+#[test]
+fn a_row_a_jump_removes_that_loads_as_a_song_ends_leaves_a_later_copy_waiting() {
+    replay(Mode::BuiltIn, 76475, 19);
+}
+
 /// Play next while the songs saved at close still wait to come back. They
 /// become songs queued here, behind the new one, and reach the player in
 /// that order.
