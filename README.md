@@ -65,7 +65,19 @@ The check beside a song lists Liked Songs and your playlists. Tick where it belo
   <img src=".github/assets/save-in-light.webp" alt="The Save in checklist open beside a song" width="100%">
 </picture></p>
 
-There is also a sleep timer, undo for songs you remove from a playlist, and search that finds *Beyoncé* when you type `beyonce`. The rest is Spotifast: lyrics, Spotify Connect, light and dark themes, a Winamp-style mini player and MilkDrop visuals.
+### Now Playing, as in Spotify
+
+The button beside **Lyrics** in the player bar opens the playing song in the right panel: a large cover, the lyrics following along, and the credits. Click the cover or title to go to where the song plays from, or the lyrics to open them in full.
+
+<p><img src="docs/assets/images/v1.1.3-now-playing.png" alt="The Now Playing view in the right panel: the cover, the song's title and artist, a lyrics preview and the credits" width="100%"></p>
+
+### Find Japanese names by typing romaji
+
+Type `kaibutsu` in a playlist, Liked Songs, Local Files or library filter and it finds 怪物; `tokyo` or `toukyou` finds 東京, and `nihon` or `nippon` finds 日本. The kanji readings are built into the app, so nothing you type is sent anywhere.
+
+<p><img src="docs/assets/images/v1.1.4-romaji.png" alt="A playlist filtered by the word hikari, showing songs whose names are written in kanji and kana" width="100%"></p>
+
+There is also a sleep timer, undo for songs you remove from a playlist, and search that finds *Beyoncé* when you type `beyonce`. Artist, song and album names show in your language as Spotify translates them, lyrics light up line by line, or word by word when they are timed that way. The rest is Spotifast: Spotify Connect, light and dark themes, a Winamp-style mini player and MilkDrop visuals.
 
 ## First start
 

@@ -704,6 +704,15 @@ resume playback directly from the notch.
 To turn on the notch overlay, check **MacBook notch widget** in
 Settings under **Playback on this computer**.
 
+## Now Playing view
+
+The button beside **Lyrics** in the player bar opens the playing song in the
+right panel, as in Spotify: a large cover, the title and artists, a preview of
+the lyrics that follows the song, and the credits. Click the cover or title to
+go to the song where it plays from, the preview to open the full lyrics, and a
+name to open that artist. It takes the queue's place, like Lyrics and Listening
+activity, and stays open the next time you start the app.
+
 ## Where the music is playing from
 
 Above the current song, the queue panel says what it is playing from: the
