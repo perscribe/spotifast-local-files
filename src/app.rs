@@ -5843,8 +5843,13 @@ impl App {
         self.session_dirty = true;
         // The song that played, started again by this computer's player
         // from the queue: a queued copy of the song a skip passed, not a
-        // late word of the play before.
-        let fresh = now.local && same_uri && new_occurrence && self.local.from_queue == Some(true);
+        // late word of the play before. A copy a skip here chose took its
+        // row with the skip.
+        let fresh = now.local
+            && same_uri
+            && new_occurrence
+            && self.local.from_queue == Some(true)
+            && !self.local_skip_rows.contains(&now.uri);
         let late = !fresh && self.reported_late(&now.uri);
         // A song ended as a jump here was on its way, and the player took a
         // row the jump removes, the rows before it removed already: the jump

@@ -3855,6 +3855,14 @@ fn a_skip_replaced_as_it_loads_takes_no_other_row() {
     replay(Mode::BuiltIn, 1604, 7);
 }
 
+/// A click on the queue's first row, a copy of the playing song, sends
+/// Next to this computer's player, and the app takes the row at once.
+/// When the copy plays, it takes no other row.
+#[test]
+fn a_queued_copy_a_skip_chose_takes_no_other_row_when_it_plays() {
+    replay(Mode::BuiltIn, 3223, 5);
+}
+
 /// Play next while the songs saved at close still wait to come back. They
 /// become songs queued here, behind the new one, and reach the player in
 /// that order.
