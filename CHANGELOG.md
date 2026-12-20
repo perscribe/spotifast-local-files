@@ -3,6 +3,13 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## 1.1.6
+
+- **The account menu stays still.** The menu under your picture at the top right no longer moves around while it is open; it stays where it opened until you close it or resize the window.
+- **The Tray icon setting shows its result.** A preview beside **Colour**, **White** and **Black** shows the icon as you choose, since Windows often keeps the real one behind the arrow (^) beside the clock.
+- **The quality badge says what it means.** Hovering `Vorbis 160` now starts with "Playing as Vorbis, 160 kbit/s". When Spotify plays lower than your **Audio quality** setting, the badge carries an info mark, and clicking the badge opens that setting.
+- **Start with your computer keeps working after the app moves.** If Windows was set to start a copy of Spotifast that no longer exists, the app now registers itself again in its place.
+
 ## 1.1.5
 
 - **A song you start no longer flicks back to the song before** on Soloist or in a mixed playlist when Spotify's player keeps naming the old song for more than a few seconds. Once Spotify's queue says the new song plays, it stays on show, and **Playing from** keeps its playlist or album. On this computer's player, three quick starts in a row no longer show the second song for a moment when the third chooses a song again that was playing before.

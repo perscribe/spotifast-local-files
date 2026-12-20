@@ -179,9 +179,11 @@ The badge in the player bar shows the codec Soloist reports for the playing
 song with its bit depth and sample rate, such as `FLAC 24/44.1`, or the
 bitrate for a lossy stream, such as `Vorbis 160`. Lossless shows in the accent
 colour. The bit depth follows from Spotify's quality tier and the file's
-bitrate. Hovering the badge lists the bitrate, the quality tier, the decoded
-and output formats and whether normalization is on, and notes a song that
-plays below the chosen **Audio quality**. It appears only while
+bitrate. Hovering the badge says in words what plays, such as "Playing as Vorbis,
+160 kbit/s", then lists the bitrate, the quality tier, the decoded and output
+formats and whether normalization is on. A song that plays below the chosen
+**Audio quality** has an info mark on the badge and a note in the tooltip.
+Clicking the badge opens Settings on **Audio quality**. It appears only while
 Soloist on this computer plays, and gives way first in a narrow window.
 
 Its
