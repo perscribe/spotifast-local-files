@@ -9362,9 +9362,24 @@ impl App {
                 && index >= self.queued_rows_len()
             {
                 // A row of the playlist: it carries on from there, and the
-                // rows above, queued ones too, are skipped.
+                // rows above, queued ones too, are skipped. Songs queued to
+                // another device are in its own queue, though, which a play
+                // there keeps: they stay on top.
+                let elsewhere = !self.manual_queue.is_empty()
+                    && matches!(self.target(), Target::Remote(_))
+                    && !self.targets_own_soloist();
+                let kept = match &mut self.queue {
+                    Loadable::Loaded(queue) if elsewhere => {
+                        let queued = Self::end_of_queued_rows(&queue.queue, &self.manual_queue);
+                        queue.queue.drain(..queued).collect()
+                    }
+                    _ => Vec::new(),
+                };
                 self.forget_saved_queue();
-                self.take_remembered_row(index);
+                self.take_remembered_row(index - kept.len());
+                if let Loadable::Loaded(queue) = &mut self.queue {
+                    queue.queue.splice(0..0, kept);
+                }
                 self.resume_last();
                 return;
             }

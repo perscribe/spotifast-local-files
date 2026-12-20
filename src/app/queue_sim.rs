@@ -2940,6 +2940,8 @@ impl<'a> Session<'a> {
                     // A row of the old playlist, clicked before the new one
                     // is listed, names nothing the player can look for.
                     self.unclaimed |= !alone && self.unsure_rows() && index >= queued;
+                    let on_phone = self.app.target() == Target::Remote(Some(PHONE.into()));
+                    let phone_holds = on_phone && !self.app.manual_queue.is_empty();
                     self.apply(Action::PlayFromRow {
                         context: RowContext::Queue,
                         uri: rows[index].into(),
@@ -2948,7 +2950,11 @@ impl<'a> Session<'a> {
                     if alone {
                         // Those still on their way come after all.
                         self.unclaimed |= self.adding();
-                        self.wanted.clear();
+                        // Those queued on the phone are in its queue, which
+                        // a play there keeps.
+                        if !phone_holds {
+                            self.wanted.clear();
+                        }
                         self.plain_rows = rows[index..].to_vec();
                     } else if self.shown().is_some_and(|now| now != rows) {
                         let skipped = mine(&rows[..=index]).len().min(self.wanted.len());
@@ -3987,6 +3993,15 @@ fn a_song_landing_after_the_skips_were_answered_waits_on_top() {
 #[test]
 fn a_click_while_a_next_from_a_start_waits_takes_its_rows_at_once() {
     replay(Mode::Soloist, 4368, 16);
+}
+
+/// Opened again with a saved queue, playback moved to a phone, a song
+/// queued there, and a row of the saved playlist clicked before the phone
+/// answered the addition. The phone keeps its queue when the playlist
+/// starts, so the song stays on top of Playing next.
+#[test]
+fn a_saved_row_clicked_on_a_phone_keeps_the_song_queued_there() {
+    replay(Mode::Soloist, 38748, 16);
 }
 
 /// Opened again with a saved queue, playback moved to a phone, and Play
