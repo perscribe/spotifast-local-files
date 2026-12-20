@@ -3225,6 +3225,7 @@ impl App {
                     && reported.is_some_and(|reported| self.same_recording(reported, &intent.uri))
             });
         let mut settled = false;
+        let mut passed = arrived;
         let mut recheck = false;
         if let Some(intent) = &mut self.intent_track
             && let TrackConfirmation::Remote {
@@ -3247,6 +3248,9 @@ impl App {
             let left = intent.left && !unanswered;
             if arrived || left || (*mismatches > 0 && waited) {
                 settled = true;
+                // Next went on from its song, so the skips before reached
+                // it: their songs played.
+                passed |= left && !(*mismatches > 0 && waited);
             } else {
                 *after_poll = poll;
                 *mismatches += u8::from(!unanswered);
@@ -3255,8 +3259,8 @@ impl App {
         }
         if settled {
             self.intent_track = None;
-            self.settle_skipped_to(reported, arrived);
-            self.settle_rows_taken(reported, arrived);
+            self.settle_skipped_to(reported, passed);
+            self.settle_rows_taken(reported, passed);
         } else if recheck {
             self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
         }

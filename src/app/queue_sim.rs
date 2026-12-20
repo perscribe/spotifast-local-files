@@ -3944,6 +3944,14 @@ fn a_state_asked_before_previous_landed_is_older_than_the_landing() {
     replay(Mode::Soloist, 40365, 29);
 }
 
+/// Next to a queued song, then Next again with nothing known after it. Once
+/// Spotify answers, the queued song counts as played, not as a song still
+/// to come.
+#[test]
+fn next_on_from_a_queued_song_leaves_it_played() {
+    replay(Mode::Soloist, 59283, 17);
+}
+
 /// A song ends just as this computer's player is told to rebuild its
 /// queue. The old queue's head starts, and the rebuild puts it back; the
 /// app rebuilds once more after the start, so no copy is left over.
