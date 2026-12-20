@@ -1335,6 +1335,10 @@ pub struct App {
     /// The song this computer's player last took out of its own queue to
     /// load, until a song starts.
     queue_head_loading: Option<String>,
+    /// Queued songs whose rows a skip or jump sent to this computer's
+    /// player took already, in order, until its song or a start sent here
+    /// after it starts.
+    local_skip_rows: Vec<String>,
     pub playlist_busy: bool,
     pub quit_requested: bool,
     /// Wheel step, Linux touchpad scale and glide, and the axis a gesture
@@ -2108,6 +2112,7 @@ impl App {
             queue_start_pending: None,
             local_jump_rows: Vec::new(),
             queue_head_loading: None,
+            local_skip_rows: Vec::new(),
             playlist_busy: false,
             quit_requested: false,
             scrolling: fastframe_scroll::Scrolling::default(),
@@ -5037,6 +5042,7 @@ impl App {
         self.local_transfer_sequence = None;
         self.queue_start_pending = None;
         self.queue_head_loading = None;
+        self.local_skip_rows.clear();
         self.local_jump_rows.clear();
         self.pending_album_queues.clear();
         self.pending_playlist_fetches.clear();
@@ -5354,8 +5360,13 @@ impl App {
         }
         if track_changed {
             let started = self.local.track.as_ref().map(|track| track.uri.clone());
-            self.take_queue_head_replaced(started.as_deref());
+            let own_start = self
+                .queue_start_pending
+                .as_ref()
+                .is_some_and(|start| started.is_some() && start.uri == started);
+            self.take_queue_head_replaced(started.as_deref(), own_start);
             self.on_now_playing_changed();
+            self.settle_local_skip_rows(started.as_deref(), own_start);
         }
         if reconnected {
             self.replay_queued_play();
@@ -9416,6 +9427,7 @@ impl App {
             }
         }
         self.expect_track(uri.clone(), 0);
+        self.note_local_skip_row(&uri);
         self.note_queue_start(Some(uri.clone()));
         let mut row = skips - 1;
         if let Some(mut taken) = taken {
@@ -10191,6 +10203,7 @@ impl App {
             {
                 self.note_started_rows(std::slice::from_ref(&uri));
                 self.consume_manual_queue_head(&uri);
+                self.note_local_skip_row(&uri);
                 self.note_queue_start(Some(uri.clone()));
                 self.expect_track(uri, 0);
                 return true;
@@ -10223,6 +10236,7 @@ impl App {
         }
         self.note_started_rows(std::slice::from_ref(&uri));
         self.consume_manual_queue_head(&uri);
+        self.note_local_skip_row(&uri);
         self.note_queue_start(Some(uri.clone()));
         self.expect_track(uri, 0);
         true
@@ -10306,27 +10320,34 @@ impl App {
     }
 
     /// This computer's player loads the next queued song by itself, as a
-    /// song ends, taking it out of its queue.
+    /// song ends, taking it out of its queue. A skip or jump sent from here
+    /// to a queued song took its row already, and the song it loads instead
+    /// of one taken before has no row to take either.
     fn note_queue_head_loading(&mut self, state: &LocalState) {
         if let Some(uri) = state.loading_uri.as_deref()
             && state.loading_from_queue
             && self.local.loading_uri.as_deref() != Some(uri)
         {
-            self.queue_head_loading = Some(uri.to_string());
+            let skipped = self.local_skip_rows.iter().any(|row| row == uri);
+            self.queue_head_loading = (!skipped).then(|| uri.to_string());
+        }
+    }
+
+    /// Notes a queued song whose row a skip or jump to this computer's
+    /// player has just taken.
+    fn note_local_skip_row(&mut self, uri: &str) {
+        if matches!(self.target(), Target::Local) {
+            self.local_skip_rows.push(uri.to_string());
         }
     }
 
     /// A start sent here landed just as a song ended, after the player took
     /// the next queued song to load it: the start replaced that song, which
     /// left the player's queue all the same. Previous puts it back instead.
-    fn take_queue_head_replaced(&mut self, started: Option<&str>) {
+    fn take_queue_head_replaced(&mut self, started: Option<&str>, own_start: bool) {
         let Some(loading) = self.queue_head_loading.take() else {
             return;
         };
-        let own_start = self
-            .queue_start_pending
-            .as_ref()
-            .is_some_and(|start| started.is_some() && start.uri.as_deref() == started);
         if !own_start
             || started == Some(loading.as_str())
             || !matches!(self.target(), Target::Local)
@@ -10340,6 +10361,21 @@ impl App {
             && let Loadable::Loaded(queue) = &mut self.queue
         {
             queue.queue.remove(0);
+        }
+    }
+
+    /// A song started on this computer's player. A skip that started it is
+    /// done, and a start sent here after every skip took their place. Skips
+    /// sent after the song that starts are still on their way.
+    fn settle_local_skip_rows(&mut self, started: Option<&str>, own_start: bool) {
+        let skipped = self
+            .local_skip_rows
+            .iter()
+            .position(|row| Some(row.as_str()) == started);
+        if let Some(at) = skipped {
+            self.local_skip_rows.drain(..=at);
+        } else if own_start {
+            self.local_skip_rows.clear();
         }
     }
 

@@ -3844,6 +3844,17 @@ fn a_queued_song_loaded_as_a_start_lands_leaves_the_queue() {
     replay(Mode::BuiltIn, 29176, 6);
 }
 
+/// Next sends this computer's player to the next queued song, whose row
+/// the app takes at once, and a start lands as it loads. That song is gone
+/// with its row already: a later copy of it stays queued. Nor does the
+/// player's next song, which it loads in place of one a song's end took,
+/// take a row.
+#[test]
+fn a_skip_replaced_as_it_loads_takes_no_other_row() {
+    replay(Mode::BuiltIn, 13387, 21);
+    replay(Mode::BuiltIn, 1604, 7);
+}
+
 /// Play next while the songs saved at close still wait to come back. They
 /// become songs queued here, behind the new one, and reach the player in
 /// that order.
