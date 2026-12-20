@@ -15833,4 +15833,31 @@ mod tests {
         );
         app.backend.shutdown();
     }
+
+    /// The stream badge names what Soloist plays, marks a stream below the
+    /// Audio quality setting, and a click on it opens that setting.
+    #[test]
+    fn the_stream_badge_opens_the_audio_quality_setting() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("stream-badge");
+        apply_flags(&mut app, None, Some("soloist-playing"));
+        if let Some(stream) = app.soloist_streams.last_mut() {
+            stream.codec = "vorbis".into();
+            stream.bitrate = 160_000;
+            stream.average_bitrate = 0;
+        }
+        app.open(Page::Home);
+        accessible_frame(&ctx, &mut app, vec![]);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let badge = accessible_node(&tree, "Vorbis 160", Role::Button);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![accessible_action(badge, AccessibleAction::Click, None)],
+        );
+        accessible_frame(&ctx, &mut app, vec![]);
+        assert!(matches!(app.page(), Page::Settings));
+        assert_eq!(settings_filter(&ctx), "Audio quality");
+        app.backend.shutdown();
+    }
 }

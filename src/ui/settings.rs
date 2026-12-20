@@ -250,6 +250,13 @@ fn setting_slider<N: egui::emath::Numeric>(
 pub(crate) fn clear_search(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<String>(egui::Id::unique(SETTINGS_FILTER_ID)));
 }
+
+/// Opens the search on `text`, so a control elsewhere that leads here lands
+/// on the rows it is about.
+pub(crate) fn search_for(ctx: &egui::Context, text: &str) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(SETTINGS_FILTER_ID), text.to_owned()));
+}
+
 const PROXY_DIRTY_ID: &str = "proxy-settings-dirty";
 
 /// A frame-rate dial: 30, 60, the screen's rate once known, the current rate

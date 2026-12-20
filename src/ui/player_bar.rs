@@ -1201,7 +1201,12 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     if fits(ui) || app.sleep_timer.is_some() {
         sleep_timer(app, ui);
     }
-    stream_badge(app, ui, now, transport_right);
+    if stream_badge(app, ui, now, transport_right) {
+        // Opens on the rows that choose it, Soloist's and the built-in
+        // player's.
+        super::settings::search_for(ui.ctx(), &gettext(app.locale, "Audio quality"));
+        app.actions.push(Action::Open(Page::Settings));
+    }
 }
 
 /// The sleep timer's button, lit while a timer runs, with its menu of
@@ -1279,10 +1284,22 @@ fn sleep_timer(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-fn stream_badge(app: &App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_right: f32) {
+/// The badge naming the stream Soloist plays, such as "Vorbis 160". It
+/// carries an info mark when Spotify plays lower than the Audio quality
+/// setting, and a click opens that setting. Returns whether it was clicked.
+fn stream_badge(
+    app: &App,
+    ui: &mut egui::Ui,
+    now: Option<&NowPlaying>,
+    transport_right: f32,
+) -> bool {
     let Some(stream) = now.and_then(|now| app.soloist_stream(&now.uri)) else {
-        return;
+        return false;
     };
+    let lower = app
+        .settings
+        .soloist_level()
+        .is_some_and(|level| stream.below(level));
     let palette = app.palette;
     let colour = if stream.lossless() {
         palette.accent
@@ -1292,27 +1309,52 @@ fn stream_badge(app: &App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transpor
     let font = theme::semibold(12.0);
     let galley = ui.painter().layout_no_wrap(stream.label(), font, colour);
     let padding = vec2(6.0, 2.0);
-    let size = galley.size() + padding * 2.0;
+    let mark = if lower { STREAM_MARK + 4.0 } else { 0.0 };
+    let size = galley.size() + padding * 2.0 + vec2(mark, 0.0);
     let left = ui.min_rect().left() - ui.spacing().item_spacing.x - size.x;
     if left - transport_right < TRANSPORT_GAP {
-        return;
+        return false;
     }
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let name = stream.label();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    let stroke = if response.hovered() {
+        palette.text
+    } else {
+        colour
+    };
     let painter = ui.painter();
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, colour),
+        egui::Stroke::new(1.0, stroke),
         egui::StrokeKind::Inside,
     );
     painter.galley(rect.min + padding, galley, colour);
-    response.on_hover_text(stream_detail(
+    if lower {
+        let at = Rect::from_center_size(
+            pos2(
+                rect.right() - padding.x - STREAM_MARK / 2.0,
+                rect.center().y,
+            ),
+            Vec2::splat(STREAM_MARK),
+        );
+        theme::paint_icon(ui, Icon::Info, at, STREAM_MARK, colour);
+    }
+    let detail = stream_detail(
         app.locale,
         stream,
         app.settings.soloist_normalize,
         app.settings.soloist_level(),
-    ));
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(detail)
+        .clicked()
 }
+
+/// How big the badge's info mark is.
+const STREAM_MARK: f32 = 11.0;
 
 fn stream_detail(
     locale: crate::i18n::Locale,
@@ -1320,15 +1362,19 @@ fn stream_detail(
     normalize: bool,
     chosen: Option<u8>,
 ) -> String {
-    let mut lines = vec![format!(
-        "{}: {}",
-        gettext(locale, "Format"),
-        if stream.lossless() {
-            format!("{} ({})", stream.codec_name(), gettext(locale, "lossless"))
-        } else {
-            stream.codec_name()
-        }
-    )];
+    let mut lines = vec![
+        stream_summary(locale, stream),
+        String::new(),
+        format!(
+            "{}: {}",
+            gettext(locale, "Format"),
+            if stream.lossless() {
+                format!("{} ({})", stream.codec_name(), gettext(locale, "lossless"))
+            } else {
+                stream.codec_name()
+            }
+        ),
+    ];
     if let Some(bits) = stream.bit_depth() {
         lines.push(format!("{}: {bits}-bit", gettext(locale, "Bit depth")));
     }
@@ -1381,12 +1427,77 @@ fn stream_detail(
             .into_owned(),
         );
     }
+    lines.push(String::new());
+    lines.push(gettext(locale, "Click to change the audio quality.").into_owned());
     lines.join("\n")
+}
+
+/// The tooltip's first line, in words: what the badge's short form means.
+fn stream_summary(locale: crate::i18n::Locale, stream: &crate::soloist::quality::Stream) -> String {
+    let quality = match stream.bit_depth() {
+        Some(bits) => format!(
+            "{}, {bits}-bit/{} kHz",
+            gettext(locale, "lossless"),
+            stream.khz()
+        ),
+        None if stream.lossless() => {
+            format!("{}, {} kHz", gettext(locale, "lossless"), stream.khz())
+        }
+        None if stream.kbps() > 0 => format!("{} kbit/s", stream.kbps()),
+        None => format!("{} kHz", stream.khz()),
+    };
+    format!(
+        "{} {}, {quality}",
+        gettext(locale, "Playing as"),
+        stream.codec_name()
+    )
 }
 
 #[cfg(test)]
 mod player_bar_tint_tests {
     use super::*;
+
+    /// The badge's tooltip opens with what its short form means.
+    #[test]
+    fn the_stream_badge_says_in_words_what_plays() {
+        use crate::i18n::Locale;
+        use crate::soloist::quality::Stream;
+        let vorbis = Stream {
+            codec: "vorbis".into(),
+            bitrate: 160_000,
+            sample_rate: 44_100,
+            ..Stream::default()
+        };
+        assert_eq!(
+            stream_summary(Locale::English, &vorbis),
+            "Playing as Vorbis, 160 kbit/s"
+        );
+        let flac = Stream {
+            codec: "flac".into(),
+            bitrate: 1_400_000,
+            sample_rate: 44_100,
+            ..Stream::default()
+        };
+        assert_eq!(
+            stream_summary(Locale::English, &flac),
+            "Playing as FLAC, lossless, 24-bit/44.1 kHz"
+        );
+        let detail = stream_detail(Locale::English, &vorbis, true, Some(4));
+        assert!(
+            detail.starts_with("Playing as Vorbis, 160 kbit/s\n\n"),
+            "{detail}"
+        );
+        assert!(detail.contains("Spotify chose a lower quality"), "{detail}");
+        assert!(
+            detail.ends_with("Click to change the audio quality."),
+            "{detail}"
+        );
+        let chosen = stream_detail(Locale::English, &vorbis, true, Some(3));
+        assert!(
+            !chosen.contains("Spotify chose a lower quality"),
+            "{chosen}"
+        );
+    }
     use crate::theme::Palette;
 
     /// Run one frame at `time` and report the bar's actual fill.
