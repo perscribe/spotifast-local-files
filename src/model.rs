@@ -1194,6 +1194,12 @@ pub enum Dialog {
         duplicate_uris: Vec<String>,
     },
     Shortcuts,
+    /// Everyone credited on a song, under the headings Spotify uses.
+    Credits {
+        uri: String,
+        title: String,
+        artists: String,
+    },
     /// The signed-in account is not Premium, so nothing will play.
     PremiumNeeded,
     /// Introduce personal Spotify apps to eligible listeners once.
@@ -1561,6 +1567,9 @@ pub enum Action {
     ToggleFriendsPanel,
     /// Show or hide the playing song, large, in the right panel.
     ToggleNowPlayingPanel,
+    /// Ask for a song's full credits, by its URI, unless they are here or
+    /// on the way.
+    LoadCredits(String),
     SetLyricsFullscreen(bool),
     LyricsLineShown(Option<usize>),
     FollowLyrics,

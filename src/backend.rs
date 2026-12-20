@@ -1082,6 +1082,8 @@ pub enum Command {
     },
     /// The words of a track, from LRCLIB.
     Lyrics(Box<LyricsRequest>),
+    /// Who performed, wrote and produced a song, by its URI.
+    Credits(String),
     /// The account's playlist tree, folders and all, from the session.
     Rootlist,
     /// Internal: a rootlist read completed for this signed-in session.
@@ -1312,6 +1314,11 @@ pub enum Event {
     Lyrics {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
+    },
+    /// A song's credits, or `None` when Spotify has none.
+    Credits {
+        uri: String,
+        result: Result<Option<crate::credits::Credits>, String>,
     },
     /// The account's playlist tree, folders and all, and which of its
     /// playlists take songs from this account.
@@ -3104,6 +3111,7 @@ impl Worker {
                     });
                 }
                 Command::Lyrics(request) => self.fetch_lyrics(*request),
+                Command::Credits(uri) => self.fetch_credits(uri),
                 Command::Rootlist => self.fetch_rootlist(),
                 Command::RootlistFinished { generation, result } => {
                     self.on_rootlist_finished(generation, result);
@@ -5285,6 +5293,20 @@ impl Worker {
                 uri: request.uri,
                 result,
             });
+            waker.wake();
+        });
+    }
+
+    /// A song's credits: kept from an earlier answer, or asked of Spotify
+    /// over the session. Without a session there is nothing to ask.
+    fn fetch_credits(&self, uri: String) {
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let cache_dir = self.dirs.credits_cache_dir();
+        let engine = self.engine.clone();
+        tokio::spawn(async move {
+            let result = song_credits(engine, &uri, &cache_dir).await;
+            let _ = events.send(Event::Credits { uri, result });
             waker.wake();
         });
     }
@@ -7631,6 +7653,53 @@ async fn spotify_lyrics(
         Err(error) => {
             log::debug!("spotify lyrics unavailable: {error:#}");
             found_before()
+        }
+    }
+}
+
+async fn song_credits(
+    engine: Option<Arc<Engine>>,
+    uri: &str,
+    cache_dir: &std::path::Path,
+) -> Result<Option<crate::credits::Credits>, String> {
+    let Some(id) = uri.strip_prefix("spotify:track:") else {
+        return Ok(None);
+    };
+    let path = crate::credits::cache_file(cache_dir, id);
+    let cached = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || crate::credits::cached(&path))
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(found) = cached {
+        return Ok(Some(found));
+    }
+    let Some(engine) = engine else {
+        return Err("no session to ask for credits".into());
+    };
+    match engine.credits_json(uri).await {
+        Ok(Some(bytes)) => {
+            let found = crate::credits::Credits::parse(&bytes);
+            log::info!(
+                "spotify credits {uri}: {}",
+                if found.is_some() {
+                    "found"
+                } else {
+                    "none in the answer"
+                }
+            );
+            if let Some(found) = found.clone() {
+                let _ =
+                    tokio::task::spawn_blocking(move || crate::credits::store(&path, &found)).await;
+            }
+            Ok(found)
+        }
+        Ok(None) => Ok(None),
+        Err(error) => {
+            log::info!("spotify credits {uri}: failed ({error:#})");
+            Err(format!("{error:#}"))
         }
     }
 }

@@ -7,8 +7,9 @@ use egui::{Align, CornerRadius, Frame, Id, Layout, Margin, Rect, Sense, UiBuilde
 
 use crate::api::models::ArtistRef;
 use crate::app::{App, NowPlaying};
-use crate::i18n::gettext;
+use crate::i18n::{gettext, pgettext};
 use crate::model::{Action, Loadable, Page};
+use crate::player::RepeatMode;
 use crate::theme::{self, Icon, Palette};
 
 use super::widgets;
@@ -156,6 +157,130 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.add_space(SECTION_GAP);
     credits(app, ui, &now);
+    if !now.is_episode {
+        ui.add_space(SECTION_GAP);
+        queue_card(app, ui, &now);
+    }
+}
+
+/// How many queue rows the card shows before Show all.
+pub(crate) const QUEUE_PREVIEW_ROWS: usize = 5;
+
+/// What comes next, as the Queue panel lists it and with its rows' own
+/// drag, menus and removal: Playing next, then Next up. Shuffle and Repeat
+/// in its heading are the player bar's; Open queue swaps the panel for
+/// the Queue. A few rows show, and Show all opens the rest in place.
+fn queue_card(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let Loadable::Loaded(queue) = &app.queue else {
+        return;
+    };
+    let total = queue.queue.len();
+    let expanded_id = Id::unique("now-playing-queue-expanded");
+    let expanded = ui
+        .data(|data| data.get_temp::<bool>(expanded_id))
+        .unwrap_or(false);
+    let title = gettext(locale, "Next in queue");
+    let mut open_queue = false;
+    let mut shuffle = false;
+    let mut repeat = false;
+    card_with(
+        ui,
+        &palette,
+        &title,
+        |ui| {
+            // Right to left: the link last, at the end.
+            let link = theme::link(
+                ui,
+                gettext(locale, "Open queue"),
+                theme::semibold(13.0),
+                palette.secondary,
+            );
+            open_queue = link.clicked();
+            ui.add_space(6.0);
+            let (repeat_icon, repeat_on, repeat_tip) = match now.repeat {
+                RepeatMode::Off => (Icon::Repeat, false, gettext(locale, "Repeat")),
+                RepeatMode::Context => (Icon::Repeat, true, gettext(locale, "Repeat one")),
+                RepeatMode::Track => (Icon::Repeat1, true, gettext(locale, "Repeat off")),
+            };
+            let button = theme::icon_button(
+                ui,
+                repeat_icon,
+                16.0,
+                if repeat_on {
+                    palette.accent
+                } else {
+                    palette.secondary
+                },
+                if repeat_on {
+                    palette.accent_hover
+                } else {
+                    palette.text
+                },
+                &repeat_tip,
+            );
+            repeat = button.clicked();
+            let button = theme::icon_button(
+                ui,
+                Icon::Shuffle,
+                16.0,
+                if now.shuffle {
+                    palette.accent
+                } else {
+                    palette.secondary
+                },
+                if now.shuffle {
+                    palette.accent_hover
+                } else {
+                    palette.text
+                },
+                &gettext(locale, "Shuffle"),
+            );
+            button.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::CheckBox,
+                    true,
+                    now.shuffle,
+                    gettext(locale, "Shuffle"),
+                )
+            });
+            shuffle = button.clicked();
+        },
+        |ui| {
+            if total == 0 {
+                theme::text(
+                    ui,
+                    gettext(locale, "Nothing next"),
+                    theme::regular(13.0),
+                    palette.secondary,
+                );
+                return;
+            }
+            let limit = (!expanded).then_some(QUEUE_PREVIEW_ROWS);
+            super::queue::sections(app, ui, true, limit);
+            if total > QUEUE_PREVIEW_ROWS {
+                ui.add_space(6.0);
+                let label = if expanded {
+                    gettext(locale, "Show less").into_owned()
+                } else {
+                    gettext(locale, "Show all ({count})").replace("{count}", &total.to_string())
+                };
+                if theme::link(ui, label, theme::semibold(13.0), palette.secondary).clicked() {
+                    ui.data_mut(|data| data.insert_temp(expanded_id, !expanded));
+                }
+            }
+        },
+    );
+    if open_queue {
+        app.actions.push(Action::ToggleQueuePanel);
+    }
+    if shuffle {
+        app.actions.push(Action::ToggleShuffle);
+    }
+    if repeat {
+        app.actions.push(Action::CycleRepeat);
+    }
 }
 
 /// The page the playing thing belongs to: its album, or its podcast.
@@ -243,13 +368,28 @@ fn card<R>(
     title: &str,
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
+    card_with(ui, palette, title, |_| {}, body)
+}
+
+/// A card whose heading has controls at its end, such as Show all.
+fn card_with<R>(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    title: &str,
+    header: impl FnOnce(&mut egui::Ui),
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
     Frame::new()
         .fill(palette.surface)
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::same(CARD_MARGIN))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            theme::text(ui, title, theme::bold(15.0), palette.text);
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| theme::text(ui, title, theme::bold(15.0), palette.text),
+                header,
+            );
             ui.add_space(6.0);
             body(ui)
         })
@@ -418,10 +558,63 @@ fn about_show(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
 }
 
 /// One person credited on the playing thing, with what they did.
-struct Credit {
-    name: String,
-    page: Option<Page>,
-    role: String,
+pub(crate) struct Credit {
+    pub(crate) name: String,
+    pub(crate) page: Option<Page>,
+    pub(crate) role: String,
+    /// The artist to follow, for someone with a page.
+    pub(crate) artist_uri: Option<String>,
+}
+
+/// How many people the card names before Show all.
+const CARD_CREDITS: usize = 3;
+
+/// Spotify's full credits for a song, once they have come.
+fn full_credits<'a>(app: &'a App, uri: &str) -> Option<&'a crate::credits::Credits> {
+    match app.credits.get(uri) {
+        Some(Loadable::Loaded(Some(credits))) => Some(credits),
+        _ => None,
+    }
+}
+
+fn person_credit(person: crate::credits::Credited) -> Credit {
+    let role = person.parts_line();
+    Credit {
+        page: person.artist_id.clone().map(Page::Artist),
+        artist_uri: person.artist_id.map(|id| format!("spotify:artist:{id}")),
+        name: person.name,
+        role,
+    }
+}
+
+/// The credits dialog's sections, under Spotify's headings, from the
+/// song's full credits.
+pub(crate) fn credit_sections(app: &App, uri: &str) -> Vec<(String, Vec<Credit>)> {
+    use crate::credits::Group;
+    let locale = app.locale;
+    let Some(credits) = full_credits(app, uri) else {
+        return Vec::new();
+    };
+    credits
+        .grouped()
+        .into_iter()
+        .map(|(group, people)| {
+            let heading = match group {
+                Group::Artist => gettext(locale, "Artist").into_owned(),
+                Group::Writing => gettext(locale, "Composition & Lyrics").into_owned(),
+                Group::Production => gettext(locale, "Production & Engineering").into_owned(),
+                Group::Other(title) => title,
+            };
+            (heading, people.into_iter().map(person_credit).collect())
+        })
+        .collect()
+}
+
+/// Where the song's credits came from, as Spotify names them.
+pub(crate) fn credit_sources(app: &App, uri: &str) -> Vec<String> {
+    full_credits(app, uri)
+        .map(|credits| credits.sources.clone())
+        .unwrap_or_default()
 }
 
 /// Who made the playing thing, from what the app already holds: the song's
@@ -448,12 +641,14 @@ fn credit_rows(app: &App, now: &NowPlaying) -> Vec<Credit> {
             name,
             page: now.show_id.clone().map(Page::Show),
             role,
+            artist_uri: None,
         }];
     }
     let artist = |artist: &ArtistRef, role: &str| Credit {
         name: artist.name.clone(),
         page: artist.id.clone().map(Page::Artist),
         role: role.to_string(),
+        artist_uri: artist.id.as_ref().map(|id| format!("spotify:artist:{id}")),
     };
     let artist_role = gettext(locale, "Artist");
     let mut rows: Vec<Credit> = now
@@ -485,31 +680,133 @@ fn credit_rows(app: &App, now: &NowPlaying) -> Vec<Credit> {
     rows
 }
 
+/// Who made the playing thing: the first few people from Spotify's full
+/// credits, with Show all for the rest, or the artists the app already
+/// knows while those are on the way or when Spotify has none.
 fn credits(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
     let palette = app.palette;
-    let rows = credit_rows(app, now);
+    let locale = app.locale;
+    if !now.is_episode && !app.credits.contains_key(&now.uri) {
+        app.actions.push(Action::LoadCredits(now.uri.clone()));
+    }
+    let full = (!now.is_episode)
+        .then(|| full_credits(app, &now.uri))
+        .flatten()
+        .map(crate::credits::Credits::people);
+    let show_all = full.is_some();
+    let rows: Vec<Credit> = match full {
+        Some(people) => people
+            .into_iter()
+            .take(CARD_CREDITS)
+            .map(person_credit)
+            .collect(),
+        None => credit_rows(app, now),
+    };
     if rows.is_empty() {
         return;
     }
-    let title = gettext(app.locale, "Credits");
+    let title = gettext(locale, "Credits");
     let mut open = None;
-    card(ui, &palette, &title, |ui| {
-        for (index, row) in rows.iter().enumerate() {
-            if index > 0 {
-                ui.add_space(8.0);
+    let mut follow = None;
+    let mut all = false;
+    card_with(
+        ui,
+        &palette,
+        &title,
+        |ui| {
+            if show_all {
+                let link = theme::link(
+                    ui,
+                    gettext(locale, "Show all"),
+                    theme::semibold(13.0),
+                    palette.secondary,
+                );
+                all = link.clicked();
             }
-            ui.spacing_mut().item_spacing.y = 1.0;
-            let name = match &row.page {
-                Some(_) => theme::link(ui, &row.name, theme::semibold(14.0), palette.text),
-                None => theme::text(ui, &row.name, theme::semibold(14.0), palette.text),
-            };
-            if name.clicked() {
-                open = row.page.clone();
+        },
+        |ui| {
+            for (index, row) in rows.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(8.0);
+                }
+                if let Some(event) = credit_row(app, ui, row) {
+                    match event {
+                        CreditEvent::Open(page) => open = Some(page),
+                        CreditEvent::Follow(uri) => follow = Some(uri),
+                    }
+                }
             }
-            theme::text(ui, &row.role, theme::regular(12.5), palette.secondary);
-        }
-    });
+        },
+    );
     if let Some(page) = open {
         app.actions.push(Action::Open(page));
     }
+    if let Some(uri) = follow {
+        app.actions.push(Action::ToggleSaved(uri));
+    }
+    if all {
+        app.actions
+            .push(Action::ShowDialog(crate::model::Dialog::Credits {
+                uri: now.uri.clone(),
+                title: now.title.clone(),
+                artists: now
+                    .artists
+                    .iter()
+                    .map(|artist| artist.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }));
+    }
+}
+
+/// What a click on a credit asks for.
+pub(crate) enum CreditEvent {
+    Open(Page),
+    Follow(String),
+}
+
+/// One person: their name, a link where they have a page, what they did
+/// under it, and Follow at the end for an artist. Shared with the dialog.
+pub(crate) fn credit_row(app: &App, ui: &mut egui::Ui, row: &Credit) -> Option<CreditEvent> {
+    let palette = app.palette;
+    let mut opened = None;
+    let mut followed = None;
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let name = match &row.page {
+                    Some(_) => theme::link(ui, &row.name, theme::semibold(14.0), palette.text),
+                    None => theme::text(ui, &row.name, theme::semibold(14.0), palette.text),
+                };
+                if name.clicked() {
+                    opened = row.page.clone().map(CreditEvent::Open);
+                }
+                if !row.role.is_empty() {
+                    theme::text(ui, &row.role, theme::regular(12.5), palette.secondary);
+                }
+            });
+        },
+        |ui| {
+            let Some(uri) = &row.artist_uri else {
+                return;
+            };
+            let following = app.is_saved(uri) == Some(true);
+            let label = if following {
+                pgettext(app.locale, "artist", "Following")
+            } else {
+                pgettext(app.locale, "artist", "Follow")
+            };
+            let button = ui.add(
+                fastframe_ui::Button::new(&*label)
+                    .size(fastframe_ui::Size::Small)
+                    .style(&fastframe_ui::button_styles::Pill),
+            );
+            if button.clicked() {
+                followed = Some(CreditEvent::Follow(uri.clone()));
+            }
+        },
+    );
+    opened.or(followed)
 }

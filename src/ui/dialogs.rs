@@ -15,6 +15,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         cover_art(app, ctx, url, shown.as_deref(), title);
         return;
     }
+    if let Dialog::Credits {
+        uri,
+        title,
+        artists,
+    } = &dialog
+    {
+        credits(app, ctx, uri, title, artists);
+        return;
+    }
     let palette = app.palette;
     let locale = app.locale;
     // fastframe-ui's dialog: the look's surface, scrim, Escape and
@@ -42,8 +51,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let response = builder.show(ctx, &mut open, |ui| {
             ui.set_width(420.0);
             match dialog {
-                // Drawn by cover_art above.
-                Dialog::CoverArt { .. } => {}
+                // Drawn by cover_art and credits above.
+                Dialog::CoverArt { .. } | Dialog::Credits { .. } => {}
                 Dialog::PersonalAppIntro => {
                     theme::text(ui, gettext(locale, "Register Spotifast with Spotify"), theme::bold(20.0), palette.text);
                     ui.add_space(12.0);
@@ -229,6 +238,86 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.dialog_rect = Some(surface.rect);
     }
     if response.closed || !open || done.get() {
+        app.actions.push(Action::CloseDialog);
+    }
+}
+
+/// Everyone credited on a song, under Spotify's headings, as its desktop
+/// client's Credits dialog lists them: the song under the title, a name
+/// that links to its artist page, and Follow beside each artist.
+fn credits(app: &mut App, ctx: &egui::Context, uri: &str, title: &str, artists: &str) {
+    use super::now_playing::{CreditEvent, credit_row, credit_sections, credit_sources};
+    let palette = app.palette;
+    let locale = app.locale;
+    let sections = credit_sections(app, uri);
+    let sources = credit_sources(app, uri);
+    let subtitle = if artists.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} \u{2022} {artists}")
+    };
+    let mut open = true;
+    let mut event = None;
+    let response = fastframe_ui::Dialog::new("credits-dialog")
+        .title(gettext(locale, "Credits"))
+        .description(subtitle)
+        .width(440.0)
+        .centered()
+        .entrance(fastframe_ui::DialogEntrance::Fade)
+        .show(ctx, &mut open, |ui| {
+            let room = ui.clip_rect().bottom() - ui.cursor().top() - 1.0;
+            egui::ScrollArea::vertical()
+                .id_salt("credits-dialog-scroll")
+                .max_height(room.max(160.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if sections.is_empty() {
+                        theme::text(
+                            ui,
+                            gettext(locale, "Spotify has no credits for this song."),
+                            theme::regular(14.0),
+                            palette.secondary,
+                        );
+                    }
+                    for (index, (heading, people)) in sections.iter().enumerate() {
+                        if index > 0 {
+                            ui.add_space(18.0);
+                        }
+                        theme::text(ui, heading, theme::bold(15.0), palette.text);
+                        ui.add_space(8.0);
+                        for (row, person) in people.iter().enumerate() {
+                            if row > 0 {
+                                ui.add_space(10.0);
+                            }
+                            if let Some(found) = credit_row(app, ui, person) {
+                                event = Some(found);
+                            }
+                        }
+                    }
+                    if !sources.is_empty() {
+                        ui.add_space(18.0);
+                        theme::text(
+                            ui,
+                            gettext(locale, "Source: {source}")
+                                .replace("{source}", &sources.join(", ")),
+                            theme::regular(12.5),
+                            palette.secondary,
+                        );
+                    }
+                });
+        });
+    if let Some(surface) = &response.response {
+        app.dialog_rect = Some(surface.rect);
+    }
+    match event {
+        Some(CreditEvent::Open(page)) => {
+            app.actions.push(Action::CloseDialog);
+            app.actions.push(Action::Open(page));
+        }
+        Some(CreditEvent::Follow(uri)) => app.actions.push(Action::ToggleSaved(uri)),
+        None => {}
+    }
+    if response.closed || !open {
         app.actions.push(Action::CloseDialog);
     }
 }

@@ -213,6 +213,10 @@ impl AppDirs {
         self.cache.join("lyrics")
     }
 
+    pub fn credits_cache_dir(&self) -> PathBuf {
+        self.cache.join("credits")
+    }
+
     pub fn playlist_cache_dir(&self) -> PathBuf {
         self.cache.join("playlists")
     }

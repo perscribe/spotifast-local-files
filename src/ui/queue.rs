@@ -373,7 +373,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     // does nothing, never adding a second copy.
     let held_queued_row = egui::DragAndDrop::payload::<DragTrack>(ui.ctx())
         .is_some_and(|track| matches!(&track.from, Some((origin, _)) if origin == "queue"));
-    let movable = reorderable || (held_queued_row && app.queued_rows_movable());
     if !reorderable
         && !held_queued_row
         && let Some(track) = queue_drop(ui, ui.clip_rect())
@@ -488,6 +487,20 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
         );
         return;
     }
+    sections(app, ui, compact, None);
+}
+
+/// Playing next, the songs queued by hand, then Next up from the playlist
+/// or album: the queue's rows with their drag, drop, menus and removal.
+/// The Queue panel and page show them all; the Now Playing panel's Next in
+/// queue card shows the first `limit` across both sections. One drawing
+/// for both, so a row acts the same wherever it is.
+pub(crate) fn sections(app: &mut App, ui: &mut egui::Ui, compact: bool, limit: Option<usize>) {
+    let palette = app.palette;
+    let reorderable = app.queue_locally_reorderable();
+    let held_queued_row = egui::DragAndDrop::payload::<DragTrack>(ui.ctx())
+        .is_some_and(|track| matches!(&track.from, Some((origin, _)) if origin == "queue"));
+    let movable = reorderable || (held_queued_row && app.queued_rows_movable());
     let row_height = if app.settings.tracklist_compact {
         theme::THIN_ROW_HEIGHT
     } else if compact {
@@ -500,7 +513,11 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     // context's rows follow under the usual heading. One numbering runs
     // through both, because that is the order things play.
     let queued_len = app.queued_rows_len().min(queue_len);
-    if queued_len > 0 {
+    let limit = limit.unwrap_or(usize::MAX);
+    // What shows of each section; a drop lands among the shown rows.
+    let queued_shown = queued_len.min(limit);
+    let next_shown = (queue_len - queued_len).min(limit - queued_shown);
+    if queued_shown > 0 {
         // The trash sits with the songs it removes: only this section is
         // the user's to clear, the context below plays itself.
         ui.horizontal(|ui| {
@@ -539,7 +556,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
             egui::pos2(ui.clip_rect().left(), list_top),
             egui::pos2(
                 ui.clip_rect().right(),
-                list_top + queued_len as f32 * (row_height + gap) + SECTION_GAP,
+                list_top + queued_shown as f32 * (row_height + gap) + SECTION_GAP,
             ),
         );
         let move_slot = movable
@@ -553,10 +570,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                     .pointer_latest_pos()
                     .filter(|pos| section_rect.contains(*pos))?;
                 let row = (pos.y - list_top) / (row_height + gap);
-                (row >= 0.0).then(|| (row.round() as usize).min(queued_len))
+                (row >= 0.0).then(|| (row.round() as usize).min(queued_shown))
             })
             .flatten();
-        widgets::virtual_rows(ui, queued_len, row_height + gap, |ui, index| {
+        widgets::virtual_rows(ui, queued_shown, row_height + gap, |ui, index| {
             let width = ui.available_width();
             let shift = ui.ctx().animate_value_with_time(
                 ui.scope_id().with(("queue-move-shift", index)),
@@ -616,7 +633,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     // With Playing next empty, the panel holds no drop target at all: every
     // row on it belongs to Next up, which plays from the context and is never
     // rewritten. The player bar's Queue button still takes the drop.
-    if queue_len > queued_len {
+    if next_shown > 0 {
         // The player deals the order Shuffle just chose, which only it
         // knows: until it is read, the rows show as passing, never as an
         // order that then jumps to another.
@@ -641,7 +658,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
             if settling {
                 ui.multiply_opacity(0.4);
             }
-            widgets::virtual_rows(ui, queue_len - queued_len, row_height, |ui, index| {
+            widgets::virtual_rows(ui, next_shown, row_height, |ui, index| {
                 queue_row(app, ui, queued_len + index, compact, 0.0);
             });
         });

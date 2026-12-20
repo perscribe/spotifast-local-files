@@ -12,6 +12,7 @@ pub mod bidi;
 pub mod cast;
 pub mod clock;
 pub mod credentials;
+pub mod credits;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
 pub mod device_history;

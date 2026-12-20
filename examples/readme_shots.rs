@@ -385,6 +385,12 @@ mod shots {
         }
         app.lyrics_uri = app.now_playing().map(|now| now.uri);
         app.lyrics = Loadable::Loaded(lyrics);
+        // Spotify's credits for a Spotify song; a local file has only its
+        // tags.
+        if let Some(now) = app.now_playing().filter(|_| local.is_none()) {
+            let credits = spotifast::demo::sample_credits(&now);
+            app.credits.insert(now.uri, Loadable::Loaded(Some(credits)));
+        }
     }
 
     /// The pointer a picture asks for, moved by this and not by the mouse.

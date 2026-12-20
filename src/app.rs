@@ -173,6 +173,8 @@ const QUEUE_ADD_DEBOUNCE: Duration = Duration::from_millis(1500);
 /// How many played contexts the sidebar's Recently played order keeps.
 const RECENT_CONTEXTS_KEPT: usize = 60;
 const CONTAINS_BATCH: usize = 40;
+/// How many songs' credits the app keeps in memory.
+const CREDITS_KEPT: usize = 16;
 
 pub struct RemoteSnapshot {
     pub state: PlaybackState,
@@ -1141,6 +1143,10 @@ pub struct App {
     lyrics_retry_at: Option<Instant>,
     /// `Loaded(None)` when no lyrics are available.
     pub lyrics: Loadable<Option<crate::lyrics::Lyrics>>,
+    /// Songs' full credits by URI, for the Now Playing panel: `Loaded(None)`
+    /// when Spotify has none, `Failed` when asking failed, which shows the
+    /// artists the app already knows instead. Holds the last few songs.
+    pub credits: HashMap<String, Loadable<Option<crate::credits::Credits>>>,
     /// Whether the panel follows the current line. Manual scrolling disables
     /// it until Follow is used or the track changes.
     pub lyrics_following: bool,
@@ -2030,6 +2036,7 @@ impl App {
             lyrics_retries: 0,
             lyrics_retry_at: None,
             lyrics: Loadable::NotLoaded,
+            credits: HashMap::new(),
             lyrics_following: true,
             lyrics_line_shown: None,
             show_devices: false,
@@ -4197,6 +4204,26 @@ impl App {
                     }
                     Err(error) => log::warn!("rootlist unavailable: {error}"),
                 },
+                Event::Credits { uri, result } => {
+                    // An answer for a song no longer kept is dropped.
+                    if self.credits.contains_key(&uri) {
+                        let loaded = match result {
+                            Ok(found) => {
+                                let artists: Vec<String> = found
+                                    .iter()
+                                    .flat_map(crate::credits::Credits::people)
+                                    .filter_map(|person| person.artist_id)
+                                    .map(|id| format!("spotify:artist:{id}"))
+                                    .collect();
+                                // Follow shows whether each is followed.
+                                self.request_contains(artists);
+                                Loadable::Loaded(found)
+                            }
+                            Err(error) => Loadable::Failed(error),
+                        };
+                        self.credits.insert(uri, loaded);
+                    }
+                }
                 Event::Lyrics { uri, result } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
                         self.lyrics = match result {
@@ -6126,6 +6153,9 @@ impl App {
             self.backend.api(ApiRequest::Track { id: id.clone() });
         }
         self.request_contains(vec![now.uri.clone()]);
+        if self.show_now_playing_panel {
+            self.request_now_playing_artists();
+        }
         if let Some(url) = now.art_small.or(now.art_url) {
             self.tint_for(Some(&url));
         }
@@ -6204,6 +6234,36 @@ impl App {
         self.lyrics_retry_at = None;
         self.lyrics = Loadable::NotLoaded;
         self.request_lyrics();
+    }
+
+    /// Whether the playing song's artists are followed, for Follow in the
+    /// Now Playing panel's credits.
+    fn request_now_playing_artists(&mut self) {
+        let Some(now) = self.now_playing() else {
+            return;
+        };
+        let uris = now
+            .artists
+            .iter()
+            .filter_map(|artist| artist.id.as_ref())
+            .map(|id| format!("spotify:artist:{id}"))
+            .collect();
+        self.request_contains(uris);
+    }
+
+    /// Asks for a song's credits unless they are here or on the way. Only
+    /// Spotify's songs have them; a failed answer is not asked again for
+    /// the rest of the run, and shows the artists the app knows.
+    fn request_credits(&mut self, uri: String) {
+        if !uri.starts_with("spotify:track:") || self.offline || self.credits.contains_key(&uri) {
+            return;
+        }
+        // The panel shows one song at a time; a few more cover going back.
+        if self.credits.len() >= CREDITS_KEPT {
+            self.credits.clear();
+        }
+        self.credits.insert(uri.clone(), Loadable::Loading);
+        self.backend.send(Command::Credits(uri));
     }
 
     /// Asks for the playing track's lyrics unless they are here or on the
@@ -9319,6 +9379,7 @@ impl App {
     /// Whether any view shows the queue right now.
     fn queue_on_show(&self) -> bool {
         self.show_queue_panel
+            || self.show_now_playing_panel
             || matches!(self.page(), Page::Queue)
             || (self.settings.winamp_window && self.settings.playlist_open)
     }
@@ -20032,8 +20093,12 @@ impl App {
                     self.show_friends_panel = false;
                     // The preview of the words.
                     self.request_lyrics();
+                    // Its Next in queue card, and Follow in its credits.
+                    self.refresh_queue(true);
+                    self.request_now_playing_artists();
                 }
             }
+            Action::LoadCredits(uri) => self.request_credits(uri),
             Action::SetLyricsFullscreen(fullscreen) => {
                 if fullscreen && self.lyrics_fullscreen.is_none() {
                     self.lyrics_fullscreen =

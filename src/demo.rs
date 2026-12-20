@@ -851,6 +851,59 @@ fn sonos_devices(app: &mut App, active: bool) {
     }
 }
 
+/// Credits as Spotify answers them: the song's artist, who wrote it and
+/// who made the record, some without an artist page.
+#[cfg(any(test, feature = "demo"))]
+pub fn sample_credits(now: &crate::app::NowPlaying) -> crate::credits::Credits {
+    use crate::credits::{Credits, Person, Role};
+    let person = |name: &str, uri: &str, parts: &[&str]| Person {
+        name: name.into(),
+        uri: uri.into(),
+        subroles: parts.iter().map(|part| (*part).to_string()).collect(),
+    };
+    let (name, uri) = now
+        .artists
+        .first()
+        .map(|artist| {
+            (
+                artist.name.clone(),
+                artist
+                    .id
+                    .as_ref()
+                    .map(|id| format!("spotify:artist:{id}"))
+                    .unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+    Credits {
+        roles: vec![
+            Role {
+                title: "Performers".into(),
+                artists: vec![
+                    person(&name, &uri, &["main artist"]),
+                    person("Nils Frahm", "spotify:artist:art2", &["Piano"]),
+                ],
+            },
+            Role {
+                title: "Writers".into(),
+                artists: vec![
+                    person(&name, &uri, &["Composer", "Lyricist"]),
+                    person("Ada Marlowe", "", &["Lyricist"]),
+                ],
+            },
+            Role {
+                title: "Producers".into(),
+                artists: vec![
+                    person(&name, &uri, &["Producer"]),
+                    person("Theo Vance", "", &["Mixing Engineer"]),
+                    person("Mira Holt", "", &["Mastering Engineer"]),
+                ],
+            },
+        ],
+        sources: vec!["Ninja Tune".into()],
+    }
+}
+
 /// Words to go with the sample track, timed so that the one being sung
 /// sits mid-panel at the demo's playback position.
 #[cfg(any(test, feature = "demo"))]
@@ -1407,6 +1460,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.show_now_playing_panel = true;
                 app.lyrics_uri = app.now_playing().map(|now| now.uri);
                 app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+                if let Some(now) = app.now_playing() {
+                    let credits = sample_credits(&now);
+                    app.credits.insert(now.uri, Loadable::Loaded(Some(credits)));
+                }
             }
             "friends" => {
                 app.show_friends_panel = true;
@@ -15859,6 +15916,340 @@ mod tests {
         accessible_frame(&ctx, &mut app, vec![]);
         assert!(matches!(app.page(), Page::Settings));
         assert_eq!(settings_filter(&ctx), "Audio quality");
+        app.backend.shutdown();
+    }
+
+    /// How tall the window is in the Now Playing panel tests: enough for the
+    /// whole panel, every queue row included, to be laid out at once.
+    const NOW_PLAYING_TALL: f32 = 2600.0;
+
+    /// The Now Playing panel's song rows, in order: the panel sits at the
+    /// window's right edge, above the player bar.
+    fn now_playing_panel_rows(tree: &egui::accesskit::TreeUpdate) -> Vec<String> {
+        use egui::accesskit::Role;
+        let mut rows: Vec<(f64, String)> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Button)
+            .filter_map(|(_, node)| {
+                let label = node.label()?;
+                let bounds = node.bounds()?;
+                (label.starts_with("Play ")
+                    && bounds.x0 >= 880.0
+                    && bounds.y1 < f64::from(NOW_PLAYING_TALL) - 120.0)
+                    .then(|| (bounds.y0, label.to_string()))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.into_iter().map(|(_, label)| label).collect()
+    }
+
+    fn panel_node(
+        tree: &egui::accesskit::TreeUpdate,
+        label: &str,
+        role: egui::accesskit::Role,
+    ) -> egui::accesskit::NodeId {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| {
+                node_text(node) == Some(label)
+                    && node.role() == role
+                    && node.bounds().is_some_and(|bounds| bounds.x0 >= 880.0)
+            })
+            .unwrap_or_else(|| panic!("missing {label:?} ({role:?}) in the panel"))
+            .0
+    }
+
+    /// What a node says: a control's name, or a text's words.
+    fn node_text(node: &egui::accesskit::Node) -> Option<&str> {
+        node.label().or_else(|| node.value())
+    }
+
+    /// Whether some text on screen says exactly `text`.
+    fn shows_text(tree: &egui::accesskit::TreeUpdate, text: &str) -> bool {
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node_text(node) == Some(text))
+    }
+
+    fn queue_labels(app: &App) -> Vec<String> {
+        app.queue
+            .get()
+            .map(|queue| {
+                queue
+                    .queue
+                    .iter()
+                    .map(|item| crate::ui::widgets::row_label(app.locale, item))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The Next in queue card lists what the Queue panel lists, in its
+    /// order: Playing next, then Next up. It shows the first few, Show all
+    /// opens the rest in place, and Open queue puts the Queue panel in the
+    /// panel's place with the same songs.
+    #[test]
+    fn the_now_playing_queue_card_lists_the_queue_panels_songs() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("now-playing-queue-card");
+        app.show_queue_panel = false;
+        app.show_now_playing_panel = true;
+        seed_queued_songs(&mut app);
+        let queue = queue_labels(&app);
+        assert!(queue.len() > crate::ui::now_playing::QUEUE_PREVIEW_ROWS);
+        accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        assert_eq!(
+            now_playing_panel_rows(&tree),
+            queue[..crate::ui::now_playing::QUEUE_PREVIEW_ROWS],
+            "the first rows, queued songs first"
+        );
+        let all = panel_node(&tree, &format!("Show all ({})", queue.len()), Role::Link);
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            vec![accessible_action(all, AccessibleAction::Click, None)],
+            NOW_PLAYING_TALL,
+        );
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        assert_eq!(now_playing_panel_rows(&tree), queue, "every row");
+        panel_node(&tree, "Show less", Role::Link);
+
+        let open = panel_node(&tree, "Open queue", Role::Link);
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            vec![accessible_action(open, AccessibleAction::Click, None)],
+            NOW_PLAYING_TALL,
+        );
+        assert!(app.show_queue_panel && !app.show_now_playing_panel);
+        accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        // The Queue panel also lists the playing song, first.
+        let rows = now_playing_panel_rows(&tree);
+        assert_eq!(rows[1..], queue[..], "the Queue panel's songs");
+        app.backend.shutdown();
+    }
+
+    /// A song removed from the card's Playing next leaves the queue, the
+    /// card and the Queue panel alike: the card's rows are the Queue's own.
+    #[test]
+    fn a_song_removed_from_the_queue_card_leaves_the_queue() {
+        use egui::accesskit::Role;
+        let (ctx, mut app) = accessible_app("now-playing-queue-remove");
+        app.show_queue_panel = false;
+        app.show_now_playing_panel = true;
+        let uris = seed_queued_songs(&mut app);
+        accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label()
+                    .is_some_and(|text| text.starts_with("Play Queued 1,"))
+                    && node.bounds().is_some_and(|bounds| bounds.x0 >= 880.0)
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("the queued row in the card");
+        let center = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            pointer_click(center, egui::PointerButton::Secondary),
+            NOW_PLAYING_TALL,
+        );
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let remove = accessible_node(&tree, "Remove from queue", Role::Button);
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            vec![accessible_action(
+                remove,
+                egui::accesskit::Action::Click,
+                None,
+            )],
+            NOW_PLAYING_TALL,
+        );
+        assert_eq!(app.manual_queue, [uris[0].clone(), uris[2].clone()]);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        assert!(
+            !now_playing_panel_rows(&tree)
+                .iter()
+                .any(|row| row.starts_with("Play Queued 1,")),
+            "gone from the card at once"
+        );
+        app.apply(Action::ToggleQueuePanel, &ctx);
+        accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        assert!(
+            !now_playing_panel_rows(&tree)
+                .iter()
+                .any(|row| row.starts_with("Play Queued 1,")),
+            "and from the Queue panel"
+        );
+        app.backend.shutdown();
+    }
+
+    /// Shuffle and Repeat on the card are the player bar's: a click there
+    /// changes what the player bar shows, at once.
+    #[test]
+    fn the_queue_cards_shuffle_and_repeat_are_the_players() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("now-playing-queue-modes");
+        app.show_queue_panel = false;
+        app.show_now_playing_panel = true;
+        let before = app.now_playing().expect("a song plays");
+        accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let shuffle = panel_node(&tree, "Shuffle", Role::CheckBox);
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            vec![accessible_action(shuffle, AccessibleAction::Click, None)],
+            NOW_PLAYING_TALL,
+        );
+        let after = app.now_playing().expect("still playing");
+        assert_ne!(after.shuffle, before.shuffle, "Shuffle changed");
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let repeat_label = match after.repeat {
+            crate::player::RepeatMode::Off => "Repeat",
+            crate::player::RepeatMode::Context => "Repeat one",
+            crate::player::RepeatMode::Track => "Repeat off",
+        };
+        let repeat = panel_node(&tree, repeat_label, Role::Button);
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            vec![accessible_action(repeat, AccessibleAction::Click, None)],
+            NOW_PLAYING_TALL,
+        );
+        let last = app.now_playing().expect("still playing");
+        assert_ne!(last.repeat, after.repeat, "Repeat moved on");
+        app.backend.shutdown();
+    }
+
+    /// The Credits card names the first three people from Spotify's
+    /// credits with what they did; Show all opens the dialog with everyone
+    /// under Spotify's headings, where Follow follows an artist.
+    #[test]
+    fn the_credits_card_shows_three_and_the_dialog_shows_everyone() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("now-playing-credits");
+        app.show_queue_panel = false;
+        app.show_now_playing_panel = true;
+        let now = app.now_playing().expect("a song plays");
+        app.credits.insert(
+            now.uri.clone(),
+            Loadable::Loaded(Some(sample_credits(&now))),
+        );
+        accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let artist = &now.artists[0].name;
+        panel_node(&tree, artist, Role::Link);
+        panel_node(
+            &tree,
+            "Main Artist • Composer • Lyricist • Producer",
+            Role::Label,
+        );
+        panel_node(&tree, "Nils Frahm", Role::Link);
+        panel_node(&tree, "Ada Marlowe", Role::Label);
+        assert!(
+            !shows_text(&tree, "Theo Vance"),
+            "the fourth waits for Show all"
+        );
+        let all = panel_node(&tree, "Show all", Role::Link);
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            vec![accessible_action(all, AccessibleAction::Click, None)],
+            NOW_PLAYING_TALL,
+        );
+        assert!(matches!(
+            &app.dialog,
+            Some(crate::model::Dialog::Credits { uri, .. }) if *uri == now.uri
+        ));
+        accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        for label in [
+            "Artist",
+            "Composition & Lyrics",
+            "Production & Engineering",
+            "Theo Vance",
+            "Mixing Engineer",
+            "Mira Holt",
+            "Source: Ninja Tune",
+        ] {
+            assert!(shows_text(&tree, label), "the dialog shows {label:?}");
+        }
+        // The dialog's Follow, beside Nils Frahm, is the leftmost: the
+        // panel's sits at the window's right edge.
+        let (follow, _) = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Follow") && node.role() == Role::Button)
+            .map(|(id, node)| (*id, node.bounds().map_or(0.0, |bounds| bounds.x0)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("Follow in the dialog");
+        assert_eq!(app.is_saved("spotify:artist:art2"), None);
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            vec![accessible_action(follow, AccessibleAction::Click, None)],
+            NOW_PLAYING_TALL,
+        );
+        assert_eq!(app.is_saved("spotify:artist:art2"), Some(true));
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            vec![keyboard(egui::Key::Escape, egui::Modifiers::NONE)],
+            NOW_PLAYING_TALL,
+        );
+        accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        assert!(app.dialog.is_none(), "Esc closes the dialog");
+        app.backend.shutdown();
+    }
+
+    /// Without Spotify's credits the card names the song's artists, as
+    /// before; it asks for the credits once, and a failed or empty answer
+    /// leaves those rows and no Show all.
+    #[test]
+    fn the_credits_card_names_the_artists_without_spotifys_credits() {
+        use egui::accesskit::Role;
+        let (ctx, mut app) = accessible_app("now-playing-credits-fallback");
+        app.show_queue_panel = false;
+        app.show_now_playing_panel = true;
+        // The demo plays offline, where nothing is asked for.
+        app.offline = false;
+        let now = app.now_playing().expect("a song plays");
+        assert!(!app.credits.contains_key(&now.uri));
+        accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+        assert!(
+            matches!(app.credits.get(&now.uri), Some(Loadable::Loading)),
+            "asked for once"
+        );
+        for answer in [Loadable::Failed("refused".into()), Loadable::Loaded(None)] {
+            app.credits.insert(now.uri.clone(), answer);
+            accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+            let tree = accessible_frame_height(&ctx, &mut app, vec![], NOW_PLAYING_TALL);
+            panel_node(&tree, &now.artists[0].name, Role::Link);
+            panel_node(&tree, "Artist", Role::Label);
+            assert!(
+                !tree.nodes.iter().any(|(_, node)| {
+                    node.label() == Some("Show all")
+                        && node.bounds().is_some_and(|bounds| bounds.x0 >= 880.0)
+                }),
+                "nothing more to show"
+            );
+            assert!(
+                !matches!(app.credits.get(&now.uri), Some(Loadable::Loading)),
+                "not asked again"
+            );
+        }
         app.backend.shutdown();
     }
 }

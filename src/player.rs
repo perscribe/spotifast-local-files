@@ -1141,6 +1141,34 @@ impl Engine {
         }
     }
 
+    /// A song's credits, as Spotify's desktop client reads them for Show
+    /// credits; `Ok(None)` when Spotify has none for it.
+    pub async fn credits_json(&self, track_uri: &str) -> Result<Option<Vec<u8>>> {
+        let Some(id) = track_uri
+            .strip_prefix("spotify:track:")
+            .and_then(|id| SpotifyId::from_base62(id).ok())
+        else {
+            return Ok(None);
+        };
+        let endpoint = format!(
+            "/track-credits-view/v0/experimental/{}/credits",
+            id.to_base62()
+        );
+        match self
+            .session
+            .spclient()
+            .request_as_json(&reqwest::Method::GET, &endpoint, None, None)
+            .await
+        {
+            Ok(bytes) => Ok(Some(bytes.to_vec())),
+            Err(error) if error.kind == ErrorKind::NotFound => {
+                log::info!("spotify credits {track_uri}: not found");
+                Ok(None)
+            }
+            Err(error) => Err(anyhow!("spotify credits: {error}")),
+        }
+    }
+
     /// The track's album cover, which the lyrics request names.
     async fn album_cover(&self, id: &SpotifyId) -> Option<FileId> {
         let uri = SpotifyUri::Track { id: *id };
