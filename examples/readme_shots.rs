@@ -49,6 +49,16 @@ mod shots {
         ("Meridian", "Velvet Atlas", "Cartography", 317, 5),
     ];
 
+    /// Invented songs with Japanese names, for the romaji filter: title,
+    /// artist, album, seconds, cover.
+    const JAPANESE: &[(&str, &str, &str, u32, u32)] = &[
+        ("光の街", "青葉ソラ", "光の街", 229, 2),
+        ("夜の港", "月島ひかり", "港町", 251, 0),
+        ("風の音", "月島ひかり", "港町", 198, 0),
+        ("ひかりのうた", "青葉ソラ", "光の街", 212, 2),
+        ("雨上がり", "小川レン", "四季", 236, 4),
+    ];
+
     /// Playlists in the library: name, songs, cover.
     const PLAYLISTS: &[(&str, u32, u32)] = &[
         ("Evening mix", 14, 20),
@@ -268,6 +278,45 @@ mod shots {
         });
         app.local.position_ms = 61_000;
         app.local.playback = Playback::Playing;
+    }
+
+    /// The playlist with songs of Japanese names added, filtered by a word
+    /// in romaji that finds them in kanji, kana and their artists.
+    fn romaji(app: &mut App) {
+        let page = app
+            .playlist_pages
+            .get_mut("pl0")
+            .expect("the mixed playlist");
+        for (index, &(title, artist, album, seconds, cover)) in JAPANESE.iter().enumerate() {
+            let track = Track {
+                id: Some(format!("japanese{index}")),
+                uri: format!("spotify:track:japanese{index}"),
+                name: title.into(),
+                duration_ms: seconds * 1000,
+                artists: vec![ArtistRef {
+                    name: artist.into(),
+                    ..ArtistRef::default()
+                }],
+                album: Some(Album {
+                    id: format!("album{cover}"),
+                    name: album.into(),
+                    images: images(cover),
+                    ..Album::default()
+                }),
+                ..Track::default()
+            };
+            app.saved.insert(track.uri.clone(), true);
+            page.items.items.push(PlaylistItem {
+                added_at: Some(format!("2026-12-{:02}T18:00:00Z", 10 + index)),
+                is_local: false,
+                added_by: None,
+                item: Some(PlayableItem::Track(track)),
+                track: None,
+            });
+        }
+        page.items.total = Some(page.items.items.len() as u32);
+        page.items.revision += 1;
+        page.filter = "hikari".into();
     }
 
     /// The Now Playing panel open on the playing song, with invented words
@@ -499,6 +548,7 @@ mod shots {
             match extra {
                 "now-playing" => now_playing(&mut app, None),
                 "now-playing-local" => now_playing(&mut app, Some("Attic Window")),
+                "romaji" => romaji(&mut app),
                 _ => {}
             }
         }
