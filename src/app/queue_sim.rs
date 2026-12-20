@@ -2941,7 +2941,10 @@ impl<'a> Session<'a> {
                     // is listed, names nothing the player can look for.
                     self.unclaimed |= !alone && self.unsure_rows() && index >= queued;
                     let on_phone = self.app.target() == Target::Remote(Some(PHONE.into()));
-                    let phone_holds = on_phone && !self.app.manual_queue.is_empty();
+                    // A playlist row, not a queued one: a queued row plays
+                    // that song, which leaves the queue.
+                    let phone_holds =
+                        on_phone && !self.app.manual_queue.is_empty() && index >= queued;
                     self.apply(Action::PlayFromRow {
                         context: RowContext::Queue,
                         uri: rows[index].into(),
@@ -4002,6 +4005,13 @@ fn a_click_while_a_next_from_a_start_waits_takes_its_rows_at_once() {
 #[test]
 fn a_saved_row_clicked_on_a_phone_keeps_the_song_queued_there() {
     replay(Mode::Soloist, 38748, 16);
+}
+
+/// The same on a phone, but the row clicked is the queued song itself: it
+/// plays, so it leaves Playing next, whatever the phone keeps.
+#[test]
+fn a_queued_row_clicked_on_a_phone_leaves_playing_next() {
+    replay(Mode::Soloist, 37779, 13);
 }
 
 /// A click on a later copy of the playing song, past a local file still
