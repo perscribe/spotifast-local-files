@@ -29,6 +29,11 @@ pub(crate) const LYRICS_PREVIEW_HEIGHT: f32 = 184.0;
 /// out of it rather than being cut.
 const PREVIEW_FADE: f32 = 18.0;
 
+/// How far the cover, the cards and the heading sit inside the panel's
+/// own margin, the same on both sides: on the right it keeps them clear of
+/// the scroll bar.
+const CONTENT_INSET: f32 = 8.0;
+
 /// Space between the panel's sections.
 const SECTION_GAP: f32 = 20.0;
 
@@ -69,7 +74,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| {
-                ui.add_space(4.0);
+                ui.add_space(CONTENT_INSET);
                 // Where the song plays from heads the panel, as in Spotify.
                 match from {
                     Some(from) => match from.page {
@@ -115,10 +120,11 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .id_salt("now-playing-scroll")
             .auto_shrink([false, false])
-            // Keep the cards clear of the scroll bar.
+            // Clear of the scroll bar on the right, and as far in on the
+            // left, so the cover and cards sit in the middle of the panel.
             .content_margin(Margin {
-                left: 0,
-                right: 8,
+                left: CONTENT_INSET as i8,
+                right: CONTENT_INSET as i8,
                 top: 0,
                 bottom: 12,
             })
@@ -163,6 +169,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Below this width the queue card's heading gives Open queue to its foot.
+const NARROW_QUEUE_CARD: f32 = 330.0;
+
 /// How many queue rows the card shows before Show all.
 pub(crate) const QUEUE_PREVIEW_ROWS: usize = 5;
 
@@ -182,7 +191,10 @@ fn queue_card(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
         .data(|data| data.get_temp::<bool>(expanded_id))
         .unwrap_or(false);
     let title = gettext(locale, "Next in queue");
+    // A narrow card keeps its heading whole: Open queue moves to the foot.
+    let open_below = ui.available_width() < NARROW_QUEUE_CARD;
     let mut open_queue = false;
+    let mut open_queue_below = false;
     let mut shuffle = false;
     let mut repeat = false;
     card_with(
@@ -191,14 +203,16 @@ fn queue_card(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
         &title,
         |ui| {
             // Right to left: the link last, at the end.
-            let link = theme::link(
-                ui,
-                gettext(locale, "Open queue"),
-                theme::semibold(13.0),
-                palette.secondary,
-            );
-            open_queue = link.clicked();
-            ui.add_space(6.0);
+            if !open_below {
+                let link = theme::link(
+                    ui,
+                    gettext(locale, "Open queue"),
+                    theme::semibold(13.0),
+                    palette.secondary,
+                );
+                open_queue = link.clicked();
+                ui.add_space(6.0);
+            }
             let (repeat_icon, repeat_on, repeat_tip) = match now.repeat {
                 RepeatMode::Off => (Icon::Repeat, false, gettext(locale, "Repeat")),
                 RepeatMode::Context => (Icon::Repeat, true, gettext(locale, "Repeat one")),
@@ -259,20 +273,43 @@ fn queue_card(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying) {
             }
             let limit = (!expanded).then_some(QUEUE_PREVIEW_ROWS);
             super::queue::sections(app, ui, true, limit);
-            if total > QUEUE_PREVIEW_ROWS {
+            let more = total > QUEUE_PREVIEW_ROWS;
+            if more || open_below {
                 ui.add_space(6.0);
-                let label = if expanded {
-                    gettext(locale, "Show less").into_owned()
-                } else {
-                    gettext(locale, "Show all ({count})").replace("{count}", &total.to_string())
-                };
-                if theme::link(ui, label, theme::semibold(13.0), palette.secondary).clicked() {
-                    ui.data_mut(|data| data.insert_temp(expanded_id, !expanded));
-                }
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        if !more {
+                            return;
+                        }
+                        let label = if expanded {
+                            gettext(locale, "Show less").into_owned()
+                        } else {
+                            gettext(locale, "Show all ({count})")
+                                .replace("{count}", &total.to_string())
+                        };
+                        if theme::link(ui, label, theme::semibold(13.0), palette.secondary)
+                            .clicked()
+                        {
+                            ui.data_mut(|data| data.insert_temp(expanded_id, !expanded));
+                        }
+                    },
+                    |ui| {
+                        if open_below {
+                            let link = theme::link(
+                                ui,
+                                gettext(locale, "Open queue"),
+                                theme::semibold(13.0),
+                                palette.secondary,
+                            );
+                            open_queue_below = link.clicked();
+                        }
+                    },
+                );
             }
         },
     );
-    if open_queue {
+    if open_queue || open_queue_below {
         app.actions.push(Action::ToggleQueuePanel);
     }
     if shuffle {
