@@ -106,6 +106,11 @@ clients. Spotifast uses its session for:
   and those light up word by word. Spotify does not document that answer and
   none has been checked against a real one yet, so its word timing is read
   carefully and a line it does not fit stays timed as a whole.
+- **Song credits** (performers, writers, producers and their parts) through
+  the private `track-credits-view` request that Spotify's desktop client
+  makes for **Show credits**. The Web API has none. Spotify does not document
+  the answer, so anything missing from it reads as empty, and the panel falls
+  back to the song's artists.
 - **Artist popular tracks.** The account's market-specific ranking and batched
   track details, with the Web API as fallback when the session cannot
   supply them. This uses librespot's existing metadata support.

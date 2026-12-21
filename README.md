@@ -67,9 +67,11 @@ The check beside a song lists Liked Songs and your playlists. Tick where it belo
 
 ### Now Playing, as in Spotify
 
-The button beside **Lyrics** in the player bar opens the playing song in the right panel: a large cover, the lyrics following along, and the credits. Click the cover or title to go to where the song plays from, or the lyrics to open them in full.
+The button beside **Lyrics** in the player bar opens the playing song in the right panel: a large cover, the lyrics following along, who made the song, and what plays next. Click the cover or title to go to where the song plays from, or the lyrics to open them in full.
 
-<p><img src="docs/assets/images/v1.1.3-now-playing.png" alt="The Now Playing view in the right panel: the cover, the song's title and artist, a lyrics preview and the credits" width="100%"></p>
+The credits name everyone Spotify credits, as its desktop app does: who performed, wrote and produced the song, with **Show all** for the full list and **Follow** for artists. **Next in queue** lists the queue's songs with Shuffle and Repeat, and a song there can be played, dragged, or removed as in the Queue.
+
+<p><img src="docs/assets/images/v1.1.7-now-playing.png" alt="The Now Playing view in the right panel: the credits with the people who made the song, and the next songs in the queue with Shuffle, Repeat and Open queue" width="100%"></p>
 
 ### Find Japanese names by typing romaji
 

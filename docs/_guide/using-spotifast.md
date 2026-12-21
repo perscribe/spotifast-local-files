@@ -708,10 +708,25 @@ Settings under **Playback on this computer**.
 
 The button beside **Lyrics** in the player bar opens the playing song in the
 right panel, as in Spotify: a large cover, the title and artists, a preview of
-the lyrics that follows the song, and the credits. Click the cover or title to
-go to the song where it plays from, the preview to open the full lyrics, and a
-name to open that artist. It takes the queue's place, like Lyrics and Listening
-activity, and stays open the next time you start the app.
+the lyrics that follows the song, the credits, and what plays next. Click the
+cover or title to go to the song where it plays from, the preview to open the
+full lyrics, and a name to open that artist. It takes the queue's place, like
+Lyrics and Listening activity, and stays open the next time you start the app.
+
+Since 1.1.7 of Spotifast Local Files, **Credits** lists the people Spotify
+credits on the song, as its desktop app's **Show credits** does: the first
+three with what they did ("Composer • Lyricist"), and **Show all** for
+everyone under **Artist**, **Composition & Lyrics** and **Production &
+Engineering**. A name with a Spotify page opens it, and **Follow** follows
+that artist. Where Spotify has no credits for a song, the card names its
+artists as before.
+
+**Next in queue**, below the credits, lists what the Queue lists: your
+**Playing next** songs, then **Next up** from the playlist or album. It shows
+the first five, and **Show all** opens the rest in place. Its rows are the
+Queue's own, so a song plays, drags and comes out of the queue the same way.
+**Shuffle** and **Repeat** in its heading are the player bar's, and **Open
+queue** puts the Queue in the panel's place.
 
 ## Where the music is playing from
 

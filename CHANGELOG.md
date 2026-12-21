@@ -3,6 +3,12 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## 1.1.7
+
+- **Next in queue in the Now Playing view.** Below the credits, a card lists what plays next as the Queue does: your **Playing next** songs, then **Next up**. It shows five, and **Show all** opens the rest in place. Its rows are the Queue's own, so a song plays, drags and leaves the queue the same way. **Shuffle** and **Repeat** sit in its heading, and **Open queue** opens the Queue.
+- **Full credits.** The Credits card now names the people Spotify credits on the song, as its desktop app does, with what each did ("Composer • Lyricist"). **Show all** opens everyone under **Artist**, **Composition & Lyrics** and **Production & Engineering**, with **Follow** beside each artist. A song Spotify has no credits for shows its artists, as before.
+- **The Now Playing cover sits in the middle.** It and the cards below it were a little closer to the left edge than the right; now they are as far from both.
+
 ## 1.1.6
 
 - **The account menu stays still.** The menu under your picture at the top right no longer moves around while it is open; it stays where it opened until you close it or resize the window.

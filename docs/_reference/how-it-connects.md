@@ -86,6 +86,12 @@ Spotifast uses separate credentials for Web API access and local playback:
    to disk or logged. If the feed fails, the session's older
    `presence-view/v1/buddylist` stands in.
 
+   The Now Playing panel's **Credits** read a song's credits once per song
+   through the private `track-credits-view/v0/experimental/{id}/credits`,
+   the request Spotify's desktop client makes for **Show credits**. The
+   answer is kept in the cache folder for a month. Without it the card names
+   the artists the app already holds.
+
 When Soloist plays, **Settings → Spotify Soloist → Spotify access** keeps this separate
 connection available. **Authorize** opens the existing browser approval without
 switching playback to the built-in player. Once connected, missing Made for you,
