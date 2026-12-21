@@ -87,6 +87,22 @@ fn held_anchor(ctx: &egui::Context, menu: egui::Id, rect: egui::Rect) -> egui::R
     }
 }
 
+/// The account menu's width inside its hairline edge.
+const ACCOUNT_MENU_WIDTH: f32 = 200.0;
+
+/// Where the account menu's left edge goes so that it ends at the avatar's
+/// right edge: `avatar` with its left moved there, on a whole pixel.
+/// Lined up by its end, the menu was placed from the width it measured on
+/// the last frame, and at a zoom such as 90% that width depends on where
+/// the menu sits on the pixel grid, so each repaint moved it a pixel and
+/// back. From its start, its place no longer depends on its width.
+fn account_menu_anchor(avatar: egui::Rect, pixels_per_point: f32) -> egui::Rect {
+    // The hairline edge takes a point on each side.
+    let left = avatar.right() - ACCOUNT_MENU_WIDTH - 2.0;
+    let left = (left * pixels_per_point).round() / pixels_per_point;
+    egui::Rect::from_min_max(egui::pos2(left, avatar.top()), avatar.max)
+}
+
 fn least_width_after(lead: f32) -> f32 {
     lead + SEARCH_MIN
         + RIGHT_CONTROLS_WIDTH
@@ -565,11 +581,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let response = response.on_hover_text(&name);
                 let menu_id = response.id.with("account-menu");
                 let anchor = held_anchor(ui.ctx(), menu_id, response.rect);
+                let anchor = account_menu_anchor(anchor, ui.ctx().pixels_per_point());
                 fastframe_ui::Menu::new()
                     .id(menu_id)
-                    .min_width(200.0)
-                    .max_width(200.0)
-                    .placement(fastframe_ui::PopoverPlacement::BottomEnd)
+                    .min_width(ACCOUNT_MENU_WIDTH)
+                    .max_width(ACCOUNT_MENU_WIDTH)
+                    .placement(fastframe_ui::PopoverPlacement::BottomStart)
                     .show_beside(&response, anchor, |menu| {
                         let ui = menu.ui();
                         ui.add_space(4.0);
