@@ -3,6 +3,10 @@
 What changed in this modified version. Changes in Spotifast itself are in
 [its releases](https://github.com/crmne/spotifast/releases).
 
+## 1.1.8
+
+- **The account menu holds still at any zoom.** With the app zoomed to a size such as 90%, the menu under your picture stepped a pixel to the side and back several times a second while a song played. It now stays put.
+
 ## 1.1.7
 
 - **Next in queue in the Now Playing view.** Below the credits, a card lists what plays next as the Queue does: your **Playing next** songs, then **Next up**. It shows five, and **Show all** opens the rest in place. Its rows are the Queue's own, so a song plays, drags and leaves the queue the same way. **Shuffle** and **Repeat** sit in its heading, and **Open queue** opens the Queue.
